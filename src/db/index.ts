@@ -3,6 +3,7 @@ import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
 import type { IDbAdapter, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
 import { toDbError, assertTimeoutMs, abortError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
+import { DbMeta } from '../meta'
 
 // How long a streaming query may stay silent by default: until the first data after it
 // was sent, and between one portion of data and the next. Both are overridable per call
@@ -49,6 +50,7 @@ function humanMs(ms: number): string {
 export class DbConnection {
 	private readonly _connection: TConnectionParam
 	private _adapterPromise: Promise<IDbAdapter> | undefined
+	private _meta: DbMeta | undefined
 	private _lastUseAt = performance.now()
 	private _livenessPromise: Promise<void> | undefined
 	// How many liveness pings currently have their adapter call physically running. The
@@ -702,9 +704,13 @@ export class DbConnection {
 				// hide the fact that the fallback actually succeeded and came back empty.
 				return { ok: false, error: { message: 'no version returned (fallback returned no rows)', kind: 'query', code: 'NO_VERSION' } }
 			} else {
-				// Both the primary and the fallback failed: report the primary error and
-				// keep the fallback's own reason too, instead of hiding it.
-				return { ok: false, error: { ...res.error, message: `${res.error.message} (fallback also failed: ${fb.error.message})` } }
+				// Both the primary and the fallback failed: report the primary error and keep
+				// the fallback's own reason too, instead of hiding it. The fallback's own code
+				// goes into the message as well - the error object keeps the primary's `code`
+				// (that is what callers retry on), so the fallback's identifier must not be
+				// lost entirely.
+				const fbDetail = fb.error.code ? `${fb.error.code} ${fb.error.message}` : fb.error.message
+				return { ok: false, error: { ...res.error, message: `${res.error.message} (fallback also failed: ${fbDetail})` } }
 			}
 		}
 		return { ok: false, error: res.error }
@@ -720,6 +726,11 @@ export class DbConnection {
 
 	public user(): string {
 		return dbUser(this._connection)
+	}
+
+	/** Каталог метаданных БД (схемы, таблицы, представления, индексы, FK, рутины, триггеры, последовательности). */
+	public get meta(): DbMeta {
+		return (this._meta ??= new DbMeta(this))
 	}
 
 	// Accepts either the legacy positional timeout in milliseconds or a TTxOptions

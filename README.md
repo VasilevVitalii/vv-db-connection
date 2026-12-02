@@ -102,7 +102,7 @@ await db.execStream(query, params, (event) => {
 
 Fires the callback incrementally as data arrives — for large result sets where buffering everything is undesirable. A `SELECT` emits `schema` → `row` × N → `finish`; a DML statement (INSERT/UPDATE/DELETE) emits `schema` (empty) → `rowsAffected` → `finish` — the count is how many rows the database actually changed, never a row. A DML with a `RETURNING`/`OUTPUT` clause (Firebird `INSERT ... RETURNING`, MSSQL `INSERT ... OUTPUT`) emits its rows as `row` events and no `rowsAffected` — the returned rows are data, not an affected-row count. (PostgreSQL is the exception: its `INSERT ... RETURNING` emits the returned rows and a real `rowsAffected`, since its DML whitelist keys off the command tag.) DDL (CREATE/DROP/ALTER) emits an empty `schema` and `finish` with no `rowsAffected`, since the database reports no count for it.
 
-A query that goes silent is cut off on every database: no data within `firstDataTimeoutMs` after the driver is loaded (connection acquisition included — the timer is armed before the adapter connects), or no new data within `idleTimeoutMs` after the previous portion, ends it with `finish` carrying a `{ kind: 'timeout', ... }` error, and the call returns at once. The adapter is told to drop its connection (an `AbortSignal`) and is not waited for, so a driver stuck in its own teardown cannot hold the caller. `exec` goes through the same path and has the same limits. `firstDataTimeoutMs` defaults to 10 minutes (the bound against a query that never produces its first byte — a half-open socket, a frozen server); `idleTimeoutMs` defaults to 12 hours (the pause between portions of an ongoing stream is legitimately long). Both are overridable per call.
+A query that goes silent is cut off on every database: no data within `firstDataTimeoutMs` after the driver is loaded (connection acquisition included — the timer is armed before the adapter connects), or no new data within `idleTimeoutMs` after the previous portion, ends it with `finish` carrying a `{ kind: 'timeout', ... }` error, and the call returns at once. The adapter is told to drop its connection (an `AbortSignal`) and is not waited for, so a driver stuck in its own teardown cannot hold the caller. `exec` goes through the same path and has the same limits. `firstDataTimeoutMs` defaults to 10 minutes (the bound against a query that never produces its first byte — a half-open socket, a frozen server); `idleTimeoutMs` defaults to 12 hours (the pause between portions of an ongoing stream is legitimately long). Both are overridable per call. Passing `0` for either option disables that phase's deadline — `firstDataTimeoutMs: 0` removes the bound before the first data, `idleTimeoutMs: 0` the bound between portions — it is **not** an «instant timeout» (that is the invalid-value case, which throws a `TypeError`).
 
 A connection idle for more than 30 seconds is probed with a short **liveness ping** before the next query goes out: the server (or a NAT/firewall on the way) may have dropped the idle TCP socket without the client noticing — a half-open socket — and the first real query would otherwise wait out its whole `firstDataTimeoutMs`. The ping is a `SELECT 1` with its own 5-second deadline; on a half-open socket it times out, the adapter tears the socket down, and the real query runs on a fresh connection. The ping ends as soon as its `finish` arrives — a driver stuck in its own teardown after that does not hold the caller — and the 5-second deadline releases the caller on its own even if the abort is never answered; a caller's own abort cuts its wait short too (and ends the call as `aborted` without running the query). The ping's failure is swallowed and never fails the caller's query, and queries less than 30 seconds apart skip it. A query that ended as `timeout`, `connect` or `aborted` — or a ping that got no answer — leaves the connection under suspicion, so the next query pings regardless of the idle clock; the suspicion is cleared by a successful query that started after it was raised (a live query is the best proof there is, and relying only on the ping would loop forever on a slow-but-healthy connection). A ping counts as alive only when its `finish` carries no error: an error on the ping — bad SQL, permissions, a dialect quirk — means the probe could not be served, so it leaves the connection suspect. A ping is never started while another query is in flight: it probes the pool's *next* socket, not the one the running query holds, so it would test the wrong thing — a concurrent query on a long-stale socket is instead bounded by its own `firstDataTimeoutMs`. A call reserves its slot before the liveness decision, so a new call can never slip in while the ping is wrapping up and start a second ping over it; the slot is released only after the adapter call settles **and** the call's outcome is published (suspicion, idle clock), so a concurrent ping can never read a stale suspicion or probe a socket a driver is still tearing down. A driver hung in cancel on a dead socket may never settle, so an orphan grace (10 s) releases the slot anyway and keeps the ping working on the pool's other idle sockets. A probe whose adapter call is still tearing the socket down past its deadline keeps its flight slot until it actually settles or the same grace — measured from the probe's logical end (its `finish` or its deadline), not its start — passes, rather than piling them up; each probe owns its slot (a counter, not a shared flag), so a probe orphaned long ago settling late cannot release a newer probe's slot. The liveness ping applies to `exec`, `execStream`, `version` and `ping` alike (anything that reaches the adapter through the stream path) and is a best-effort fast recovery — the per-query `firstDataTimeoutMs` remains the real deadline.
 
@@ -113,12 +113,12 @@ A throw from the consumer's callback is not allowed to reach the driver's event 
 ```ts
 type TExecOptions = {
   signal?: AbortSignal         // cancel the query from outside
-  firstDataTimeoutMs?: number  // ms, default 10min
-  idleTimeoutMs?: number       // ms, default 12h
+  firstDataTimeoutMs?: number  // ms, default 10min; 0 = no deadline for this phase
+  idleTimeoutMs?: number       // ms, default 12h; 0 = no deadline for this phase
 }
 ```
 
-An external `signal` aborts the running query — the call ends with `{ kind: 'aborted', ... }`; a silence timeout ends it with `{ kind: 'timeout', ... }`. A negative, `NaN` or infinite `firstDataTimeoutMs`/`idleTimeoutMs` is a programming error: the call rejects with a `TypeError` — `execStream` and `exec` alike, mirroring `execTxDynamic`'s `timeoutMs` — rather than timing out instantly or never.
+An external `signal` aborts the running query — the call ends with `{ kind: 'aborted', ... }`; a silence timeout ends it with `{ kind: 'timeout', ... }`. A negative, `NaN` or infinite `firstDataTimeoutMs`/`idleTimeoutMs` is a programming error: the call rejects with a `TypeError` — `execStream` and `exec` alike, mirroring `execTxDynamic`'s `timeoutMs` — rather than timing out instantly or never. `0` is not that error: it simply disables the corresponding deadline.
 
 ### `execTxDynamic` — transaction
 
@@ -158,7 +158,7 @@ A minimal read-only query that requires no privileges; returns `{ ok: true }` on
 const result = await db.version() // TResult<string, TDbError>
 ```
 
-Queries the server version string, accepting the same `options` as `exec`. On Oracle the `v$version` banner needs `SELECT_CATALOG_ROLE`; without it the adapter falls back to `PRODUCT_COMPONENT_VERSION`, which any user can read. The fallback is a query of its own, so its `firstDataTimeoutMs`/`idleTimeoutMs` start afresh: a `version()` call that reaches the fallback can take up to about twice the configured deadline (the primary attempt plus the fallback).
+Queries the server version string, accepting the same `options` as `exec`. On Oracle the `v$version` banner needs `SELECT_CATALOG_ROLE`; without it the adapter falls back to `PRODUCT_COMPONENT_VERSION`, which any user can read. The fallback is a query of its own, so its `firstDataTimeoutMs`/`idleTimeoutMs` start afresh: a `version()` call that reaches the fallback can take up to about twice the configured deadline (the primary attempt plus the fallback). When both fail, the returned error is the primary one with the fallback's own code and message appended to `message` (the error's `code`/`kind` stay the primary's).
 
 ### `close`
 
@@ -209,6 +209,8 @@ const sequences = await db.meta.listSequences({ schema })            // TResult<
 
 All options are optional except `table` in `describeTable`/`listIndexes`/`listConstraints`. `schema` filters the list to one schema (or, in `describeTable`/`listIndexes`/`listConstraints`, `null` means the default schema `dbo`/`public` for mssql/pg — the resolved schema is returned — and "all owners" for Oracle/Firebird, which honestly return `null`). `type` narrows `listConstraints` to `'primary_key' | 'unique' | 'check'`; `kind` narrows `listRoutines` to `'procedure' | 'function'`. Every method accepts `{ signal }` (an `AbortSignal`), forwarded to the underlying `exec`.
 
+`describeTable` answers `{ ok: false, error: { message: 'no such object: …', kind: 'query', code: 'NO_SUCH_TABLE' } }` when the catalog has no such table/view — a typo in the name is not silently reported as an existing object with zero columns. The list methods simply return an empty array for a name that matches nothing.
+
 The shapes (`TableRef`, `TableDescription`, `ColumnInfo`, `ForeignKey`, `IndexInfo`, `ConstraintInfo`, `RoutineRef`, `TriggerInfo`, `SequenceRef`) are exported as types. Firebird has no schemas, so `listSchemas()` returns `[]` and the schema-bearing results use `null`.
 
 ### `IDbAdapter` (low-level adapter contract)
@@ -250,7 +252,7 @@ type TDbErrorKind = 'connect' | 'query' | 'tx' | 'user' | 'timeout' | 'aborted'
 type TDbError = {
   message: string
   code?: string   // driver code: SQLSTATE (pg), ORA-xxxxx / NJS-xxxx (ora), SQL Server number (mssql), gdscode (fb)
-                  // — or a synthetic code the library emits: 'TIMEOUT', 'ABORTED', 'COMMIT_TIMEOUT', 'FB_CONN_LOST', 'NO_VERSION'
+                  // — or a synthetic code the library emits: 'TIMEOUT', 'ABORTED', 'COMMIT_TIMEOUT', 'FB_CONN_LOST', 'NO_SUCH_TABLE', 'NO_VERSION'
   kind: TDbErrorKind
   stack?: string  // the underlying Error's stack, when the failure came from a real Error (a driver throw)
 }
@@ -281,8 +283,8 @@ type TDbStreamEvent =
 
 type TExecOptions = {
   signal?: AbortSignal
-  firstDataTimeoutMs?: number
-  idleTimeoutMs?: number
+  firstDataTimeoutMs?: number // 0 = no deadline for this phase
+  idleTimeoutMs?: number      // 0 = no deadline for this phase
 }
 
 type TDbParam = {
@@ -302,7 +304,7 @@ type TDbTxExec   = (query: string, params: TDbParam[]) => Promise<TDbTxResult>
 type TDbTxCb<T = void> = (exec: TDbTxExec, signal: AbortSignal) => Promise<T>
 ```
 
-Every failure is a `TDbError`: `kind` says what happened (`connect` — could not open the connection, `query` — the query failed, `tx` — `BEGIN`/commit failed, `user` — the callback threw its own error, `timeout` — no data in time, `aborted` — an external `signal` fired), `code` carries the driver's own error code — or a synthetic one the library emits (`TIMEOUT`, `ABORTED`, `COMMIT_TIMEOUT`, `FB_CONN_LOST`, `NO_VERSION`) — and `message` the human text. Failures are told apart by `code`/`kind`, not by parsing `message`.
+Every failure is a `TDbError`: `kind` says what happened (`connect` — could not open the connection, `query` — the query failed, `tx` — `BEGIN`/commit failed, `user` — the callback threw its own error, `timeout` — no data in time, `aborted` — an external `signal` fired), `code` carries the driver's own error code — or a synthetic one the library emits (`TIMEOUT`, `ABORTED`, `COMMIT_TIMEOUT`, `FB_CONN_LOST`, `NO_SUCH_TABLE`, `NO_VERSION`) — and `message` the human text. Failures are told apart by `code`/`kind`, not by parsing `message`.
 
 Unlike `exec`, a statement inside a transaction returns a single set of rows — no schema and no multi-result-set handling, apart from Oracle `implicitResults`, which arrive as separate `{ schema, rows }` sets (see `execTxDynamic`). That single set is the first result set: on a multi-result-set statement only the first recordset is kept and the rest are dropped. A DML statement reports `rowsAffected` even when 0 rows matched (`0`, not unset); a mixed batch (a DML followed by a `SELECT`) reports only the DML's count, since the `SELECT`'s returned rows are not a "rows affected" count. On MSSQL, `SET NOCOUNT ON` suppresses the per-statement count. Both `execStream` and a transaction statement (`execTxDynamic`) stream the result and tell `SELECT` from DML per statement (by the `recordset`/`row`/`rowsaffected` event order), so a NOCOUNT-suppressed `SELECT` no longer hides a following DML's `rowsAffected`. The one case that stays indistinguishable is a NOCOUNT-suppressed `SELECT` followed by a DML that changes exactly as many rows as the `SELECT` returned: it resolves to the `SELECT` — a documented edge case.
 

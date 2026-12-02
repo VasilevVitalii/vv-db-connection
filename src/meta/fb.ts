@@ -206,6 +206,12 @@ export const fbCatalog: CatalogAdapter = {
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
+		// Пустой head — в каталоге нет такой таблицы/представления: ответ { ok: true } с
+		// пустым columns молча проглотил бы опечатку в имени, поэтому отвечаем ошибкой.
+		if (head.result.length === 0) {
+			return { ok: false, error: { message: `no such object: ${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+		}
+
 		const objectType: 'table' | 'view' = head.result.length > 0 && FS(head.result[0]!, 'view_blr') !== null ? 'view' : 'table'
 		const comment = head.result.length > 0 ? FS(head.result[0]!, 'comment') : null
 		const pkNames: string[] = []
@@ -222,6 +228,7 @@ export const fbCatalog: CatalogAdapter = {
 			const cat = typeCategory('fb', dataType)
 			const fieldScale = N(r, 'scale')
 			const isChar = dataType === 'char' || dataType === 'varchar'
+			const nullFlag = N(r, 'null_flag')
 			columns.push({
 				position: (N(r, 'field_position') ?? 0) + 1,
 				name,
@@ -230,7 +237,7 @@ export const fbCatalog: CatalogAdapter = {
 				length: isChar ? N(r, 'char_len') : null,
 				precision: cat === 'decimal' ? N(r, 'field_precision') : null,
 				scale: cat === 'decimal' && fieldScale != null ? -fieldScale : null,
-				nullable: N(r, 'null_flag') === null || N(r, 'null_flag') === 0,
+				nullable: nullFlag === null || nullFlag === 0,
 				defaultValue: stripDefault(FS(r, 'default_source')),
 				isPrimaryKey: pkNames.includes(name),
 				comment: FS(r, 'comment'),

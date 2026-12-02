@@ -271,20 +271,25 @@ export class FbAdapter implements IDbAdapter {
 			// Capture the Connection this attach just created (node-firebird assigns it to
 			// exports.connection synchronously inside attach()) before the timer is armed.
 			conn = fbLive.connection
-			// Register only if the attach did not already settle synchronously: when it
-			// did, done() has removed the listener and re-adding it here would leak a
-			// listener on a long-lived signal forever.
-			if (signal && !settled) {
-				signal.addEventListener('abort', onAbort)
-				if (signal.aborted) onAbort()
-			}
-			if (timeoutMs) {
+			// Arm the timer BEFORE the abort listener is registered: an already-aborted
+			// signal settles the attach synchronously inside onAbort below, and done() can
+			// only clear a timer that has already been assigned. Arming it afterwards would
+			// leave a timer nobody clears, holding the event loop for the whole connectTimeout
+			// even though the attach was already rejected as aborted.
+			if (timeoutMs && !settled) {
 				timer = setTimeout(() => {
 					// If the attach already settled there is nothing left to abort.
 					if (settled) return
 					done(reject)(new Error(`fb: connect timeout after ${timeoutMs}ms`))
 					tear()
 				}, timeoutMs)
+			}
+			// Register only if the attach did not already settle synchronously: when it
+			// did, done() has removed the listener and re-adding it here would leak a
+			// listener on a long-lived signal forever.
+			if (signal && !settled) {
+				signal.addEventListener('abort', onAbort)
+				if (signal.aborted) onAbort()
 			}
 		})
 	}

@@ -14,13 +14,19 @@ const assertConnect = (r: TResult<unknown, TDbError>): void => {
 // review: DbConnection accepts a connection with an unknown kind at runtime, and the
 // catalog lookup has no entry for it. db.meta.* must answer through the same TResult
 // contract as exec/version/ping ({ ok: false, kind: 'connect' }) instead of throwing a
-// TypeError out of the lookup.
+// TypeError out of the lookup. Every method of CatalogAdapter is checked here, so the
+// unsupportedCatalog stub cannot drift from the interface when a method is added.
 test('meta: an unknown connection kind answers through TResult instead of throwing', async () => {
 	const db = new DbConnection(unsupported)
 	assertConnect(await db.meta.listSchemas())
 	assertConnect(await db.meta.listTables())
+	assertConnect(await db.meta.listViews())
 	assertConnect(await db.meta.describeTable({ table: 't' }))
+	assertConnect(await db.meta.listForeignKeys())
+	assertConnect(await db.meta.listIndexes({ table: 't' }))
 	assertConnect(await db.meta.listConstraints({ table: 't' }))
+	assertConnect(await db.meta.listRoutines())
+	assertConnect(await db.meta.listTriggers())
 	assertConnect(await db.meta.listSequences())
 })
 
