@@ -1,6 +1,6 @@
 {
   "name": "vv-db-connection",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "The wrapper for connecting to various database servers",
   "keywords": [
     "MSSQL",

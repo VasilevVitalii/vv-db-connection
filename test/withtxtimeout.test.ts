@@ -136,3 +136,23 @@ test('an abort with a non-Error reason still carries an error code', async () =>
 		assert.equal(r.error.code, 'ABORTED')
 	}
 })
+
+// A NON-async body that throws synchronously used to escape withTxTimeout: the throw
+// happened before .then(), so it never went through the rejection handler. The body is now
+// invoked inside .then(), turning the sync throw into a handled rejection - a raw escape
+// would reject the await below and fail the test.
+test('withTxTimeout: a synchronously throwing (non-async) body reports tx, not an escape', async () => {
+	const r = await withTxTimeout<unknown>(undefined, () => {
+		throw new Error('sync boom')
+	})
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx')
+})
+
+test('withTxTimeout: a synchronously throwing body with a deadline reports tx and settles', async () => {
+	const r = await withTxTimeout<unknown>(1000, () => {
+		throw new Error('sync boom')
+	})
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx')
+})

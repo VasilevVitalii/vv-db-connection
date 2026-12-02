@@ -354,53 +354,55 @@ export class OraAdapter implements IDbAdapter {
 					// close() (see the finally comment).
 					dmlDone = conn.execute<Record<string, unknown>>(sql, binds, { autoCommit: true, outFormat: oracledb.OUT_FORMAT_OBJECT, resultSet: true })
 						.then(async (res) => {
-							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
-							// sets here; emit each as its own schema+rows so exec() reports
-							// one result per result set instead of dropping the rows.
-							const implicit = await readImplicitResults(res)
-							// Aborted while the implicit rows were fetched: the caller has
-							// given up, but the unread cursor (isRowQuery may have misjudged
-							// a SELECT, leaving res.resultSet non-empty) must still be closed
-							// best-effort, or its server cursor leaks - the same close the
-							// normal path performs at the bottom of this handler.
-							if (done) {
+							try {
+								// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
+								// sets here; emit each as its own schema+rows so exec() reports
+								// one result per result set instead of dropping the rows.
+								const implicit = await readImplicitResults(res)
+								// Aborted while the implicit rows were fetched: the caller has
+								// given up, but the unread cursor (isRowQuery may have misjudged
+								// a SELECT, leaving res.resultSet non-empty) must still be closed
+								// by the finally below - or its server cursor leaks.
+								if (done) return
+								// The block's own result (affected count and out-parameters)
+								// comes BEFORE the implicit sets: exec() attaches outParams to
+								// the current result, and if they fired after the sets they would
+								// stick to the last implicit one instead of the block itself.
+								const emitOwn = (): void => {
+									callback({ kind: 'schema', schema: [] })
+									if (typeof res.rowsAffected === 'number') callback({ kind: 'rowsAffected', count: res.rowsAffected })
+									if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
+								}
+								if (res.resultSet) {
+									// isRowQuery misjudged a SELECT: the primary result is an
+									// unread cursor. Emit its schema and rows (the caller asked
+									// for a stream and the rows exist) instead of dropping them.
+									const rs = res.resultSet
+									const meta = rs.metaData as unknown as OraMetadata[]
+									const rows = await rs.getRows()
+									if (!done) {
+										callback({ kind: 'schema', schema: toSchema(meta) })
+										for (const row of rows) callback({ kind: 'row', row })
+									}
+								} else if (implicit.length > 0) {
+									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
+									for (const r of implicit) {
+										callback({ kind: 'schema', schema: r.schema })
+										for (const row of r.rows) callback({ kind: 'row', row })
+									}
+								} else {
+									// DML or a plain block: no direct rows - one empty-schema
+									// result carrying the affected count and out-parameters.
+									emitOwn()
+								}
+								finish()
+							} finally {
+								// The primary cursor is closed on every path - success, abort
+								// (done) and getRows()/readImplicitResults() failure alike - so a
+								// read error cannot leak the server cursor. Best-effort: a close()
+								// failure must not mask the original error.
 								try { await res.resultSet?.close() } catch { /* best-effort */ }
-								return
 							}
-							// The block's own result (affected count and out-parameters)
-							// comes BEFORE the implicit sets: exec() attaches outParams to
-							// the current result, and if they fired after the sets they would
-							// stick to the last implicit one instead of the block itself.
-							const emitOwn = (): void => {
-								callback({ kind: 'schema', schema: [] })
-								if (typeof res.rowsAffected === 'number') callback({ kind: 'rowsAffected', count: res.rowsAffected })
-								if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
-							}
-							if (res.resultSet) {
-								// isRowQuery misjudged a SELECT: the primary result is an
-								// unread cursor. Emit its schema and rows (the caller asked
-								// for a stream and the rows exist) instead of dropping them,
-								// then close the cursor so the server one does not leak.
-								const rs = res.resultSet
-								const meta = rs.metaData as unknown as OraMetadata[]
-								const rows = await rs.getRows()
-								if (!done) {
-									callback({ kind: 'schema', schema: toSchema(meta) })
-									for (const row of rows) callback({ kind: 'row', row })
-								}
-								try { await rs.close() } catch { /* best-effort */ }
-							} else if (implicit.length > 0) {
-								if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
-								for (const r of implicit) {
-									callback({ kind: 'schema', schema: r.schema })
-									for (const row of r.rows) callback({ kind: 'row', row })
-								}
-							} else {
-								// DML or a plain block: no direct rows - one empty-schema
-								// result carrying the affected count and out-parameters.
-								emitOwn()
-							}
-							finish()
 						})
 						.catch((err) => finish(toDbError(err, 'query')))
 					return

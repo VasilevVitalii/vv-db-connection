@@ -139,3 +139,21 @@ test('abortError returns the TDbError carried by a StreamAbort reason', () => {
 	const query: TDbError = { message: 'consumer boom', kind: 'query', code: 'X' }
 	assert.deepEqual(abortError(new StreamAbort(query)), query)
 })
+
+// A reason whose toString() throws must not turn error normalisation into a new throw:
+// toDbError/abortError run inside driver abort handlers and .then() rejection paths, where
+// a throw would escape as an unhandled rejection instead of the TResult the caller expects.
+test('toDbError does not throw when String(err) throws (toString throws)', () => {
+	const hostile = { toString(): string { throw new Error('nope') } }
+	const r = toDbError(hostile, 'query')
+	assert.equal(r.kind, 'query')
+	assert.equal(r.message, 'unknown error')
+	assert.equal(r.code, 'UNKNOWN')
+})
+
+test('abortError does not throw when String(reason) throws (toString throws)', () => {
+	const hostile = { toString(): string { throw new Error('nope') } }
+	const r = abortError(hostile)
+	assert.equal(r.kind, 'aborted')
+	assert.equal(r.code, 'ABORTED')
+})

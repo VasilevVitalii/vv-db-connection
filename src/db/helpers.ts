@@ -9,14 +9,22 @@ import { DB_ERROR_KINDS, type TDbError, type TDbErrorKind } from './types'
 // come before the generic `code`, with `sqlState` as the last fallback - this keeps a
 // driver's real error identifier instead of the boilerplate wrapper around it.
 export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
-	const e = err as { message?: unknown; code?: unknown; number?: unknown; sqlState?: unknown; gdscode?: unknown; stack?: unknown } | null | undefined
-	const code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
-	const stack = err instanceof Error ? err.stack : (typeof e?.stack === 'string' ? e.stack : undefined)
-	return {
-		message: typeof e?.message === 'string' ? e.message : String(err),
-		kind,
-		...(code != null ? { code: String(code) } : {}),
-		...(stack != null ? { stack } : {}),
+	try {
+		const e = err as { message?: unknown; code?: unknown; number?: unknown; sqlState?: unknown; gdscode?: unknown; stack?: unknown } | null | undefined
+		const code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
+		const stack = err instanceof Error ? err.stack : (typeof e?.stack === 'string' ? e.stack : undefined)
+		return {
+			message: typeof e?.message === 'string' ? e.message : String(err),
+			kind,
+			...(code != null ? { code: String(code) } : {}),
+			...(typeof stack === 'string' ? { stack } : {}),
+		}
+	} catch {
+		// Normalising a hostile reason (a Proxy whose getters throw, an object whose
+		// toString() throws) must itself never throw: toDbError runs inside driver abort
+		// handlers and .then() rejection paths, where a throw would escape as an
+		// unhandled rejection instead of the TResult the caller expects.
+		return { message: 'unknown error', kind, code: 'UNKNOWN' }
 	}
 }
 
@@ -95,10 +103,14 @@ export function withTxTimeout<T>(
 	// (the body contract is to resolve TResult), so report it as 'tx' - never a 'query'
 	// the caller might retry, and never a bare rejection.
 	if (!hasDeadline && !external) {
-		return body(controller.signal, () => {}).then(
-			(r) => r,
-			(err) => ({ ok: false, error: toDbError(err, 'tx') }),
-		)
+		// body is called inside .then() so a synchronous throw from a non-async body
+		// becomes a rejection handled below, instead of escaping withTxTimeout.
+		return Promise.resolve()
+			.then(() => body(controller.signal, () => {}))
+			.then(
+				(r) => r,
+				(err) => ({ ok: false, error: toDbError(err, 'tx') }),
+			)
 	}
 
 	// An already-aborted external signal settles the race at once without running the
@@ -164,29 +176,39 @@ export function withTxTimeout<T>(
 			}, timeoutMs)
 		}
 		external?.addEventListener('abort', onExternalAbort, { once: true })
-		body(controller.signal, armCommitDeadline).then(
-			(r) => settle(r),
-			// The body itself rejected - an adapter bug (the body contract is to resolve
-			// TResult), not a deadline and not a query to retry. Report 'tx' so it is not
-			// mistaken for a retryable query error and the underlying cause stays visible.
-			(err) => settle({ ok: false, error: toDbError(err, 'tx') }),
-		)
-	})
+		// body is called inside .then() so a synchronous throw from a non-async body goes
+		// through settle() (cleanup: timer + abort listener), not out of the Promise executor.
+		Promise.resolve()
+			.then(() => body(controller.signal, armCommitDeadline))
+			.then(
+				(r) => settle(r),
+				// The body itself rejected - an adapter bug (the body contract is to resolve
+				// TResult), not a deadline and not a query to retry. Report 'tx' so it is not
+				// mistaken for a retryable query error and the underlying cause stays visible.
+				(err) => settle({ ok: false, error: toDbError(err, 'tx') }),
+			)
+		})
 }
 
 function abortedError(reason: unknown): TDbError {
-	const stack = reason instanceof Error ? reason.stack : undefined
-	return {
-		message: reason instanceof Error ? reason.message : String(reason ?? 'aborted'),
-		kind: 'aborted',
-		// A synthetic abort carries an identifier even when the reason was not an Error
-		// (no stack to fall back on), so isDbError() still recognizes it as a structured
-		// error instead of re-labelling it 'user'.
-		code: 'ABORTED',
-		// Like toDbError: spread `stack` only when it is actually present. A plain Error
-		// normally carries one, but one constructed oddly can hold `stack: undefined`,
-		// which must not surface as an explicit `stack: undefined` key.
-		...(stack != null ? { stack } : {}),
+	try {
+		const stack = reason instanceof Error ? reason.stack : undefined
+		return {
+			message: reason instanceof Error ? reason.message : String(reason ?? 'aborted'),
+			kind: 'aborted',
+			// A synthetic abort carries an identifier even when the reason was not an Error
+			// (no stack to fall back on), so isDbError() still recognizes it as a structured
+			// error instead of re-labelling it 'user'.
+			code: 'ABORTED',
+			// Like toDbError: spread `stack` only when it is actually a string. A plain
+			// Error normally carries one, but one constructed oddly can hold
+			// `stack: undefined`, which must not surface as an explicit `stack: undefined`.
+			...(typeof stack === 'string' ? { stack } : {}),
+		}
+	} catch {
+		// A reason whose toString()/message getter throws must not turn the abort
+		// handler itself into a throw.
+		return { message: 'aborted', kind: 'aborted', code: 'ABORTED' }
 	}
 }
 
