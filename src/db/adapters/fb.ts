@@ -486,7 +486,9 @@ export class FbAdapter implements IDbAdapter {
 					db.transaction(Firebird.ISOLATION_READ_COMMITTED, (err, t) => { if (err) reject(err); else resolve(t) })
 				})
 				const transaction = tx
+				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
+					if (closed) throw toDbError(new Error('fb: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
 					// A connection already lost has no valid statement handle: fail now
 					// rather than let queryAsync reattach in the background.
@@ -523,11 +525,13 @@ export class FbAdapter implements IDbAdapter {
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
+					closed = true
 					// connLost already dropped the socket: rollback would hang on the dead
 					// socket (the driver never answers it), the same class as mssql tornDown.
 					if (!signal.aborted && !connLost) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
+				closed = true
 				if (connLost) {
 					// The connection died before COMMIT; there is nothing to roll back and
 					// the commit cannot be sent. Report the loss instead of sending COMMIT

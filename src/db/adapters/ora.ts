@@ -518,8 +518,10 @@ export class OraAdapter implements IDbAdapter {
 				return { ok: false, error: abortError(signal.reason) }
 			}
 			try {
+				let closed = false
 				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// ora's exec is not async, so the abort rejection is explicit.
+					if (closed) return Promise.reject(toDbError(new Error('ora: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
 					if (signal.aborted) return Promise.reject(abortError(signal.reason))
 					let q: ReturnType<typeof buildQuery>
 					try {
@@ -581,12 +583,14 @@ export class OraAdapter implements IDbAdapter {
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
+					closed = true
 					// On an abort the teardown already owns the connection (break + close in
 					// flight); rolling back here would race its close() and, if the slot has
 					// already been handed to the next caller, corrupt that caller's statement.
 					if (!signal.aborted) { try { await conn.rollback() } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
+				closed = true
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds

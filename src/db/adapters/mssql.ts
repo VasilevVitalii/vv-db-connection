@@ -311,10 +311,12 @@ export class MssqlAdapter implements IDbAdapter {
 				tx = new sql.Transaction(pool)
 				await tx.begin()
 				const transaction = tx
+				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// Contract (types.ts TDbTxExec): once the signal is aborted the
 					// connection is being torn down, so exec() rejects rather than run
 					// a statement on it (deterministic, not just via the socket teardown).
+					if (closed) throw toDbError(new Error('mssql: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
 					const req = new sql.Request(transaction)
 					req.stream = true
@@ -441,9 +443,11 @@ export class MssqlAdapter implements IDbAdapter {
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
+					closed = true
 					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
+				closed = true
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds

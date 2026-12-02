@@ -338,7 +338,13 @@ export class PgAdapter implements IDbAdapter {
 			}
 			try {
 				await client.query('BEGIN')
+				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
+					// Lifecycle guard: once the callback has returned (or thrown), exec must
+					// reject before touching the driver - the client is about to be released
+					// or rolled back, and a late call would run SQL outside this transaction
+					// or inside another call's transaction.
+					if (closed) throw toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
 					let q: ReturnType<typeof buildQuery>
 					try {
@@ -386,9 +392,15 @@ export class PgAdapter implements IDbAdapter {
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
+					// A callback that threw may still have saved exec: close it before the
+					// ROLLBACK so a late call cannot reach the driver.
+					closed = true
 					if (!signal.aborted) { try { await client.query('ROLLBACK') } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
+				// The callback finished normally: close exec before COMMIT so a saved
+				// reference cannot run a statement after the transaction is committed.
+				closed = true
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds

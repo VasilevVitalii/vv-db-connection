@@ -247,6 +247,42 @@ test('pg: a COMMIT answered with the ROLLBACK tag is reported as a tx error', as
 	}
 })
 
+// --- 12. a saved exec rejects after the callback returns ---------------------------------
+
+test('pg: a saved exec rejects after the callback returns without touching the driver', async (t) => {
+	const queries: unknown[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			queries.push(text)
+			return { rows: [], rowCount: null, command: text }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter(pgConn())
+	let saved: ((query: string, params: unknown[]) => Promise<unknown>) | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		saved = exec as unknown as (query: string, params: unknown[]) => Promise<unknown>
+	})
+	assert.equal(r.ok, true)
+	const afterCommit = queries.length // BEGIN + COMMIT already sent
+	let lateErr: unknown
+	try {
+		await saved!('SELECT 1', [])
+		assert.fail('a late exec must reject')
+	} catch (err) {
+		lateErr = err
+	}
+	assert.equal((lateErr as { kind?: string }).kind, 'tx')
+	assert.match(String((lateErr as { message?: string }).message ?? lateErr), /transaction is closed/)
+	assert.equal(queries.length, afterCommit, 'the late call must not reach the driver')
+})
+
 // --- meta tests helper --------------------------------------------------------------------
 
 function captureDb(rowsFor: (statement: string) => Record<string, unknown>[]): { db: DbConnectionType; statements: string[] } {
