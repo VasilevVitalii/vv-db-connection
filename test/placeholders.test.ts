@@ -186,6 +186,16 @@ test('Oracle q-quote: a bracket of another kind inside the literal stays text', 
 	assert.equal(mapPlaceholders("SELECT q'{a}b :x}' AS s", toAt, undefined, SQL_ATOM_ORA), "SELECT q'{a}b :x}' AS s")
 })
 
+// A paired delimiter closes only at the FULL "<bracket>'" sequence, so the matching
+// bracket inside the text is not the end of the literal - and an apostrophe inside must
+// not push the literal into the plain-string fallback (which would stop at the apostrophe
+// and expose :x as a placeholder).
+test('Oracle q-quote: the matching bracket and an apostrophe inside the text do not end it', () => {
+	assert.equal(mapPlaceholders("SELECT q'{a}b it's :x}' AS s", toAt, undefined, SQL_ATOM_ORA), "SELECT q'{a}b it's :x}' AS s")
+	assert.equal(mapPlaceholders("SELECT q'(a)b :x)' AS s", toAt, undefined, SQL_ATOM_ORA), "SELECT q'(a)b :x)' AS s")
+	assert.equal(mapPlaceholders("SELECT q'[a]b :x]' AS s", toAt, undefined, SQL_ATOM_ORA), "SELECT q'[a]b :x]' AS s")
+})
+
 // An unterminated q'...' is not a string literal at all: ORA_Q_QUOTE requires its closer,
 // so the atom does not match and the scan falls through - the :name after it is a real
 // placeholder (a SQL error either way, not this parser's to fix).

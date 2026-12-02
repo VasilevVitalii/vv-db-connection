@@ -293,6 +293,21 @@ test('mssql: param not found fails before connecting', async () => {
 	assert.match(events[0]!.error?.message ?? '', /param not found: missing/)
 })
 
+// SQL Server nests block comments; a :name inside an outer comment must not be read as a
+// parameter (which would otherwise fail with "param not found" before ever connecting).
+test('mssql: a :name inside a nested block comment is not a placeholder', async () => {
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	let connected = 0
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
+	const events: { kind: string; error?: { message?: string } }[] = []
+	// :ghost sits inside an outer block comment (nesting included); only :x is a real param.
+	await adapter.execStream('SELECT :x AS a /* outer /* inner :ghost */ */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e))
+	assert.equal(connected, 1) // reached connect -> buildMssqlQuery did not reject :ghost
+	assert.equal(events.length, 1)
+	assert.equal(events[0]!.kind, 'finish')
+	assert.doesNotMatch(events[0]!.error?.message ?? '', /param not found/)
+})
+
 test('mssql: an out param fails before connecting', async () => {
 	let connected = 0
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })

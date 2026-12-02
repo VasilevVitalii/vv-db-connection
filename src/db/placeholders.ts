@@ -39,11 +39,16 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 // thing is one string literal - an apostrophe inside it does not end it, and a :name
 // inside it is plain text, not a placeholder. The leading q/Q is matched without regard
 // to case (Oracle accepts q', Q', nq', NQ', ... - an optional leading n/N marks a
-// national-character literal). The bracket forms are listed first so a delimiter like [
-// never falls through to the generic named-group-with-backreference branch, and the
-// delimiter itself is a named group (?<q>.) so its backreference \k<q> cannot be knocked
+// national-character literal).
+// A paired delimiter closes only at the FULL closing sequence (matching bracket + '), so
+// the bracket itself may appear inside the text - q'{a}b :x}' is text "a}b :x". The
+// tempered dot stops at the first "<bracket>'" instead of the first bare bracket, which a
+// flat [^}]* would cut short (and a bare bracket + apostrophe pair inside the text would
+// otherwise fall through to the generic branch and be misparsed). The bracket forms are
+// listed first so a delimiter like [ never falls through to the generic branch, and the
+// generic delimiter is a named group (?<q>.) so its backreference \k<q> cannot be knocked
 // loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA).
-const ORA_Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[[^\]]*\]|\{[^}]*\}|\([^)]*\)|<[^>]*>|(?<q>.)[\s\S]*?\k<q>)'/
+const ORA_Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
 export const SQL_ATOM_ORA = new RegExp(`${ORA_Q_QUOTE.source}|${SQL_ATOM.source}`)
 
 // Calls fn for every :name placeholder that is real code - not inside a string literal, a
@@ -85,18 +90,25 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	})
 }
 
-// pg nests block comments (/* /* x */ y */); the flat SQL_ATOM block-comment alternative
-// stops at the first */ and would expose the tail of an outer comment, letting a :name
-// inside it be rewritten. This pre-pass masks every well-formed block comment - nesting
-// included - to a `<sep><index><sep>` token (no colon, so the placeholder scan cannot see
-// into it); the caller restores the tokens after mapPlaceholders. Strings, quoted
-// identifiers and line comments are copied through verbatim and stay in place for
-// SQL_ATOM_PG to handle, so a /* inside a string or identifier is not treated as a
-// comment. An unterminated block comment is left as-is (a SQL error, not this parser's
-// to fix). The separator is picked below from control characters absent from the input,
-// so it cannot collide with the text being masked - including a literal NUL, which would
-// otherwise break restore().
-export function maskPgBlockComments(sql: string): { masked: string; restore: (s: string) => string } {
+// SQL Server, Firebird and pg nest block comments (/* /* x */ y */); Oracle does not. The
+// flat SQL_ATOM block-comment alternative stops at the first */ and would expose the tail
+// of an outer comment, letting a :name inside it be rewritten. This pre-pass masks every
+// well-formed block comment - nesting included - to a `<sep><index><sep>` token (no colon,
+// so the placeholder scan cannot see into it); the caller restores the tokens after
+// mapPlaceholders. Strings, quoted identifiers and line comments are copied through verbatim
+// and stay in place for the dialect atom to handle, so a /* inside a string or identifier is
+// not treated as a comment. An unterminated block comment is left as-is (a SQL error, not
+// this parser's to fix). The separator is picked below from control characters absent from
+// the input, so it cannot collide with the text being masked - including a literal NUL, which
+// would otherwise break restore().
+//
+// `opts` turns on the dialect-specific literals that must also be skipped so a /* inside
+// them is not read as a comment: escapeStrings/`dollarQuotes` for pg (E'' and $tag$),
+// brackets for SQL Server ([...] quoted identifiers). Firebird needs none of them.
+export function maskBlockComments(
+	sql: string,
+	opts: { escapeStrings?: boolean; dollarQuotes?: boolean; brackets?: boolean } = {},
+): { masked: string; restore: (s: string) => string } {
 	const comments: string[] = []
 	// The mask token is `<sep><index><sep>`. sep must never occur in the input, or
 	// restore() would split a literal copy of it and rewrite that text into a comment.
@@ -110,7 +122,7 @@ export function maskPgBlockComments(sql: string): { masked: string; restore: (s:
 	let i = 0
 	while (i < sql.length) {
 		const c = sql[i]
-		if ((c === 'E' || c === 'e') && sql[i + 1] === "'" && !/[\w$]/.test(sql[i - 1] ?? '')) {
+		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !/[\w$]/.test(sql[i - 1] ?? '')) {
 			// pg escape string (E''): a backslash escapes the next character, so \' is
 			// not the end of the string. Skipped verbatim so a /* inside it stays text.
 			out += c + "'"; i += 2
@@ -152,7 +164,20 @@ export function maskPgBlockComments(sql: string): { masked: string; restore: (s:
 			}
 			continue
 		}
-		if (c === '$' && !/[\w$]/.test(sql[i - 1] ?? '')) {
+		if (opts.brackets && c === '[') {
+			// SQL Server bracket-quoted identifier: ]] escapes ] (same as SQL_ATOM_MSSQL).
+			out += c; i++
+			while (i < sql.length) {
+				out += sql[i]
+				if (sql[i] === ']') {
+					if (sql[i + 1] === ']') { out += ']'; i += 2; continue }
+					i++; break
+				}
+				i++
+			}
+			continue
+		}
+		if (opts.dollarQuotes && c === '$' && !/[\w$]/.test(sql[i - 1] ?? '')) {
 			// pg dollar-quoted string: $tag$...$tag$ or the empty $$...$$. The closer
 			// must repeat the tag, so a /* inside it is plain text, not a comment.
 			const dq = /^\$(?<tag>[A-Za-z_]\w*)?\$/.exec(sql.slice(i))
@@ -205,4 +230,10 @@ export function maskPgBlockComments(sql: string): { masked: string; restore: (s:
 			return r
 		},
 	}
+}
+
+// pg-specific wrapper: pg nests block comments and adds E'' strings and $tag$ dollar quotes
+// on top of the common literals.
+export function maskPgBlockComments(sql: string): { masked: string; restore: (s: string) => string } {
+	return maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
 }

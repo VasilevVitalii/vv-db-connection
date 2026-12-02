@@ -397,6 +397,13 @@ test('fb: execBlockBodyAt finds the AS outside parentheses, literals and comment
 	assert.equal(execBlockBodyAt('SELECT :a FROM t'), -1)
 })
 
+// Firebird nests block comments; an AS inside an outer comment must not be read as the
+// body opener (the flat /*...*/ stop at the first */ used to expose it).
+test('fb: execBlockBodyAt skips an AS inside a nested block comment', () => {
+	const q = 'EXECUTE BLOCK (p INTEGER = :p) /* outer /* AS */ still */ AS BEGIN END'
+	assert.equal(execBlockBodyAt(q), q.lastIndexOf('AS'))
+})
+
 test('fb: buildQuery leaves a non-EXECUTE BLOCK statement unbounded', () => {
 	assert.deepEqual(
 		buildQuery('SELECT * FROM t WHERE a = :a AND b = :b', [{ name: 'a', value: 1 }, { name: 'b', value: 2 }]),

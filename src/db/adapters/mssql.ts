@@ -3,7 +3,7 @@ import type { ISqlType } from 'mssql'
 import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, SQL_ATOM_MSSQL } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs } from '../helpers'
 
 // The done-watchdog window for a transaction exec with NO deadline (a bare
@@ -20,10 +20,14 @@ const MSSQL_TX_DONE_WATCHDOG_FALLBACK_MS = 15_000
 // undeclared @name and the error would surface only as a server-side "must declare the
 // variable".
 function buildMssqlQuery(query: string, params: TDbParam[]): string {
-	return mapPlaceholders(query, (name) => {
+	// SQL Server nests block comments; mask them (nesting included) before the placeholder
+	// scan so a :name inside an outer comment is not rewritten, then restore after.
+	const { masked, restore } = maskBlockComments(query, { brackets: true })
+	const rewritten = mapPlaceholders(masked, (name) => {
 		if (!params.some((p) => p.name === name)) throw new Error(`mssql: param not found: ${name}`)
 		return `@${name}`
 	}, undefined, SQL_ATOM_MSSQL)
+	return restore(rewritten)
 }
 
 // A forced parameter type (TDbParam.type) maps a driver-native type name ('DateTime2',

@@ -99,23 +99,71 @@ function fbSchema(output: FbColMeta[]): TDbCol[] {
 }
 
 
+// Skips one SQL atom starting at index i - a string literal, quoted identifier, line
+// comment or block comment - and returns the index just past it, or -1 when no atom starts
+// at i. Firebird (and SQL Server) nest block comments, so a flat `/*...*/` stop at the
+// first */ would cut an outer comment short and expose its tail as code; the block-comment
+// branch here balances /* against */ instead.
+function skipSqlAtom(sql: string, i: number): number {
+	const c = sql[i]
+	if (c === "'") {
+		i++
+		while (i < sql.length) {
+			if (sql[i] === "'") {
+				if (sql[i + 1] === "'") { i += 2; continue }
+				return i + 1
+			}
+			i++
+		}
+		return sql.length
+	}
+	if (c === '"') {
+		i++
+		while (i < sql.length) {
+			if (sql[i] === '"') {
+				if (sql[i + 1] === '"') { i += 2; continue }
+				return i + 1
+			}
+			i++
+		}
+		return sql.length
+	}
+	if (c === '-' && sql[i + 1] === '-') {
+		const nl = sql.indexOf('\n', i)
+		return nl < 0 ? sql.length : nl
+	}
+	if (c === '/' && sql[i + 1] === '*') {
+		let depth = 1
+		let j = i + 2
+		while (j < sql.length && depth > 0) {
+			if (sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; continue }
+			if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; continue }
+			j++
+		}
+		return j
+	}
+	return -1
+}
+
 // Index of the AS that closes the header of an EXECUTE BLOCK, or -1. Both lists the
 // header may carry - the input parameters and RETURNS - are parenthesized, so the AS
-// we want is the first one outside any parentheses, and outside literals and comments.
-// Exported for its unit test (the "as declare variable ..." header shape below is the
-// regression it guards).
+// we want is the first one outside any parentheses, and outside literals and comments
+// (block comments nesting included). Exported for its unit test (the "as declare
+// variable ..." header shape below is the regression it guards).
 export function execBlockBodyAt(query: string): number {
 	// EXECUTE and BLOCK may be separated by comments and whitespace, not just blanks
-	// ("/* c */ EXECUTE /* c */ BLOCK ..." is still an EXECUTE BLOCK). Match the two
-	// header keywords as SQL tokens so a comment cannot hide the header.
+	// ("/* c */ EXECUTE /* c */ BLOCK ..." is still an EXECUTE BLOCK).
 	if (!hasExecuteBlockHeader(query)) return -1
-	const scan = new RegExp(`${SQL_ATOM.source}|[()]|\\bAS\\b`, 'gi')
-	let depth  = 0
-	for (let m = scan.exec(query); m !== null; m = scan.exec(query)) {
-		const token = m[0]
-		if (token === '(')                  { depth++; continue }
-		if (token === ')')                  { depth--; continue }
-		if (depth === 0 && /^as$/i.test(token)) return m.index
+	let depth = 0
+	let i = 0
+	while (i < query.length) {
+		const c = query[i]
+		if (c === '(') { depth++; i++; continue }
+		if (c === ')') { depth--; i++; continue }
+		const j = skipSqlAtom(query, i)
+		if (j >= 0) { i = j; continue }
+		if (depth === 0 && (c === 'A' || c === 'a') && !/[\w]/.test(query[i - 1] ?? '') && /^as\b/i.test(query.slice(i))) return i
+		i++
 	}
 	return -1
 }
@@ -123,14 +171,13 @@ export function execBlockBodyAt(query: string): number {
 // Walks SQL atoms (comments, string literals, quoted identifiers) and whitespace to
 // check that the query opens with the two header keywords EXECUTE then BLOCK.
 function hasExecuteBlockHeader(query: string): boolean {
-	const atom = new RegExp(`^(?:${SQL_ATOM.source})`)
 	let i = 0
 	const skip = (): void => {
 		for (;;) {
 			while (i < query.length && /\s/.test(query.charAt(i))) i++
-			const m = atom.exec(query.slice(i))
-			if (m) { i += m[0].length; continue }
-			break
+			const j = skipSqlAtom(query, i)
+			if (j < 0) break
+			i = j
 		}
 	}
 	const kw = (word: string): boolean => {
