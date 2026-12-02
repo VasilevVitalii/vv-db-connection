@@ -332,6 +332,13 @@ def main():
             data = parse_json(content)
         except ValueError as e:
             print(f"итерация {it}: {e}", file=sys.stderr)
+            if it < args.max_iters:
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user",
+                                 "content": f"Ответ не является валидным JSON ({e}). "
+                                            "Верни ТОЛЬКО JSON без markdown/пояснений; "
+                                            "экранируй все обратные слэши и кавычки внутри строк."})
+                continue
             data = {"files": [], "debt_add": [], "agreed_add": [], "results": [],
                     "summary": f"ошибка парсинга ответа: {e}"}
 

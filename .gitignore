@@ -13,3 +13,7 @@ DECISIONS.md
 # ai: не публикуем локальные настройки .env и учёт расхода
 .ai/.env
 .ai/price.csv
+
+# python bytecode
+__pycache__/
+*.pyc
