@@ -105,7 +105,10 @@ function fbSchema(output: FbColMeta[]): TDbCol[] {
 // Exported for its unit test (the "as declare variable ..." header shape below is the
 // regression it guards).
 export function execBlockBodyAt(query: string): number {
-	if (!/^\s*EXECUTE\s+BLOCK\b/i.test(query)) return -1
+	// EXECUTE and BLOCK may be separated by comments and whitespace, not just blanks
+	// ("/* c */ EXECUTE /* c */ BLOCK ..." is still an EXECUTE BLOCK). Match the two
+	// header keywords as SQL tokens so a comment cannot hide the header.
+	if (!hasExecuteBlockHeader(query)) return -1
 	const scan = new RegExp(`${SQL_ATOM.source}|[()]|\\bAS\\b`, 'gi')
 	let depth  = 0
 	for (let m = scan.exec(query); m !== null; m = scan.exec(query)) {
@@ -115,6 +118,31 @@ export function execBlockBodyAt(query: string): number {
 		if (depth === 0 && /^as$/i.test(token)) return m.index
 	}
 	return -1
+}
+
+// Walks SQL atoms (comments, string literals, quoted identifiers) and whitespace to
+// check that the query opens with the two header keywords EXECUTE then BLOCK.
+function hasExecuteBlockHeader(query: string): boolean {
+	const atom = new RegExp(`^(?:${SQL_ATOM.source})`)
+	let i = 0
+	const skip = (): void => {
+		for (;;) {
+			while (i < query.length && /\s/.test(query.charAt(i))) i++
+			const m = atom.exec(query.slice(i))
+			if (m) { i += m[0].length; continue }
+			break
+		}
+	}
+	const kw = (word: string): boolean => {
+		const re = new RegExp(`^${word}\\b`, 'i')
+		const m = re.exec(query.slice(i))
+		if (m) { i += m[0].length; return true }
+		return false
+	}
+	skip()
+	if (!kw('EXECUTE')) return false
+	skip()
+	return kw('BLOCK')
 }
 
 // Converts :name placeholders to ? (positional) and collects values in order.
@@ -260,12 +288,14 @@ export class FbAdapter implements IDbAdapter {
 			}
 			fbLive.attach(options, (err, db) => {
 				if (err) done(reject)(err)
+				// A driver that answers without an error *and* without a connection has
+				// nothing to drop and nothing to use: resolving with undefined would make
+				// watchConnection() throw a TypeError inside its own .then handler. Reject
+				// with a plain Error so the caller maps it to a 'connect' failure.
+				else if (!db) done(reject)(new Error('fb: attach answered without an error and without a connection'))
 				// Given up while the attach was on its way: the connection that just came
 				// back has no one waiting for it - drop it instead of leaking the socket.
-				// A driver that answers without an error *and* without a connection has
-				// nothing to drop: calling into it would throw a TypeError inside the
-				// driver's own callback.
-				else if (settled) { if (db) dropConnection(db) }
+				else if (settled) dropConnection(db)
 				else done(resolve)(db)
 			})
 			// Capture the Connection this attach just created (node-firebird assigns it to

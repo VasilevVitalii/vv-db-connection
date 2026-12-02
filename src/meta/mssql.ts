@@ -19,6 +19,11 @@ const S = (r: Record<string, unknown>, k: string): string | null => (r[k] == nul
 const B = (r: Record<string, unknown>, k: string): boolean => r[k] === true || r[k] === 1 || r[k] === '1'
 const N = (r: Record<string, unknown>, k: string): number | null => (r[k] == null ? null : Number(r[k]))
 
+// Групповой ключ из нескольких идентификаторов. Склейка через '.' или '|' смешивала
+// объекты, чьи quoted identifiers сами содержат этот символ; сериализованный кортеж
+// различает любые значения.
+const gkey = (...parts: Array<string | null>): string => JSON.stringify(parts)
+
 const NON_SYSTEM = `(s.name NOT IN ('sys','INFORMATION_SCHEMA') AND s.name NOT LIKE 'db[_]%')`
 
 /** Длина строкового/бинарного столбца: null для LOB/max; для n*-типов — символы. */
@@ -99,12 +104,14 @@ export const mssqlCatalog: CatalogAdapter = {
 		const [head, cols, pk] = await Promise.all([
 			queryRows(
 				db,
+				// Only the types this API actually describes: an unconstrained sys.objects
+				// lookup reported a stored procedure (type 'P') as an existing table.
 				`SELECT o.type AS object_type, CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.objects o
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
-				 WHERE o.name = :table AND s.name = :schema`,
+				 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),
@@ -242,7 +249,7 @@ export const mssqlCatalog: CatalogAdapter = {
 
 		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
 		for (const r of cols.result) {
-			const key = `${String(r.schema_name)}.${String(r.table_name)}.${String(r.name)}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), S(r, 'name'))
 			let e = colMap.get(key)
 			if (!e) {
 				e = { columns: [], referencedColumns: [] }
@@ -255,7 +262,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		const out: ForeignKey[] = []
 		for (const r of meta.result) {
 			const name = String(r.name)
-			const key = `${String(r.schema_name)}.${String(r.table_name)}.${name}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
 			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
 			out.push({
 				name,
@@ -327,6 +334,8 @@ export const mssqlCatalog: CatalogAdapter = {
 			for (const r of rows.result) {
 				const name = String(r.name)
 				const type = String(r.type) === 'PK' ? ('primary_key' as const) : ('unique' as const)
+				// One query returns both kinds; a request for a single type must not leak the other.
+				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
 					c = { name, type, columns: [], expression: null }
@@ -403,10 +412,12 @@ export const mssqlCatalog: CatalogAdapter = {
 		const [meta, events] = await Promise.all([
 			queryRows(
 				db,
+				// sys.objects, not sys.tables: an INSTEAD OF trigger lives on a view, and
+				// joining only sys.tables silently dropped it.
 				`SELECT s.name AS schema_name, tr.name AS name, t.name AS table_name,
 				        tr.is_disabled AS is_disabled, tr.is_instead_of_trigger AS is_instead_of
 				 FROM sys.triggers tr
-				 JOIN sys.tables t ON t.object_id = tr.parent_id
+				 JOIN sys.objects t ON t.object_id = tr.parent_id AND t.type IN ('U','V')
 				 JOIN sys.schemas s ON s.schema_id = t.schema_id
 				 WHERE 1=1 ${schemaClause} ${tableClause}`,
 				params,
@@ -417,7 +428,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				`SELECT s.name AS schema_name, tr.name AS name, te.type AS event_type
 				 FROM sys.trigger_events te
 				 JOIN sys.triggers tr ON tr.object_id = te.object_id
-				 JOIN sys.tables t ON t.object_id = tr.parent_id
+				 JOIN sys.objects t ON t.object_id = tr.parent_id AND t.type IN ('U','V')
 				 JOIN sys.schemas s ON s.schema_id = t.schema_id
 				 WHERE 1=1 ${schemaClause} ${tableClause}`,
 				params,
@@ -429,7 +440,7 @@ export const mssqlCatalog: CatalogAdapter = {
 
 		const evMap = new Map<string, Array<'insert' | 'update' | 'delete'>>()
 		for (const r of events.result) {
-			const key = `${String(r.schema_name)}.${String(r.name)}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'name'))
 			const t = Number(r.event_type)
 			let arr = evMap.get(key)
 			if (!arr) {
@@ -444,7 +455,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		const out: TriggerInfo[] = []
 		for (const r of meta.result) {
 			const name = String(r.name)
-			const key = `${String(r.schema_name)}.${name}`
+			const key = gkey(S(r, 'schema_name'), name)
 			out.push({
 				schema: S(r, 'schema_name'),
 				name,

@@ -26,6 +26,10 @@ const N = (r: Record<string, unknown>, k: string): number | null => {
 	return v == null ? null : Number(v)
 }
 
+// Групповой ключ из нескольких идентификаторов: сериализованный кортеж не смешивает
+// объекты, чьи quoted identifiers содержат '.' или '|'.
+const gkey = (...parts: Array<string | null>): string => JSON.stringify(parts)
+
 const LOB = new Set(['clob', 'nclob', 'blob', 'bfile', 'long', 'long raw', 'xmltype'])
 
 function refAction(rule: string | null): ReferentialAction {
@@ -93,17 +97,39 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async describeTable(db, o) {
-		const schema = o.schema ?? null
-		const [head, cols, pk] = await Promise.all([
-			queryRows(
-				db,
-				`SELECT o.object_type AS object_type, c.comments AS obj_comment
-				 FROM all_objects o
-				 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-				 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
-				[p('schema', schema), p('table_name', o.table)],
-				o,
-			),
+		// Resolve the name to ONE object first: with no schema the search spans all owners, and
+		// the old code took the type/comment from the first match while reading columns and PK
+		// from every match - describing a table that does not exist.
+		const head = await queryRows(
+			db,
+			`SELECT o.owner AS schema_name, o.object_type AS object_type, c.comments AS obj_comment
+			 FROM all_objects o
+			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
+			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
+			[p('schema', o.schema ?? null), p('table_name', o.table)],
+			o,
+		)
+		if (!head.ok) return head
+		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
+		// проглотил бы опечатку в имени.
+		if (head.result.length === 0) {
+			const name = o.schema ? `${o.schema}.${o.table}` : o.table
+			return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+		}
+		const owners = new Set<string>()
+		for (const r of head.result) owners.add((S(r, 'schema_name') ?? '').toUpperCase())
+		if (owners.size > 1) {
+			return {
+				ok: false,
+				error: {
+					message: `ambiguous object: ${o.table} exists in ${owners.size} schemas (${[...owners].join(', ')}); pass an explicit schema`,
+					kind: 'query',
+					code: 'AMBIGUOUS_OBJECT',
+				},
+			}
+		}
+		const owner = S(head.result[0]!, 'schema_name')
+		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.column_name AS name,
@@ -114,9 +140,9 @@ export const oraCatalog: CatalogAdapter = {
 				 FROM all_tab_columns c
 				 LEFT JOIN all_col_comments cc
 				   ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name
-				 WHERE (UPPER(c.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(c.table_name) = UPPER(:table_name)
+				 WHERE UPPER(c.owner) = UPPER(:schema) AND UPPER(c.table_name) = UPPER(:table_name)
 				 ORDER BY c.column_id`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('schema', owner), p('table_name', o.table)],
 				o,
 			),
 			queryRows(
@@ -124,25 +150,17 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT col.column_name AS name
 				 FROM all_constraints con
 				 JOIN all_cons_columns col ON col.owner = con.owner AND col.constraint_name = con.constraint_name
-				 WHERE (UPPER(con.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(con.table_name) = UPPER(:table_name) AND con.constraint_type = 'P'
+				 WHERE UPPER(con.owner) = UPPER(:schema) AND UPPER(con.table_name) = UPPER(:table_name) AND con.constraint_type = 'P'
 				 ORDER BY col.position`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('schema', owner), p('table_name', o.table)],
 				o,
 			),
 		])
-		if (!head.ok) return head
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
-		// проглотил бы опечатку в имени.
-		if (head.result.length === 0) {
-			const name = o.schema ? `${o.schema}.${o.table}` : o.table
-			return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
-		}
-
-		const objectType: 'table' | 'view' = head.result.length > 0 && S(head.result[0]!, 'object_type') === 'VIEW' ? 'view' : 'table'
-		const comment = head.result.length > 0 ? S(head.result[0]!, 'obj_comment') : null
+		const objectType: 'table' | 'view' = S(head.result[0]!, 'object_type') === 'VIEW' ? 'view' : 'table'
+		const comment = S(head.result[0]!, 'obj_comment')
 		const pkNames = pk.result.map((r) => S(r, 'name')!)
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
@@ -229,7 +247,7 @@ export const oraCatalog: CatalogAdapter = {
 
 		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
 		for (const r of cols.result) {
-			const key = `${S(r, 'schema_name')}.${S(r, 'table_name')}.${S(r, 'name')}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), S(r, 'name'))
 			let e = colMap.get(key)
 			if (!e) {
 				e = { columns: [], referencedColumns: [] }
@@ -242,7 +260,7 @@ export const oraCatalog: CatalogAdapter = {
 		const out: ForeignKey[] = []
 		for (const r of meta.result) {
 			const name = S(r, 'name')!
-			const key = `${S(r, 'schema_name')}.${S(r, 'table_name')}.${name}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
 			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
 			out.push({
 				name,
@@ -288,11 +306,12 @@ export const oraCatalog: CatalogAdapter = {
 		// Индекс и PK сопоставляются по владельцу индекса: у индекса это i.owner, у
 		// ограничения — c.index_owner (а не c.owner/владелец таблицы). Индекс, обслуживающий
 		// PK, может лежать в другой схеме, и имя индекса уникально только внутри владельца.
-		const pkIndexes = new Set(pkIdx.result.map((r) => `${S(r, 'owner')}|${S(r, 'index_name')}`))
+		// Ключ — сериализованный кортеж: quoted identifier может содержать '|'.
+		const pkIndexes = new Set(pkIdx.result.map((r) => gkey(S(r, 'owner'), S(r, 'index_name'))))
 		const map = new Map<string, IndexInfo>()
 		for (const r of rows.result) {
 			const name = S(r, 'name')!
-			const key = `${S(r, 'owner')}|${name}`
+			const key = gkey(S(r, 'owner'), name)
 			let idx = map.get(key)
 			if (!idx) {
 				idx = {
@@ -329,8 +348,10 @@ export const oraCatalog: CatalogAdapter = {
 			const map = new Map<string, ConstraintInfo>()
 			for (const r of rows.result) {
 				const name = S(r, 'name')!
-				const key = `${S(r, 'owner')}|${name}`
+				const key = gkey(S(r, 'owner'), name)
 				const type = S(r, 'type')! === 'P' ? ('primary_key' as const) : ('unique' as const)
+				// P and U come back from the one query: a request for a single type must not leak the other.
+				if (want !== undefined && want !== type) continue
 				let c = map.get(key)
 				if (!c) {
 					c = { name, type, columns: [], expression: null }

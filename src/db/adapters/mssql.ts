@@ -260,7 +260,12 @@ export class MssqlAdapter implements IDbAdapter {
 				settle()
 			})
 
-			request.query(q)
+			// The request is an EventEmitter, but query() also returns a promise: in
+			// streaming mode the driver can reject that promise without ever emitting
+			// 'error', and an ignored rejection would strand the call (no finish). The
+			// settle is guarded by `done`, so a later 'error'/'done' cannot double-fire.
+			// Mocks using the callback-only shape return undefined - guard the chain.
+			request.query(q)?.catch((err: unknown) => settle(toDbError(err, 'query')))
 		})
 	}
 

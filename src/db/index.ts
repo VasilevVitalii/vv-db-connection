@@ -406,7 +406,7 @@ export class DbConnection {
 		// Reserve this call's slot BEFORE the liveness decision: _ensureLiveness starts a ping
 		// only when this call is the sole admitted one (_active === 1), and holding the slot
 		// from here (rather than after the ping) closes the window where the ping's shared
-		// promise is cleared but its waiters have not re-entered the adapter - without it a new
+		// promise is cleared but its waiters have not yet re-entered the adapter - without it a new
 		// call would see _active === 0 and start a second ping while the first was still in
 		// flight. The slot is released when the adapter call settles (run.then below), or by an
 		// explicit decrement on the paths that never launch it (abort while waiting on the ping,
@@ -665,9 +665,12 @@ export class DbConnection {
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
 		let adapter: IDbAdapter
 		try {
-			adapter = await this._adapter()
+			// The shared load must not be cancelled for everyone, but a cancellation while it
+			// is still running must end THIS call as aborted now, not wait out the load and
+			// then report its outcome (or a 'connect' failure) instead.
+			adapter = await awaitWithSignal(this._adapter(), options?.signal)
 		} catch (err) {
-			return { ok: false, error: toDbError(err, 'connect') }
+			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
 		}
 		const res = await this.exec(adapter.versionQuery(), [], options)
 		if (res.ok) {
@@ -753,10 +756,16 @@ export class DbConnection {
 		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 		let adapter: IDbAdapter
 		try {
-			adapter = await this._adapter()
+			// Same as execStream: a cancellation while the shared load is still running ends
+			// THIS call as aborted now instead of waiting out the load and then reporting a
+			// 'connect' error.
+			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
 		}
+		// The signal may have aborted right after the load resolved: do not open a
+		// transaction the caller has already given up on.
+		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 		return adapter.execTxDynamic(cb, timeoutMs, signal)
 	}
 
@@ -782,9 +791,11 @@ export class DbConnection {
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
 		let adapter: IDbAdapter
 		try {
-			adapter = await this._adapter()
+			// A cancellation during the shared load must end THIS call as aborted, exactly as
+			// execStream's load does - without cancelling the load itself.
+			adapter = await awaitWithSignal(this._adapter(), options?.signal)
 		} catch (err) {
-			return { ok: false, error: toDbError(err, 'connect') }
+			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
 		}
 		const res = await this.exec(adapter.pingQuery(), [], options)
 		if (!res.ok) return { ok: false, error: res.error }

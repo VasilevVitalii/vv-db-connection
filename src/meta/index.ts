@@ -67,7 +67,12 @@ function unsupportedCatalog(kind: TDbKind): CatalogAdapter {
 }
 
 export function getCatalog(kind: TDbKind): CatalogAdapter {
-	const catalog = (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
+	// Own-property check: a plain lookup like catalogs['constructor'] finds
+	// Object.prototype's member and would return it as if it were a catalog, so an unknown
+	// kind named after a prototype member threw a TypeError instead of answering TResult.
+	const catalog = Object.hasOwn(catalogs, kind)
+		? (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
+		: undefined
 	return catalog ?? unsupportedCatalog(kind)
 }
 

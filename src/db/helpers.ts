@@ -35,6 +35,12 @@ export function isDbError(err: unknown): err is TDbError {
 		&& (e.code != null || e.stack != null)
 }
 
+// The pool defaults OraAdapter passes to oracledb.createPool. assertOraPool compares the
+// EFFECTIVE values - the ones the driver will actually receive - so a configuration that
+// only sets poolMin is still checked against the default poolMax.
+const ORA_POOL_MIN_DEFAULT = 0
+const ORA_POOL_MAX_DEFAULT = 4
+
 // Validates Oracle pool-sizing parameters the way connectTimeout is: a negative, fractional
 // or NaN poolMin/poolMax/poolIncrement/queueTimeout is a programming error that must reject
 // at construction, before the oracledb driver is loaded (see DbConnection). OraAdapter
@@ -54,8 +60,13 @@ export function assertOraPool(p: {
 	nonNegInt('poolMax', p.poolMax, 1)
 	nonNegInt('poolIncrement', p.poolIncrement, 1)
 	nonNegInt('queueTimeout', p.queueTimeout, 0)
-	if (p.poolMin !== undefined && p.poolMax !== undefined && p.poolMin > p.poolMax) {
-		throw new TypeError('ora: poolMin must not exceed poolMax')
+	// Compare the effective pair: `{ poolMin: 5 }` used to pass (poolMax was not given),
+	// while the adapter then sent poolMax: 4 and the driver failed only on the first
+	// connect. The defaults here mirror the ones OraAdapter passes.
+	const poolMin = p.poolMin ?? ORA_POOL_MIN_DEFAULT
+	const poolMax = p.poolMax ?? ORA_POOL_MAX_DEFAULT
+	if (poolMin > poolMax) {
+		throw new TypeError(`ora: poolMin (${poolMin}) must not exceed poolMax (${poolMax})`)
 	}
 }
 
@@ -99,6 +110,10 @@ export function withTxTimeout<T>(
 	return new Promise<TResult<T, TDbError>>((resolve) => {
 		let settled = false
 		let timer: ReturnType<typeof setTimeout> | undefined
+		// Whether the body has already reached its COMMIT phase (armCommitDeadline was
+		// called). From that point on an external abort can no longer promise the server
+		// did not commit (see onExternalAbort).
+		let commitPhase = false
 		// Lifts the main deadline before the COMMIT teardown and, in its place, arms a
 		// "hard" timer of the same duration that bounds the commit phase itself. A deadline
 		// firing mid-COMMIT must not report 'timeout' (the server may already have
@@ -111,6 +126,9 @@ export function withTxTimeout<T>(
 			// outlive the call, keep the event loop alive for timeoutMs and re-abort a dead
 			// controller.
 			if (settled) return
+			// Past this point the COMMIT was (or is about to be) sent: an external abort now
+			// has an ambiguous outcome, not a guaranteed no-op.
+			commitPhase = true
 			if (timer) clearTimeout(timer)
 			if (!hasDeadline) { timer = undefined; return }
 			timer = setTimeout(() => {
@@ -130,7 +148,14 @@ export function withTxTimeout<T>(
 		}
 		const onExternalAbort = (): void => {
 			controller.abort(external!.reason)
-			settle({ ok: false, error: abortedError(external!.reason) })
+			// Keep kind 'aborted' for compatibility, but tell the two phases apart: before
+			// the COMMIT the transaction is guaranteed not to have committed ('ABORTED'),
+			// after it the server may already have applied it ('COMMIT_ABORTED'), so a
+			// retry must be idempotent.
+			settle({
+				ok: false,
+				error: commitPhase ? commitAbortedError(external!.reason) : abortedError(external!.reason),
+			})
 		}
 		if (hasDeadline) {
 			timer = setTimeout(() => {
@@ -162,6 +187,18 @@ function abortedError(reason: unknown): TDbError {
 		// normally carries one, but one constructed oddly can hold `stack: undefined`,
 		// which must not surface as an explicit `stack: undefined` key.
 		...(stack != null ? { stack } : {}),
+	}
+}
+
+// An external abort that landed AFTER the COMMIT was sent: the transaction may already be
+// committed, so the outcome is ambiguous (exactly like COMMIT_TIMEOUT). kind stays
+// 'aborted' for compatibility; the distinct code is what a retry loop must key on.
+function commitAbortedError(reason: unknown): TDbError {
+	const base = abortedError(reason)
+	return {
+		...base,
+		message: `${base.message} (COMMIT outcome unknown)`,
+		code: 'COMMIT_ABORTED',
 	}
 }
 
@@ -238,13 +275,18 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 	})
 }
 
+// setTimeout stores its delay in a signed 32-bit int; anything above this is clamped to
+// 1 ms by Node, so a "long" deadline would fire almost immediately.
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 // Validates a timeout option: undefined and 0 are the "no deadline" sentinel, anything
-// else must be a finite non-negative number of milliseconds. A negative value would fire
-// the timer at once, NaN too, and Infinity would disable it - none is a meaningful
+// else must be a finite non-negative number of milliseconds within the range setTimeout
+// actually honours. A negative value would fire the timer at once, NaN too, Infinity would
+// disable it and a value above MAX_TIMEOUT_MS is clamped to 1 ms - none is a meaningful
 // deadline. Throws a TypeError naming the option, so the caller fails as the programming
 // error it is instead of getting "instant" or "never".
 export function assertTimeoutMs(label: string, ms: number | undefined): void {
-	if (ms !== undefined && ms !== 0 && (!Number.isFinite(ms) || ms < 0)) {
-		throw new TypeError(`${label} must be a non-negative finite number of milliseconds, got ${ms}`)
+	if (ms !== undefined && ms !== 0 && (!Number.isFinite(ms) || ms < 0 || ms > MAX_TIMEOUT_MS)) {
+		throw new TypeError(`${label} must be a non-negative finite number of milliseconds not exceeding ${MAX_TIMEOUT_MS}, got ${ms}`)
 	}
 }

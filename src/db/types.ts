@@ -41,12 +41,16 @@ export type TDbRes = {
 // gdscode for firebird), and `message` is the human text. Two failures are told apart by
 // `code`/`kind`, not by parsing `message`. The library itself also emits a small fixed
 // set of synthetic codes (never a driver code): 'TIMEOUT' (deadline/idle expiry),
-// 'ABORTED' (an external abort), 'COMMIT_TIMEOUT' (the commit deadline fired and the
-// outcome is unknown), 'FB_CONN_LOST' (a firebird connection died mid-work),
-// 'NO_SUCH_TABLE' (describeTable found no such table/view) and 'NO_VERSION' (version()
-// got no row back). In a transaction: 'tx' is the begin/commit itself failing, 'query' is
-// a statement failing, 'user' is the transaction callback's own code throwing - so a
-// retry loop can tell "my bug" from "the database said no".
+// 'ABORTED' (an external abort before the COMMIT was sent), 'COMMIT_ABORTED' (an external
+// abort after the COMMIT was sent - the outcome is unknown), 'COMMIT_TIMEOUT' (the commit
+// deadline fired and the outcome is unknown), 'COMMIT_ROLLED_BACK' (pg answered COMMIT
+// with the ROLLBACK tag: the transaction was in a failed state and nothing was applied),
+// 'FB_CONN_LOST' (a firebird connection died mid-work), 'NO_SUCH_TABLE' (describeTable
+// found no such table/view), 'AMBIGUOUS_OBJECT' (describeTable matched the same object
+// name in several schemas) and 'NO_VERSION' (version() got no row back). In a transaction:
+// 'tx' is the begin/commit itself failing, 'query' is a statement failing, 'user' is the
+// transaction callback's own code throwing - so a retry loop can tell "my bug" from "the
+// database said no".
 // The single source for the kind literals. isDbError (helpers.ts) checks membership
 // against this array, so a kind added here is recognised there automatically instead of
 // the two hand-duplicated lists drifting apart (an unknown kind used to fall through to

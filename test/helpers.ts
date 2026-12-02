@@ -66,6 +66,15 @@ export function connPort(conn: TConnectionParam): number {
 	}
 }
 
+// A run-wide identifier for scratch objects: a parallel job, a leftover from a previous
+// run or an unrelated table with the same name can then neither be dropped nor collide.
+const RUN_ID = (process.pid.toString(36) + Date.now().toString(36)).slice(-12)
+let scratchSeq = 0
+function scratchName(base: string): string {
+	scratchSeq += 1
+	return `${base}_${RUN_ID}_${scratchSeq}`
+}
+
 // selectOne returns exactly one row with one column. Every adapter accepts the `:name`
 // parameter syntax in exec, execStream and execTxDynamic alike — each translates it to
 // its own native form. The returned column name differs per database (v vs V), so the
@@ -80,6 +89,18 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// Release the pool after the suite: an idle oracledb pool keeps a ref'd handle
 	// alive, so without this the test process never exits cleanly.
 	after(async () => { await db.close() })
+
+	// The scratch table gets a unique name for this run; only the object this run created
+	// is ever dropped (never a fixed name that may belong to someone else).
+	const baseTable = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][\w$#]*)/i.exec(dml.create)?.[1] ?? null
+	const table = baseTable === null ? null : scratchName(baseTable)
+	const withName = (statement: string): string =>
+		baseTable === null || table === null ? statement : statement.split(baseTable).join(table)
+	const create = withName(dml.create)
+	const insert = withName(dml.insert)
+	const update = withName(dml.update)
+	const del = withName(dml.del)
+	const drop = withName(dml.drop)
 
 	test(`${name} ping`, { skip }, async () => {
 		const r = await db.ping()
@@ -164,9 +185,6 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// review2 §2.3: DML streams an empty schema, then a rowsAffected count, then
 	// finish - never a row - and exec() exposes the same count on its buffered result.
 	test(`${name} rowsAffected on DML`, { skip }, async () => {
-		// Drop a table left over from an interrupted run; "no such table" is ignored.
-		await db.exec(dml.drop, [])
-
 		const collect = async (sql: string) => {
 			const kinds: string[] = []
 			let count = -1
@@ -179,26 +197,27 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			return { kinds, count }
 		}
 
-		const created = await db.exec(dml.create, [])
+		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
 		try {
-			const ins = await collect(dml.insert)
+			const ins = await collect(insert)
 			assert.deepEqual(ins.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(ins.count, 1)
 
-			const upd = await collect(dml.update)
+			const upd = await collect(update)
 			assert.deepEqual(upd.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(upd.count, 1)
 
-			const del = await collect(dml.del)
-			assert.deepEqual(del.kinds, ['schema', 'rowsAffected', 'finish'])
-			assert.equal(del.count, 1)
+			const dl = await collect(del)
+			assert.deepEqual(dl.kinds, ['schema', 'rowsAffected', 'finish'])
+			assert.equal(dl.count, 1)
 
-			const reIns = await db.exec(dml.insert, [])
+			const reIns = await db.exec(insert, [])
 			assert.equal(reIns.ok, true, reIns.ok ? '' : reIns.error.message)
 			if (reIns.ok) assert.equal(reIns.result[0]?.rowsAffected, 1)
 		} finally {
-			await db.exec(dml.drop, [])
+			await db.exec(drop, [])
 		}
 	})
 
@@ -207,25 +226,25 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// unified the contract across all four dialects: DML reports rowsAffected, a SELECT
 	// leaves it unset (its row count is not a "rows affected" count).
 	test(`${name} execTxDynamic reports rowsAffected for DML and returns the value`, { skip }, async () => {
-		await db.exec(dml.drop, [])
-		const created = await db.exec(dml.create, [])
+		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
 		try {
 			const r = await db.execTxDynamic<number>(async (exec) => {
-				const ins = await exec(dml.insert, [])
+				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1, 'tx INSERT must report rowsAffected')
-				const upd = await exec(dml.update, [])
+				const upd = await exec(update, [])
 				assert.equal(upd.rowsAffected, 1, 'tx UPDATE must report rowsAffected')
 				const sel = await exec(selectOne, [{ name: 'v', value: 'x' }])
 				assert.equal(sel.rowsAffected, undefined, 'tx SELECT must not report rowsAffected')
-				const del = await exec(dml.del, [])
-				assert.equal(del.rowsAffected, 1, 'tx DELETE must report rowsAffected')
+				const dl = await exec(del, [])
+				assert.equal(dl.rowsAffected, 1, 'tx DELETE must report rowsAffected')
 				return 42
 			})
 			assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 			if (r.ok) assert.equal(r.result, 42, 'tx value must come back as result')
 		} finally {
-			await db.exec(dml.drop, [])
+			await db.exec(drop, [])
 		}
 	})
 }

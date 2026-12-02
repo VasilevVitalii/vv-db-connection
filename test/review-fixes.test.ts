@@ -1,0 +1,330 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { createRequire } from 'node:module'
+import oracledb from 'oracledb'
+import { Pool, type PoolClient } from 'pg'
+import { DbConnection } from '../src/index'
+import { assertOraPool, assertTimeoutMs, withTxTimeout } from '../src/db/helpers'
+import { mapPlaceholders, SQL_ATOM_MSSQL } from '../src/db/placeholders'
+import { FbAdapter, buildQuery } from '../src/db/adapters/fb'
+import { MssqlAdapter } from '../src/db/adapters/mssql'
+import { OraAdapter, isRowQuery } from '../src/db/adapters/ora'
+import { PgAdapter, toSchema } from '../src/db/adapters/pg'
+import { pgCatalog } from '../src/meta/pg'
+import { mssqlCatalog } from '../src/meta/mssql'
+import { oraCatalog } from '../src/meta/ora'
+import type { DbConnection as DbConnectionType } from '../src/db'
+import type { TConnFb, TConnMssql, TConnOra, TConnPg, TConnectionParam } from '../src/db/connection'
+import type { IDbAdapter, TDbError, TDbStreamEvent, TResult } from '../src/db/types'
+
+const pgConn = (): TConnPg => ({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' })
+const mssqlConn = (): TConnMssql => ({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+const oraConn = (): TConnOra => ({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' })
+const fbConn = (): TConnFb => ({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' })
+
+// --- 1. Oracle pool sizing compares the effective pair ------------------------------------
+
+test('ora: poolMin is checked against the effective poolMax default', () => {
+	assert.throws(() => assertOraPool({ poolMin: 5 }), TypeError)
+	assert.throws(() => new OraAdapter({ ...oraConn(), poolMin: 5 }), TypeError)
+	assert.throws(() => new DbConnection({ ...oraConn(), poolMin: 5 }), TypeError)
+	assert.doesNotThrow(() => assertOraPool({ poolMin: 4 }))
+	assert.doesNotThrow(() => assertOraPool({ poolMin: 5, poolMax: 8 }))
+})
+
+// --- 2. External abort after COMMIT is ambiguous ------------------------------------------
+
+test('withTxTimeout: an external abort during the commit phase carries COMMIT_ABORTED', async () => {
+	const ac = new AbortController()
+	const r = await withTxTimeout<unknown>(undefined, async (_signal, armCommitDeadline) => {
+		armCommitDeadline()
+		ac.abort(new Error('cancel mid-commit'))
+		await new Promise<never>(() => {})
+		return { ok: true as const, result: undefined }
+	}, ac.signal)
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'aborted')
+		assert.equal(r.error.code, 'COMMIT_ABORTED')
+	}
+})
+
+test('withTxTimeout: an external abort before the commit phase keeps the plain ABORTED code', async () => {
+	const ac = new AbortController()
+	const p = withTxTimeout(undefined, async (signal) => {
+		await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+		return { ok: true as const, result: 1 }
+	}, ac.signal)
+	ac.abort(new Error('cancel before commit'))
+	const res = await p
+	assert.equal(res.ok, false)
+	if (!res.ok) {
+		assert.equal(res.error.kind, 'aborted')
+		assert.equal(res.error.code, 'ABORTED')
+	}
+})
+
+// --- 3. Deadlines above the setTimeout range are rejected ---------------------------------
+
+test('assertTimeoutMs rejects a deadline above the setTimeout 32-bit limit', async () => {
+	assert.throws(() => assertTimeoutMs('x', 2_147_483_648), /non-negative finite number of milliseconds/)
+	assert.doesNotThrow(() => assertTimeoutMs('x', 2_147_483_647))
+	const db = new DbConnection(pgConn())
+	await assert.rejects(() => db.execStream('SELECT 1', [], () => {}, { firstDataTimeoutMs: 2_147_483_648 }), TypeError)
+})
+
+// --- 4. version/ping/execTxDynamic honour a cancel during the adapter load ----------------
+
+test('version/ping/execTxDynamic end as aborted when the signal aborts during the adapter load', async () => {
+	type TCall = (db: DbConnection, signal: AbortSignal) => Promise<TResult<unknown, TDbError>>
+	const calls: TCall[] = [
+		(db, signal) => db.version({ signal }),
+		(db, signal) => db.ping({ signal }),
+		(db, signal) => db.execTxDynamic(async () => {}, { signal }),
+	]
+	for (const call of calls) {
+		const db = new DbConnection(pgConn())
+		let started!: () => void
+		const loadStarted = new Promise<void>((resolve) => { started = resolve })
+		;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => {
+			started()
+			await new Promise<never>(() => {})
+			throw new Error('unreachable')
+		}
+		const ac = new AbortController()
+		const p = call(db, ac.signal)
+		await loadStarted
+		ac.abort()
+		const r = await p
+		assert.equal(r.ok, false)
+		assert.equal((r.error as TDbError).kind, 'aborted')
+	}
+})
+
+// --- 5. MSSQL bracket identifiers allow the ]] escape -------------------------------------
+
+test('mssql: a ]] pair inside a bracket-quoted identifier keeps the following colon as text', () => {
+	const toAt = (name: string): string => `@${name}`
+	assert.equal(
+		mapPlaceholders('SELECT [a]]b:c] AS x, :v', toAt, undefined, SQL_ATOM_MSSQL),
+		'SELECT [a]]b:c] AS x, @v',
+	)
+	// The plain form still works.
+	assert.equal(mapPlaceholders('SELECT [a:b] AS x, :v', toAt, undefined, SQL_ATOM_MSSQL), 'SELECT [a:b] AS x, @v')
+})
+
+// --- 6. fb EXECUTE BLOCK header recognition skips comments --------------------------------
+
+test('fb: EXECUTE BLOCK is recognised with comments around its keywords', () => {
+	const { sql, values } = buildQuery(
+		'/* c */ EXECUTE /* c */ BLOCK (p INTEGER = :p) RETURNS (r INTEGER) AS DECLARE VARIABLE x INTEGER; BEGIN r = :p; x = :x; END',
+		[{ name: 'p', value: 7 }],
+	)
+	assert.equal(
+		sql,
+		'/* c */ EXECUTE /* c */ BLOCK (p INTEGER = ?) RETURNS (r INTEGER) AS DECLARE VARIABLE x INTEGER; BEGIN r = :p; x = :x; END',
+	)
+	assert.deepEqual(values, [7])
+})
+
+// --- 7. fb attach without a connection is rejected ----------------------------------------
+
+const fbLive = createRequire(import.meta.url)('node-firebird') as {
+	connection?: unknown
+	attach: (options: unknown, callback: (err: unknown, db: unknown) => void) => void
+}
+
+test('fb: an attach that answers with neither an error nor a connection is rejected', async (t) => {
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => { cb(null, undefined) })
+	const adapter = new FbAdapter(fbConn())
+	const events: TDbStreamEvent[] = []
+	await adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e))
+	assert.equal(events.length, 1)
+	const fin = events[0] as { kind: 'finish'; error?: TDbError }
+	assert.equal(fin.kind, 'finish')
+	assert.equal(fin.error?.kind, 'connect')
+})
+
+// --- 8. mssql rejected streaming query promise --------------------------------------------
+
+class RejectingRequest extends EventEmitter {
+	stream = false
+	input(): void {}
+	query(): Promise<never> { return Promise.reject(new Error('stream boom')) }
+}
+
+test('mssql: a rejected streaming query promise still ends the call with one finish', async () => {
+	const req = new RejectingRequest()
+	const adapter = new MssqlAdapter(mssqlConn())
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
+	const events: TDbStreamEvent[] = []
+	await adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e))
+	assert.equal(events.length, 1)
+	const fin = events[0] as { kind: 'finish'; error?: TDbError }
+	assert.equal(fin.kind, 'finish')
+	assert.equal(fin.error?.kind, 'query')
+	assert.equal(fin.error?.message, 'stream boom')
+})
+
+// --- 9. ora: comments after an opening paren; rows on res.resultSet -----------------------
+
+test('ora: isRowQuery skips comments after an opening paren', () => {
+	assert.equal(isRowQuery('(/* c */ SELECT 1 FROM dual)'), true)
+	assert.equal(isRowQuery('( -- c\n WITH x AS (SELECT 1 AS a) SELECT a FROM x)'), true)
+	assert.equal(isRowQuery('(/* c */ UPDATE t SET x = 1)'), false)
+})
+
+test('ora: rows returned on res.resultSet by the execute path are emitted, not dropped', async (t) => {
+	let closed = 0
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({
+			resultSet: {
+				metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }],
+				getRows: async () => [{ V: 1 }, { V: 2 }],
+				close: async () => { closed += 1 },
+			},
+			rowsAffected: undefined,
+			implicitResults: undefined,
+			outBinds: undefined,
+		}),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter(oraConn())
+	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
+	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string }))
+
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'finish'])
+	assert.equal(events[0]!.schema?.[0]?.name, 'V')
+	assert.deepEqual(events[2]!.row, { V: 2 })
+	assert.equal(closed, 1, 'the returned ResultSet must be closed')
+})
+
+// --- 10. pg typmod decoding for bit/varbit and a negative numeric scale -------------------
+
+test('pg: toSchema decodes bit/varbit length and a negative numeric scale', () => {
+	const field = (name: string, dataTypeID: number, dataTypeModifier: number) => ({
+		name, tableID: 0, columnID: 0, dataTypeID, dataTypeSize: -1, dataTypeModifier, format: 'text' as const,
+	})
+	const schema = toSchema([
+		field('b', 1560, 8),
+		field('vb', 1562, 3),
+		field('n', 1700, ((2 << 16) | (-3 & 0x7ff)) + 4),
+		field('v', 1043, 24),
+	])
+	assert.equal(schema[0]!.len, 8)
+	assert.equal(schema[1]!.len, 3)
+	assert.equal(schema[2]!.precision, 2)
+	assert.equal(schema[2]!.scale, -3)
+	assert.equal(schema[3]!.len, 20)
+})
+
+// --- 11. pg COMMIT answered with the ROLLBACK tag -----------------------------------------
+
+test('pg: a COMMIT answered with the ROLLBACK tag is reported as a tx error', async (t) => {
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			return { rows: [], rowCount: null, command: text === 'COMMIT' ? 'ROLLBACK' : text }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter(pgConn())
+	const r = await adapter.execTxDynamic(async () => {})
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'tx')
+		assert.equal(r.error.code, 'COMMIT_ROLLED_BACK')
+	}
+})
+
+// --- meta tests helper --------------------------------------------------------------------
+
+function captureDb(rowsFor: (statement: string) => Record<string, unknown>[]): { db: DbConnectionType; statements: string[] } {
+	const statements: string[] = []
+	const db = {
+		exec: async (statement: string): Promise<TResult<Array<{ schema: never[]; rows: Record<string, unknown>[] }>, TDbError>> => {
+			statements.push(statement)
+			return { ok: true, result: [{ schema: [], rows: rowsFor(statement) }] }
+		},
+	} as unknown as DbConnectionType
+	return { db, statements }
+}
+
+// --- 12. listConstraints filters to the requested type ------------------------------------
+
+test('meta: listConstraints returns only the requested type (pg)', async () => {
+	const pg = captureDb((statement) => {
+		if (statement.includes("con.contype IN ('p','u')")) {
+			return [
+				{ name: 'pk_t', type: 'p', column_name: 'id' },
+				{ name: 'uq_t', type: 'u', column_name: 'x' },
+			]
+		}
+		return []
+	})
+	const r = await pgCatalog.listConstraints(pg.db, { schema: null, table: 't', type: 'primary_key' })
+	assert.equal(r.ok, true)
+	if (r.ok) assert.deepEqual(r.result.map((c) => c.name), ['pk_t'])
+})
+
+// --- 13. prototype members as unknown kinds -----------------------------------------------
+
+test('meta: an unknown kind named after a prototype member still answers through TResult', async () => {
+	for (const kind of ['constructor', 'toString', 'hasOwnProperty']) {
+		const db = new DbConnection({ kind } as unknown as TConnectionParam)
+		const r = await db.meta.listTables()
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'connect')
+	}
+})
+
+// --- 14. describeTable restricts the head query to tables/views ----------------------------
+
+test('meta: describeTable only accepts tables/views in its head query', async () => {
+	const pg = captureDb(() => [])
+	const r = await pgCatalog.describeTable(pg.db, { schema: null, table: 't' })
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.code, 'NO_SUCH_TABLE')
+	assert.ok(pg.statements.some((s) => /relkind IN \('r','p','v','m'\)/.test(s)))
+
+	const ms = captureDb(() => [])
+	const r2 = await mssqlCatalog.describeTable(ms.db, { schema: null, table: 't' })
+	assert.equal(r2.ok, false)
+	if (!r2.ok) assert.equal(r2.error.code, 'NO_SUCH_TABLE')
+	assert.ok(ms.statements.some((s) => /o\.type IN \('U','V'\)/.test(s)))
+})
+
+// --- 16. mssql listTriggers joins sys.objects ---------------------------------------------
+
+test('meta: mssql listTriggers joins sys.objects so view triggers are included', async () => {
+	const ms = captureDb(() => [])
+	const r = await mssqlCatalog.listTriggers(ms.db, {})
+	assert.equal(r.ok, true)
+	const triggerQueries = ms.statements.filter((s) => s.includes('sys.triggers'))
+	assert.ok(triggerQueries.length >= 2)
+	for (const s of triggerQueries) {
+		assert.match(s, /JOIN sys\.objects t ON t\.object_id = tr\.parent_id AND t\.type IN \('U','V'\)/)
+	}
+})
+
+// --- 17. ora describeTable refuses an ambiguous object ------------------------------------
+
+test('meta: ora describeTable refuses an ambiguous object instead of mixing owners', async () => {
+	const ora = captureDb(() => [
+		{ SCHEMA_NAME: 'A', OBJECT_TYPE: 'TABLE', OBJ_COMMENT: null },
+		{ SCHEMA_NAME: 'B', OBJECT_TYPE: 'TABLE', OBJ_COMMENT: null },
+	])
+	const r = await oraCatalog.describeTable(ora.db, { schema: null, table: 'T' })
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
+})

@@ -19,6 +19,10 @@ const S = (r: Record<string, unknown>, k: string): string | null => (r[k] == nul
 const B = (r: Record<string, unknown>, k: string): boolean => r[k] === true || r[k] === 1 || r[k] === '1'
 const N = (r: Record<string, unknown>, k: string): number | null => (r[k] == null ? null : Number(r[k]))
 
+// Групповой ключ из нескольких идентификаторов: сериализованный кортеж не склеивает
+// разные объекты, чьи quoted identifiers содержат '.' или '|'.
+const gkey = (...parts: Array<string | null>): string => JSON.stringify(parts)
+
 const NON_SYSTEM = `(n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg[_]%')`
 
 function refAction(code: string | null): ReferentialAction {
@@ -94,10 +98,12 @@ export const pgCatalog: CatalogAdapter = {
 		const [head, cols, pk, comments] = await Promise.all([
 			queryRows(
 				db,
+				// Only what this API describes: an unconstrained pg_class lookup reported a
+				// sequence (relkind 'S') as an existing table.
 				`SELECT c.relkind AS relkind, obj_description(c.oid, 'pg_class') AS comment
 				 FROM pg_class c
 				 JOIN pg_namespace n ON n.oid = c.relnamespace
-				 WHERE c.relname = :table AND n.nspname = :schema`,
+				 WHERE c.relname = :table AND n.nspname = :schema AND c.relkind IN ('r','p','v','m')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),
@@ -267,7 +273,7 @@ export const pgCatalog: CatalogAdapter = {
 
 		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
 		for (const r of cols.result) {
-			const key = `${String(r.schema_name)}.${String(r.table_name)}.${String(r.name)}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), S(r, 'name'))
 			let e = colMap.get(key)
 			if (!e) {
 				e = { columns: [], referencedColumns: [] }
@@ -280,7 +286,7 @@ export const pgCatalog: CatalogAdapter = {
 		const out: ForeignKey[] = []
 		for (const r of meta.result) {
 			const name = String(r.name)
-			const key = `${String(r.schema_name)}.${String(r.table_name)}.${name}`
+			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
 			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
 			out.push({
 				name,
@@ -354,6 +360,8 @@ export const pgCatalog: CatalogAdapter = {
 			for (const r of rows.result) {
 				const name = String(r.name)
 				const type = String(r.type) === 'p' ? ('primary_key' as const) : ('unique' as const)
+				// PK and UNIQUE share one query, so a request for a single type must not leak the other.
+				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
 					c = { name, type, columns: [], expression: null }

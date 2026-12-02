@@ -416,6 +416,9 @@ export const fbCatalog: CatalogAdapter = {
 				const col = FSN(r, 'column_name')
 				if (name === null || col === null) continue
 				const type = FS(r, 'type') === 'PRIMARY KEY' ? ('primary_key' as const) : ('unique' as const)
+				// Both kinds come back from the one query, so a request for a single type must
+				// not leak the other one.
+				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
 					c = { name, type, columns: [], expression: null }

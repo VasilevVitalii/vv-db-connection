@@ -17,8 +17,10 @@ export const SQL_ATOM =
 	/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//
 
 // SQL_ATOM plus MSSQL's bracket-quoted identifiers, so [a:b] stays a single identifier
-// rather than being split into [a and @b].
-export const SQL_ATOM_MSSQL = new RegExp(`\\[[^\\]]*\\]|${SQL_ATOM.source}`)
+// rather than being split into [a and @b]. A ] inside the identifier is escaped by
+// doubling it (]]), exactly as T-SQL does - stopping at the first ] would expose the
+// rest of the identifier (and a :name right after a ]] pair) as code.
+export const SQL_ATOM_MSSQL = new RegExp(`\\[(?:[^\\]]|\\]\\])*\\]|${SQL_ATOM.source}`)
 
 // SQL_ATOM plus pg's escape strings (E'' or e''), the one place where a backslash does
 // escape the next character: E'C:\' holds a single backslash, not the end of the string.

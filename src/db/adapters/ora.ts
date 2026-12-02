@@ -168,27 +168,31 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 export function isRowQuery(sql: string): boolean {
 	let i = 0
 	const n = sql.length
-	for (;;) {
-		while (i < n && /\s/.test(sql.charAt(i))) i++
-		if (sql.startsWith('--', i)) {
-			const nl = sql.indexOf('\n', i)
-			if (nl < 0) return false
-			i = nl + 1
-			continue
+	// Skips whitespace and SQL comments (both /* block */ and -- line). An unterminated
+	// comment swallows the rest of the text, which cannot start a row query.
+	const skipWsAndComments = (): void => {
+		for (;;) {
+			while (i < n && /\s/.test(sql.charAt(i))) i++
+			if (sql.startsWith('--', i)) {
+				const nl = sql.indexOf('\n', i)
+				if (nl < 0) { i = n; return }
+				i = nl + 1
+				continue
+			}
+			if (sql.startsWith('/*', i)) {
+				const end = sql.indexOf('*/', i + 2)
+				if (end < 0) { i = n; return }
+				i = end + 2
+				continue
+			}
+			break
 		}
-		if (sql.startsWith('/*', i)) {
-			const end = sql.indexOf('*/', i + 2)
-			if (end < 0) return false
-			i = end + 2
-			continue
-		}
-		break
 	}
 	// A parenthesised subquery - (SELECT ...) or (WITH ...) - still returns rows; skip
-	// the leading parens (and any whitespace between them) before deciding, or it is
-	// misrouted to execute() and the rows are discarded.
+	// the leading parens (and any whitespace/comments between them) before deciding, or
+	// it is misrouted to execute() and the rows are discarded.
 	for (;;) {
-		while (i < n && /\s/.test(sql.charAt(i))) i++
+		skipWsAndComments()
 		if (i < n && sql.charAt(i) === '(') { i++; continue }
 		break
 	}
@@ -372,7 +376,20 @@ export class OraAdapter implements IDbAdapter {
 								if (typeof res.rowsAffected === 'number') callback({ kind: 'rowsAffected', count: res.rowsAffected })
 								if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
 							}
-							if (implicit.length > 0) {
+							if (res.resultSet) {
+								// isRowQuery misjudged a SELECT: the primary result is an
+								// unread cursor. Emit its schema and rows (the caller asked
+								// for a stream and the rows exist) instead of dropping them,
+								// then close the cursor so the server one does not leak.
+								const rs = res.resultSet
+								const meta = rs.metaData as unknown as OraMetadata[]
+								const rows = await rs.getRows()
+								if (!done) {
+									callback({ kind: 'schema', schema: toSchema(meta) })
+									for (const row of rows) callback({ kind: 'row', row })
+								}
+								try { await rs.close() } catch { /* best-effort */ }
+							} else if (implicit.length > 0) {
 								if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
 								for (const r of implicit) {
 									callback({ kind: 'schema', schema: r.schema })
@@ -383,11 +400,6 @@ export class OraAdapter implements IDbAdapter {
 								// result carrying the affected count and out-parameters.
 								emitOwn()
 							}
-							// If isRowQuery misjudged (a SELECT behind an unrecognized prefix)
-							// res.resultSet holds an unread cursor. Close it best-effort so the
-							// server cursor does not leak; its rows are dropped either way
-							// (mirrors the tx path, which always closes its result set).
-							try { await res.resultSet?.close() } catch { /* best-effort */ }
 							finish()
 						})
 						.catch((err) => finish(toDbError(err, 'query')))

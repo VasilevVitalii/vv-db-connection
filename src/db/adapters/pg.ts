@@ -37,14 +37,24 @@ export function toSchema(fields: FieldDef[]): TDbCol[] {
 	return fields.map((f) => {
 		const col: TDbCol = { name: f.name, kind: PG_TYPE_NAME[f.dataTypeID] ?? String(f.dataTypeID) }
 		const mod = f.dataTypeModifier
-		if (mod >= 4) {
-			const m = mod - 4
-			// numeric: ((precision << 16) | scale) + 4
+		if (mod >= 0) {
 			if (f.dataTypeID === 1700) {
-				col.precision = m >> 16
-				col.scale = m & 0xffff
-			} else if (f.dataTypeID === 1043 || f.dataTypeID === 1042 || f.dataTypeID === 18 || f.dataTypeID === 1560 || f.dataTypeID === 1562) {
-				col.len = m
+				// numeric: ((precision << 16) | scale) + 4, where scale is a signed
+				// 11-bit field (PG 15+ allows negative scales) - mask and sign-extend
+				// so -3 does not arrive as 2045.
+				const m = mod - 4
+				if (m >= 0) {
+					col.precision = m >> 16
+					const scale = m & 0x7ff
+					col.scale = scale >= 0x400 ? scale - 0x800 : scale
+				}
+			} else if (f.dataTypeID === 1560 || f.dataTypeID === 1562) {
+				// bit(n)/varbit(n) store the length in the modifier directly (no +4),
+				// so bit(3) has typmod 3 and is not silently left without a length.
+				col.len = mod
+			} else if (f.dataTypeID === 1043 || f.dataTypeID === 1042 || f.dataTypeID === 18) {
+				// varchar(n)/char(n)/bpchar: typmod = n + 4.
+				if (mod >= 4) col.len = mod - 4
 			}
 		}
 		return col
@@ -390,7 +400,13 @@ export class PgAdapter implements IDbAdapter {
 					// server may already have committed, so a plain timeout would make a
 					// retry double-apply. The external abort still applies.
 					armCommitDeadline()
-					await client.query('COMMIT')
+					const commit = await client.query('COMMIT')
+					// pg answers COMMIT with the ROLLBACK tag when the transaction is already
+					// in a failed state (an earlier statement errored but the callback swallowed
+					// it): nothing was applied. Report it as a tx error, not a silent success.
+					if (commit.command === 'ROLLBACK') {
+						return { ok: false, error: { message: 'pg: COMMIT was answered with ROLLBACK - the transaction was in a failed state and nothing was applied', kind: 'tx', code: 'COMMIT_ROLLED_BACK' } }
+					}
 				} catch (err) {
 					if (!signal.aborted) { try { await client.query('ROLLBACK') } catch {} }
 					return { ok: false, error: toDbError(err, 'tx') }
