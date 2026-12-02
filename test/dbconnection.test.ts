@@ -157,6 +157,30 @@ test('version reports both failures when the fallback also fails', async (t) => 
 	assert.match(v.error.message, /fallback also failed/)
 })
 
+// An abort that fires while the fallback query is already running (not before it) used to
+// be folded into the primary 'query' error as "fallback also failed: ...". The abort is the
+// whole story then - report it directly so the caller sees 'aborted', not a masked 'query'.
+test('version reports aborted when the signal aborts during the fallback', async (t) => {
+	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	let calls = 0
+	const exec = t.mock.method(db, 'exec', async () => {
+		calls += 1
+		if (calls === 1) {
+			return { ok: false, error: { message: 'insufficient privileges', kind: 'query' } } as TResult<TDbRes[], TDbError>
+		}
+		// The fallback is in flight when the caller cancels: exec() answers 'aborted'.
+		controller.abort(new Error('cancelled during fallback'))
+		return { ok: false, error: { message: 'cancelled during fallback', kind: 'aborted' } } as TResult<TDbRes[], TDbError>
+	})
+	const v = await db.version({ signal: controller.signal })
+	assert.equal(v.ok, false)
+	assert.equal((v.error as TDbError).kind, 'aborted')
+	assert.equal((v.error as TDbError).message, 'cancelled during fallback')
+	assert.equal(calls, 2)
+	assert.equal(exec.mock.callCount(), 2)
+})
+
 // review22 2.2: a NULL in the version column is "no version", not the string "null".
 test('version reports NO_VERSION when the version value is NULL', async (t) => {
 	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)

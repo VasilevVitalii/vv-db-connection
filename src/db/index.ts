@@ -707,6 +707,10 @@ export class DbConnection {
 				// hide the fact that the fallback actually succeeded and came back empty.
 				return { ok: false, error: { message: 'no version returned (fallback returned no rows)', kind: 'query', code: 'NO_VERSION' } }
 			} else {
+				// An abort during the fallback means the caller cancelled mid-flight: that is
+				// the whole story, not a 'query' failure to fold into the primary error. Report
+				// the abort directly instead of masking it behind the primary 'query' error.
+				if (fb.error.kind === 'aborted') return { ok: false, error: fb.error }
 				// Both the primary and the fallback failed: report the primary error and keep
 				// the fallback's own reason too, instead of hiding it. The fallback's own code
 				// goes into the message as well - the error object keeps the primary's `code`
