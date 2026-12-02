@@ -26,3 +26,19 @@ export type {
 	TDbTxCb,
 	IDbAdapter,
 } from './db/types'
+export type { DbMeta } from './meta'
+export type {
+	MetaOpts,
+	TableRef,
+	TypeCategory,
+	ColumnInfo,
+	TableDescription,
+	ReferentialAction,
+	ForeignKey,
+	IndexColumn,
+	IndexInfo,
+	ConstraintInfo,
+	RoutineRef,
+	TriggerInfo,
+	SequenceRef,
+} from './meta'

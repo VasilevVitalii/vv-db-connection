@@ -1,0 +1,140 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { DbConnection } from '../src/index'
+import { fbTrigger } from '../src/meta/fb'
+import { loadConnections, reachable, connHost, connPort } from './helpers'
+import type { TConnectionParam } from '../src/db/connection'
+
+// ---------------------------------------------------------------------------
+// unit: fbTrigger — битовая схема RDB$TRIGGER_TYPE (Firebird 3.0+).
+// ---------------------------------------------------------------------------
+
+test('fbTrigger: BEFORE INSERT', () => {
+	assert.deepEqual(fbTrigger(1), { timing: 'before', events: ['insert'] })
+})
+
+test('fbTrigger: AFTER INSERT', () => {
+	assert.deepEqual(fbTrigger(2), { timing: 'after', events: ['insert'] })
+})
+
+test('fbTrigger: BEFORE UPDATE', () => {
+	assert.deepEqual(fbTrigger(3), { timing: 'before', events: ['update'] })
+})
+
+test('fbTrigger: BEFORE INSERT OR DELETE (type 25)', () => {
+	assert.deepEqual(fbTrigger(25), { timing: 'before', events: ['insert', 'delete'] })
+})
+
+test('fbTrigger: BEFORE UPDATE OR INSERT (type 11, порядок событий сохранён)', () => {
+	assert.deepEqual(fbTrigger(11), { timing: 'before', events: ['update', 'insert'] })
+})
+
+// ---------------------------------------------------------------------------
+// live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
+// ---------------------------------------------------------------------------
+
+const conns = await loadConnections()
+const providers: Array<'mssql' | 'pg' | 'ora' | 'fb'> = ['mssql', 'pg', 'ora', 'fb']
+
+const DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', { create: string; drop: string }> = {
+	mssql: { create: 'CREATE TABLE vv_meta_test (id INT NOT NULL PRIMARY KEY, name NVARCHAR(20) NULL)', drop: 'DROP TABLE vv_meta_test' },
+	pg: { create: 'CREATE TABLE vv_meta_test (id INTEGER PRIMARY KEY, name VARCHAR(20))', drop: 'DROP TABLE vv_meta_test' },
+	ora: { create: 'CREATE TABLE vv_meta_test (id NUMBER PRIMARY KEY, name VARCHAR2(20))', drop: 'DROP TABLE vv_meta_test' },
+	fb: { create: 'CREATE TABLE vv_meta_test (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))', drop: 'DROP TABLE vv_meta_test' },
+}
+
+for (const name of providers) {
+	const conn = (conns?.[name] as TConnectionParam | undefined) ?? null
+	const skip: string | false = conn
+		? ((await reachable(connHost(conn), connPort(conn))) ? false : `${name}: host unreachable`)
+		: `${name}: .connect.json missing`
+
+	if (!conn) {
+		test(`${name} meta (no connection)`, { skip: skip || 'no connection' }, () => {})
+		continue
+	}
+
+	const db = new DbConnection(conn)
+	after(async () => { await db.close() })
+
+	test(`${name} meta: listSchemas`, { skip }, async () => {
+		const r = await db.meta.listSchemas()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (!r.ok) return
+		assert.ok(Array.isArray(r.result))
+		if (name === 'fb') assert.deepEqual(r.result, [])
+	})
+
+	test(`${name} meta: listTables`, { skip }, async () => {
+		const r = await db.meta.listTables()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (!r.ok) return
+		assert.ok(Array.isArray(r.result))
+		for (const t of r.result) {
+			assert.equal(typeof t.name, 'string')
+			assert.ok(t.name.length > 0, 'empty table name')
+		}
+	})
+
+	test(`${name} meta: listViews`, { skip }, async () => {
+		const r = await db.meta.listViews()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (r.ok) assert.ok(Array.isArray(r.result))
+	})
+
+	test(`${name} meta: listRoutines`, { skip }, async () => {
+		const r = await db.meta.listRoutines()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (r.ok) assert.ok(Array.isArray(r.result))
+	})
+
+	test(`${name} meta: listSequences`, { skip }, async () => {
+		const r = await db.meta.listSequences()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (r.ok) assert.ok(Array.isArray(r.result))
+	})
+
+	test(`${name} meta: listTriggers`, { skip }, async () => {
+		const r = await db.meta.listTriggers()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (r.ok) assert.ok(Array.isArray(r.result))
+	})
+
+	test(`${name} meta: listForeignKeys (без фильтра)`, { skip }, async () => {
+		const r = await db.meta.listForeignKeys()
+		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+		if (r.ok) assert.ok(Array.isArray(r.result))
+	})
+
+	test(`${name} meta: describeTable/listIndexes/listConstraints на scratch-таблице`, { skip }, async () => {
+		const created = await db.exec(DDL[name].create, [])
+		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
+		try {
+			// Схему берём из listTables — дефолтная схема пользователя (dbo/public) может
+			// не совпадать с предполагаемой, а Oracle/Firebird ищут по имени без схемы.
+			const tables = await db.meta.listTables()
+			assert.equal(tables.ok, true, tables.ok ? '' : tables.error.message)
+			if (!tables.ok) return
+			const found = tables.result.find((t) => t.name.toLowerCase() === 'vv_meta_test')
+			assert.ok(found, 'scratch table not listed by listTables')
+
+			const desc = await db.meta.describeTable({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
+			if (!desc.ok) return
+			assert.equal(desc.result.name.toLowerCase(), 'vv_meta_test')
+			assert.equal(desc.result.columns.length, 2)
+			assert.deepEqual(desc.result.primaryKey.map((c) => c.toLowerCase()), ['id'])
+
+			const idx = await db.meta.listIndexes({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			assert.equal(idx.ok, true, idx.ok ? '' : idx.error.message)
+			if (idx.ok) assert.ok(idx.result.length >= 1, 'PK index not reported')
+
+			const cons = await db.meta.listConstraints({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			assert.equal(cons.ok, true, cons.ok ? '' : cons.error.message)
+			if (cons.ok) assert.ok(cons.result.some((c) => c.type === 'primary_key'), 'PK constraint not reported')
+		} finally {
+			await db.exec(DDL[name].drop, [])
+		}
+	})
+}
