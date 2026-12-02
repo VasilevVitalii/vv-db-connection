@@ -102,7 +102,7 @@ export const oraCatalog: CatalogAdapter = {
 		// from every match - describing a table that does not exist.
 		const head = await queryRows(
 			db,
-			`SELECT o.owner AS schema_name, o.object_type AS object_type, c.comments AS obj_comment
+			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 			 FROM all_objects o
 			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
 			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
@@ -116,19 +116,26 @@ export const oraCatalog: CatalogAdapter = {
 			const name = o.schema ? `${o.schema}.${o.table}` : o.table
 			return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
 		}
-		const owners = new Set<string>()
-		for (const r of head.result) owners.add((S(r, 'schema_name') ?? '').toUpperCase())
-		if (owners.size > 1) {
+		// Неоднозначность — по точной паре (owner, object_name), а не по верхнему регистру
+		// владельца: quoted identifiers с разным регистром у одного владельца — разные объекты.
+		const distinct = new Map<string, string>()
+		for (const r of head.result) {
+			const schema = S(r, 'schema_name') ?? ''
+			const obj = S(r, 'object_name') ?? ''
+			distinct.set(gkey(schema, obj), schema ? `${schema}.${obj}` : obj)
+		}
+		if (distinct.size > 1) {
 			return {
 				ok: false,
 				error: {
-					message: `ambiguous object: ${o.table} exists in ${owners.size} schemas (${[...owners].join(', ')}); pass an explicit schema`,
+					message: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
 					kind: 'query',
 					code: 'AMBIGUOUS_OBJECT',
 				},
 			}
 		}
 		const owner = S(head.result[0]!, 'schema_name')
+		const objectName = S(head.result[0]!, 'object_name')
 		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
@@ -140,9 +147,9 @@ export const oraCatalog: CatalogAdapter = {
 				 FROM all_tab_columns c
 				 LEFT JOIN all_col_comments cc
 				   ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name
-				 WHERE UPPER(c.owner) = UPPER(:schema) AND UPPER(c.table_name) = UPPER(:table_name)
+				 WHERE c.owner = :schema AND c.table_name = :table_name
 				 ORDER BY c.column_id`,
-				[p('schema', owner), p('table_name', o.table)],
+				[p('schema', owner), p('table_name', objectName)],
 				o,
 			),
 			queryRows(
@@ -150,9 +157,9 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT col.column_name AS name
 				 FROM all_constraints con
 				 JOIN all_cons_columns col ON col.owner = con.owner AND col.constraint_name = con.constraint_name
-				 WHERE UPPER(con.owner) = UPPER(:schema) AND UPPER(con.table_name) = UPPER(:table_name) AND con.constraint_type = 'P'
+				 WHERE con.owner = :schema AND con.table_name = :table_name AND con.constraint_type = 'P'
 				 ORDER BY col.position`,
-				[p('schema', owner), p('table_name', o.table)],
+				[p('schema', owner), p('table_name', objectName)],
 				o,
 			),
 		])

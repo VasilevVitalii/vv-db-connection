@@ -149,12 +149,13 @@ export const pgCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT a.attname AS name
-				 FROM pg_index i
-				 JOIN pg_class c ON c.oid = i.indrelid
-				 JOIN pg_namespace n ON n.oid = c.relnamespace
-				 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
-				 WHERE c.relname = :table AND n.nspname = :schema AND i.indisprimary
-				 ORDER BY array_position(i.indkey::int2[], a.attnum)`,
+			 FROM pg_index i
+			 JOIN pg_class c ON c.oid = i.indrelid
+			 JOIN pg_namespace n ON n.oid = c.relnamespace
+			 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+			 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
+			 WHERE c.relname = :table AND n.nspname = :schema AND i.indisprimary AND u.ord <= i.indnkeyatts
+			 ORDER BY u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),

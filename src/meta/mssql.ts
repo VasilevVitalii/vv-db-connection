@@ -425,7 +425,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			),
 			queryRows(
 				db,
-				`SELECT s.name AS schema_name, tr.name AS name, te.type AS event_type
+				`SELECT s.name AS schema_name, tr.name AS name, te.type_desc AS event_type
 				 FROM sys.trigger_events te
 				 JOIN sys.triggers tr ON tr.object_id = te.object_id
 				 JOIN sys.objects t ON t.object_id = tr.parent_id AND t.type IN ('U','V')
@@ -441,15 +441,15 @@ export const mssqlCatalog: CatalogAdapter = {
 		const evMap = new Map<string, Array<'insert' | 'update' | 'delete'>>()
 		for (const r of events.result) {
 			const key = gkey(S(r, 'schema_name'), S(r, 'name'))
-			const t = Number(r.event_type)
+			const t = String(r.event_type).toLowerCase()
 			let arr = evMap.get(key)
 			if (!arr) {
 				arr = []
 				evMap.set(key, arr)
 			}
-			if (t === 1) arr.push('insert')
-			else if (t === 2) arr.push('update')
-			else if (t === 3) arr.push('delete')
+			if (t === 'insert') arr.push('insert')
+			else if (t === 'update') arr.push('update')
+			else if (t === 'delete') arr.push('delete')
 		}
 
 		const out: TriggerInfo[] = []

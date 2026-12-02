@@ -167,14 +167,50 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async describeTable(db, o) {
-		const [head, cols, pk] = await Promise.all([
-			queryRows(
+		// Разрешаем имя до одной записи каталога: сначала точное совпадение (quoted
+		// identifiers сохраняют регистр), затем без учёта регистра — только если оно
+		// однозначно. Дочерние запросы идут по точному имени из каталога, чтобы UPPER()
+		// не сливал объекты, различающиеся только регистром.
+		const exact = await queryRows(
+			db,
+			`SELECT r.RDB$RELATION_NAME AS relation_name, r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
+			 FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
+			[p('table', o.table)],
+			o,
+		)
+		if (!exact.ok) return exact
+		let head = exact.result
+		if (head.length === 0) {
+			const ciRows = await queryRows(
 				db,
-				`SELECT r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
+				`SELECT r.RDB$RELATION_NAME AS relation_name, r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
 				 FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
 				[p('table', o.table)],
 				o,
-			),
+			)
+			if (!ciRows.ok) return ciRows
+			head = ciRows.result
+		}
+
+		// Пустой head — в каталоге нет такой таблицы/представления: ответ { ok: true } с
+		// пустым columns молча проглотил бы опечатку в имени.
+		if (head.length === 0) {
+			return { ok: false, error: { message: `no such object: ${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+		}
+		// Несколько записей, различающихся регистром, — однозначного объекта нет.
+		if (head.length > 1) {
+			return {
+				ok: false,
+				error: {
+					message: `ambiguous object: ${o.table} matches ${head.length} relations; pass the exact (possibly quoted) name`,
+					kind: 'query',
+					code: 'AMBIGUOUS_OBJECT',
+				},
+			}
+		}
+
+		const relName = FSN(head[0]!, 'relation_name')!
+		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT rf.RDB$FIELD_POSITION AS field_position, rf.RDB$FIELD_NAME AS name,
@@ -186,9 +222,9 @@ export const fbCatalog: CatalogAdapter = {
 				        rf.RDB$DESCRIPTION AS comment
 				 FROM RDB$RELATION_FIELDS rf
 				 JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE
-				 WHERE UPPER(rf.RDB$RELATION_NAME) = UPPER(:table)
+				 WHERE rf.RDB$RELATION_NAME = :table
 				 ORDER BY rf.RDB$FIELD_POSITION`,
-				[p('table', o.table)],
+				[p('table', relName)],
 				o,
 			),
 			queryRows(
@@ -196,24 +232,17 @@ export const fbCatalog: CatalogAdapter = {
 				`SELECT iseg.RDB$FIELD_NAME AS name
 				 FROM RDB$RELATION_CONSTRAINTS rc
 				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
-				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'
+				 WHERE rc.RDB$RELATION_NAME = :table AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'
 				 ORDER BY iseg.RDB$FIELD_POSITION`,
-				[p('table', o.table)],
+				[p('table', relName)],
 				o,
 			),
 		])
-		if (!head.ok) return head
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		// Пустой head — в каталоге нет такой таблицы/представления: ответ { ok: true } с
-		// пустым columns молча проглотил бы опечатку в имени, поэтому отвечаем ошибкой.
-		if (head.result.length === 0) {
-			return { ok: false, error: { message: `no such object: ${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
-		}
-
-		const objectType: 'table' | 'view' = head.result.length > 0 && FS(head.result[0]!, 'view_blr') !== null ? 'view' : 'table'
-		const comment = head.result.length > 0 ? FS(head.result[0]!, 'comment') : null
+		const objectType: 'table' | 'view' = FS(head[0]!, 'view_blr') !== null ? 'view' : 'table'
+		const comment = FS(head[0]!, 'comment')
 		const pkNames: string[] = []
 		for (const r of pk.result) {
 			const name = FSN(r, 'name')
