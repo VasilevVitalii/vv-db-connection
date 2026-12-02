@@ -15,7 +15,10 @@ export type TConnMssql = {
 	trustServerCertificate?: boolean
 	encrypt?: boolean
 	ca?: string // PEM CA certificate(s); passed to tedious as cryptoCredentialsDetails.ca
-	connectTimeout?: number // ms; drives tedious connectionTimeout + tarn acquire/create
+	// ms; drives tedious connectionTimeout + tarn acquire/create. 0 is not a portable
+	// "no timeout" sentinel: as in pg/ora the option is simply omitted and the driver
+	// defaults apply (see the README note on connectTimeout).
+	connectTimeout?: number
 }
 
 export type TConnPg = {
@@ -26,7 +29,7 @@ export type TConnPg = {
 	user: string
 	password: string
 	ssl?: boolean | { ca?: string; trustServerCertificate?: boolean }
-	connectTimeout?: number // ms; pg connectionTimeoutMillis
+	connectTimeout?: number // ms; pg connectionTimeoutMillis (0 = omit, driver default)
 }
 
 export type TOraPrivilege = 'SYSDBA' | 'SYSOPER' | 'SYSASM' | 'SYSBACKUP' | 'SYSDG' | 'SYSKM' | 'SYSRAC'
@@ -39,7 +42,7 @@ export type TConnOra = {
 	user: string
 	password: string
 	privilege?: TOraPrivilege
-	connectTimeout?: number // ms; converted to seconds for oracledb connectTimeout
+	connectTimeout?: number // ms; converted to seconds for oracledb connectTimeout (0 = omit, driver default)
 	// oracledb pool sizing; pooled connections default to a minimum of 0 and a maximum of 4.
 	poolMin?: number
 	poolMax?: number
@@ -65,6 +68,8 @@ export type TConnFb = {
 	// ms; rips the socket of a TCP connect / handshake / attach that is still stuck.
 	// node-firebird has no attach timeout of its own, so a firewalled host (SYN dropped
 	// rather than refused) would otherwise hang the attach for the OS's TCP timeout.
+	// 0 disarms this adapter-side timer entirely (unlike mssql/pg/ora, where 0 means
+	// "use the driver default").
 	connectTimeout?: number
 }
 
@@ -82,9 +87,12 @@ export function dbTitle(c: TConnectionParam): string {
 		case 'pg':    return `${c.host}:${c.port ?? 5432} [${c.database}]`
 		case 'ora':   return `${c.host}:${c.port ?? 1521} [${c.service}]`
 		case 'fb':    return `${c.host}:${c.port ?? 3050} [${c.database}]`
-		// An unknown kind (DbConnection accepts one - see dbconnection.test.ts) must still
-		// yield a string, not undefined: the declared return type is string. At the type
-		// level the switch is exhaustive (c narrows to never), so cast for the runtime path.
+		// An unknown kind must still yield a string, not undefined: the declared return type
+		// is string, and DbConnection accepts such an object at runtime (the fallback is
+		// pinned by test/connection-fallback.test.ts). At the type level the switch is
+		// exhaustive (c narrows to never), so cast for the runtime path. Only the kind is
+		// known here - an endpoint cannot be derived for a driver this package does not
+		// support, so the fallback deliberately reports just the kind.
 		default: return (c as { kind: string }).kind
 	}
 }

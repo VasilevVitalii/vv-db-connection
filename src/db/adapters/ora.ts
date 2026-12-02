@@ -58,14 +58,19 @@ const ORA_CLOSE_WAIT_FALLBACK_MS = 1000
 
 // Await a promise that must settle before close() (an interrupted statement, a stream's
 // 'close', a DML/PL-SQL fetch), bounded by ORA_CLOSE_WAIT_FALLBACK_MS so a truly stuck
-// promise cannot hang connection release. After the race settles, clear the timer so a
-// fast settle does not leave a 1s timer holding the event loop (short-lived scripts and
-// tests would exit ~1s late).
+// promise cannot hang connection release. The timer is cleared in a finally, on both
+// exits: a fast settle must not leave a 1s timer holding the event loop (short-lived
+// scripts and tests would exit ~1s late), and a rejecting promise must not leave it
+// either - the caller's own outcome (and its finally) would otherwise be pre-empted by a
+// dangling timer or by the rejection escaping from a cleanup block.
 async function boundedWait(p: Promise<unknown>): Promise<void> {
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const fallback = new Promise<void>((res) => { timer = setTimeout(res, ORA_CLOSE_WAIT_FALLBACK_MS) })
-	await Promise.race([p, fallback])
-	if (timer !== undefined) clearTimeout(timer)
+	try {
+		await Promise.race([p, fallback])
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
 }
 
 // res.implicitResults, with resultSet:true, is an array of ResultSets - one per

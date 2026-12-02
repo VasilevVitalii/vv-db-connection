@@ -61,7 +61,7 @@ Oracle pool sizing defaults to a minimum of 0 and a maximum of 4; raise `poolMax
 
 Firebird `charset` is `'UTF8'` (default) or `'WIN1251'`; `numericMode` is `'lossy'` (default) | `'safe'` | `'string'` and controls how `BIGINT`/`INT128` and fixed-point `NUMERIC`/`DECIMAL` results are decoded (see Data types).
 
-`connectTimeout` (mssql/pg/ora/fb, milliseconds) bounds how long establishing a connection may take; without it a driver can hang for minutes against an unreachable host. Firebird's is implemented by the adapter — node-firebird itself has no attach timeout, so the adapter rips the socket of a stuck TCP connect / handshake after the deadline. A negative, `NaN` or infinite `connectTimeout` is a programming error: `new DbConnection(...)` throws a `TypeError` at construction, before any driver is loaded.
+`connectTimeout` (mssql/pg/ora/fb, milliseconds) bounds how long establishing a connection may take; without it a driver can hang for minutes against an unreachable host. Firebird's is implemented by the adapter — node-firebird itself has no attach timeout, so the adapter rips the socket of a stuck TCP connect / handshake after the deadline. `connectTimeout: 0` is **not** a portable «no timeout» sentinel: Firebird treats it as «do not arm the attach timer at all», while MSSQL, PostgreSQL and Oracle simply omit the option and fall back to their driver defaults (for MSSQL that also leaves the pool's acquire/create timeouts at theirs). Omit `connectTimeout` rather than passing `0` unless you specifically rely on the Firebird behaviour. A negative, `NaN` or infinite `connectTimeout` is a programming error: `new DbConnection(...)` throws a `TypeError` at construction, before any driver is loaded.
 
 TLS defaults are deliberately permissive for backward compatibility: MSSQL connects without encryption (`encrypt` defaults to `false`), and PostgreSQL `ssl: true` skips certificate verification. To verify it, pass `ssl: { trustServerCertificate: false, ca: '...' }` for PostgreSQL, or `encrypt: true` plus `ca` for MSSQL. `trustServerCertificate: true` means «accept the server certificate without verifying it» — the same flag both adapters use.
 
@@ -108,7 +108,7 @@ A connection idle for more than 30 seconds is probed with a short **liveness pin
 
 A throw from the consumer's callback is not allowed to reach the driver's event loop: it is caught and delivered as the final `finish`'s error with `kind: 'query'` (a bug in the handler reads as a retryable query failure rather than `user` — a documented choice, see `TDbErrorKind`).
 
-`exec` and `execStream` take an optional fourth argument:
+`exec` takes the options object as its third argument, `execStream` as its fourth:
 
 ```ts
 type TExecOptions = {
@@ -185,6 +185,31 @@ import { dbTitle, dbUser } from 'vv-db-connection'
 dbTitle(connection) // "localhost:5432 [mydb]"
 dbUser(connection)  // "admin"
 ```
+
+For a connection whose `kind` this package does not know (such an object is accepted at runtime), `dbTitle` returns just the kind string and `dbUser` returns an empty string — there is no endpoint to report.
+
+### `meta` — database catalog
+
+`db.meta` exposes read-only catalog metadata through one bound object. Every method returns a `TResult` (`{ ok: true, result }` or `{ ok: false, error }`) — errors are never thrown, consistently with `exec`/`version`/`ping`. Results are returned in a deterministic order: by `name`, or by `schema` then `name` where the object has both. For a connection with an unknown `kind`, every method answers `{ ok: false, error: { kind: 'connect', ... } }` (there is no catalog to read), just as `exec`/`version`/`ping` do.
+
+```ts
+const db = new DbConnection(connection)
+
+const schemas   = await db.meta.listSchemas()                       // TResult<string[], TDbError>
+const tables    = await db.meta.listTables({ schema })               // TResult<TableRef[], TDbError>
+const views     = await db.meta.listViews({ schema })                // TResult<TableRef[], TDbError>
+const desc      = await db.meta.describeTable({ schema, table })     // TResult<TableDescription, TDbError>
+const fks       = await db.meta.listForeignKeys({ schema, table })   // TResult<ForeignKey[], TDbError>
+const indexes   = await db.meta.listIndexes({ schema, table })       // TResult<IndexInfo[], TDbError>
+const cons      = await db.meta.listConstraints({ schema, table, type }) // TResult<ConstraintInfo[], TDbError>
+const routines  = await db.meta.listRoutines({ schema, kind })       // TResult<RoutineRef[], TDbError>
+const triggers  = await db.meta.listTriggers({ schema, table })      // TResult<TriggerInfo[], TDbError>
+const sequences = await db.meta.listSequences({ schema })            // TResult<SequenceRef[], TDbError>
+```
+
+All options are optional except `table` in `describeTable`/`listIndexes`/`listConstraints`. `schema` filters the list to one schema (or, in `describeTable`/`listIndexes`/`listConstraints`, `null` means the default schema `dbo`/`public` for mssql/pg — the resolved schema is returned — and "all owners" for Oracle/Firebird, which honestly return `null`). `type` narrows `listConstraints` to `'primary_key' | 'unique' | 'check'`; `kind` narrows `listRoutines` to `'procedure' | 'function'`. Every method accepts `{ signal }` (an `AbortSignal`), forwarded to the underlying `exec`.
+
+The shapes (`TableRef`, `TableDescription`, `ColumnInfo`, `ForeignKey`, `IndexInfo`, `ConstraintInfo`, `RoutineRef`, `TriggerInfo`, `SequenceRef`) are exported as types. Firebird has no schemas, so `listSchemas()` returns `[]` and the schema-bearing results use `null`.
 
 ### `IDbAdapter` (low-level adapter contract)
 

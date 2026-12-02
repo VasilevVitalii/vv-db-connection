@@ -1,0 +1,526 @@
+import type { TDbParam } from '../db/types'
+import type {
+	CatalogAdapter,
+	ColumnInfo,
+	ConstraintInfo,
+	ForeignKey,
+	IndexInfo,
+	ReferentialAction,
+	RoutineRef,
+	SequenceRef,
+	TableDescription,
+	TableRef,
+	TriggerInfo,
+} from './types'
+import { queryRows, typeCategory } from './common'
+
+const p = (name: string, value: unknown): TDbParam => ({ name, value })
+// Значения RDB$ — CHAR с пробелами справа; обрезаем.
+// Драйвер Firebird возвращает имена колонок в верхнем регистре, поэтому поиск ключа — без учёта регистра.
+const ci = (r: Record<string, unknown>, k: string): unknown => r[k] ?? r[k.toUpperCase()] ?? r[k.toLowerCase()]
+const FS = (r: Record<string, unknown>, k: string): string | null => {
+	const v = ci(r, k)
+	return v == null ? null : toText(v)?.trim() ?? null
+}
+// Идентификатор объекта каталога (таблица, колонка, ограничение, рутина, триггер,
+// последовательность): NULL и пустая строка — аномальная строка, а не значение. Вернём
+// null, чтобы вызывающий отбросил строку, вместо non-null assertion, который протащил бы
+// null в поле, типизированное как string (TableRef.name и т.п.).
+const FSN = (r: Record<string, unknown>, k: string): string | null => {
+	const v = FS(r, k)
+	return v === null || v === '' ? null : v
+}
+const N = (r: Record<string, unknown>, k: string): number | null => {
+	const v = ci(r, k)
+	return v == null || v === '' ? null : Number(v)
+}
+
+/** DEFAULT_SOURCE хранит префикс `DEFAULT ` — срезаем. */
+const stripDefault = (s: string | null): string | null =>
+	s && /^DEFAULT\s+/i.test(s) ? s.replace(/^DEFAULT\s+/i, '') : s
+
+function toText(v: unknown): string | null {
+	if (v == null) return null
+	if (typeof v === 'string') return v
+	if (v instanceof Uint8Array) return Buffer.from(v).toString('utf8')
+	return String(v)
+}
+
+function fbDataType(fieldType: number | null, subType: number | null): string {
+	switch (fieldType) {
+		case 7:
+		case 8:
+		case 16:
+			if (subType === 1) return 'numeric'
+			if (subType === 2) return 'decimal'
+			return fieldType === 7 ? 'smallint' : fieldType === 8 ? 'integer' : 'bigint'
+		case 10:
+			return 'float'
+		case 27:
+			return 'double precision'
+		case 14:
+			return 'char'
+		case 37:
+			return 'varchar'
+		case 12:
+			return 'date'
+		case 13:
+			return 'time'
+		case 35:
+			return 'timestamp'
+		case 23:
+			return 'boolean'
+		case 26:
+			if (subType === 1) return 'numeric'
+			if (subType === 2) return 'decimal'
+			return 'int128'
+		case 28:
+			return 'time with time zone'
+		case 29:
+			return 'timestamp with time zone'
+		case 24:
+			return 'decfloat16'
+		case 25:
+			return 'decfloat34'
+		case 261:
+			return subType === 1 ? 'blob sub_type text' : subType === 0 ? 'blob sub_type binary' : 'blob'
+		default:
+			return fieldType == null ? 'unknown' : `type_${fieldType}`
+	}
+}
+
+/**
+ * Декодирует RDB$TRIGGER_TYPE по битовой схеме Firebird 3.0+ (universal_triggers.txt):
+ * бит 0 — BEFORE(0)/AFTER(1), далее три слота событий по 2 бита (1=INSERT, 2=UPDATE,
+ * 3=DELETE); значение = битовое поле − 1. Кодирование зависит от порядка событий
+ * в DDL (BEFORE UPDATE OR INSERT ≠ BEFORE INSERT OR UPDATE), поэтому таблица не
+ * покрывает все комбинации — декодируем по формуле.
+ *
+ * Экспортируется для unit-тестов: значения 25 (BEFORE INSERT OR DELETE) и 11
+ * (BEFORE UPDATE OR INSERT) различаются порядком событий, хотя состав совпадает.
+ */
+export function fbTrigger(type: number): { timing: 'before' | 'after'; events: Array<'insert' | 'update' | 'delete'> } {
+	const v = type + 1
+	const timing: 'before' | 'after' = (v & 1) === 0 ? 'before' : 'after'
+	const ev = (slot: number): 'insert' | 'update' | 'delete' | null =>
+		slot === 1 ? 'insert' : slot === 2 ? 'update' : slot === 3 ? 'delete' : null
+	const events = [
+		...new Set(
+			[ev((v >> 1) & 3), ev((v >> 3) & 3), ev((v >> 5) & 3)].filter(
+				(x): x is 'insert' | 'update' | 'delete' => x !== null,
+			),
+		),
+	]
+	return { timing, events }
+}
+
+function refAction(rule: string | null): ReferentialAction {
+	const r = (rule ?? '').trim().toUpperCase()
+	if (r === 'CASCADE') return 'CASCADE'
+	if (r === 'SET NULL') return 'SET NULL'
+	if (r === 'SET DEFAULT') return 'SET DEFAULT'
+	if (r === 'RESTRICT') return 'RESTRICT'
+	return 'NO ACTION'
+}
+
+export const fbCatalog: CatalogAdapter = {
+	async listSchemas() {
+		return { ok: true, result: [] as string[] } // у Firebird схем нет (раздел 4.1 ТЗ)
+	},
+
+	async listTables(db, o) {
+		const rows = await queryRows(
+			db,
+			`SELECT r.RDB$RELATION_NAME AS name, r.RDB$DESCRIPTION AS comment
+			 FROM RDB$RELATIONS r
+			 WHERE r.RDB$VIEW_BLR IS NULL AND (r.RDB$SYSTEM_FLAG IS NULL OR r.RDB$SYSTEM_FLAG = 0)`,
+			[],
+			o,
+		)
+		if (!rows.ok) return rows
+		const out: TableRef[] = []
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			if (name === null) continue
+			out.push({ schema: null, name, comment: FS(r, 'comment') })
+		}
+		return { ok: true, result: out }
+	},
+
+	async listViews(db, o) {
+		const rows = await queryRows(
+			db,
+			`SELECT r.RDB$RELATION_NAME AS name, r.RDB$DESCRIPTION AS comment
+			 FROM RDB$RELATIONS r
+			 WHERE r.RDB$VIEW_BLR IS NOT NULL AND (r.RDB$SYSTEM_FLAG IS NULL OR r.RDB$SYSTEM_FLAG = 0)`,
+			[],
+			o,
+		)
+		if (!rows.ok) return rows
+		const out: TableRef[] = []
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			if (name === null) continue
+			out.push({ schema: null, name, comment: FS(r, 'comment') })
+		}
+		return { ok: true, result: out }
+	},
+
+	async describeTable(db, o) {
+		const [head, cols, pk] = await Promise.all([
+			queryRows(
+				db,
+				`SELECT r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
+				 FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
+				[p('table', o.table)],
+				o,
+			),
+			queryRows(
+				db,
+				`SELECT rf.RDB$FIELD_POSITION AS field_position, rf.RDB$FIELD_NAME AS name,
+				        f.RDB$FIELD_TYPE AS field_type, f.RDB$FIELD_SUB_TYPE AS field_sub_type,
+				        f.RDB$CHARACTER_LENGTH AS char_len, f.RDB$FIELD_PRECISION AS field_precision,
+				        f.RDB$FIELD_SCALE AS scale,
+				        COALESCE(rf.RDB$NULL_FLAG, f.RDB$NULL_FLAG) AS null_flag,
+				        COALESCE(rf.RDB$DEFAULT_SOURCE, f.RDB$DEFAULT_SOURCE) AS default_source,
+				        rf.RDB$DESCRIPTION AS comment
+				 FROM RDB$RELATION_FIELDS rf
+				 JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE
+				 WHERE UPPER(rf.RDB$RELATION_NAME) = UPPER(:table)
+				 ORDER BY rf.RDB$FIELD_POSITION`,
+				[p('table', o.table)],
+				o,
+			),
+			queryRows(
+				db,
+				`SELECT iseg.RDB$FIELD_NAME AS name
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
+				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'
+				 ORDER BY iseg.RDB$FIELD_POSITION`,
+				[p('table', o.table)],
+				o,
+			),
+		])
+		if (!head.ok) return head
+		if (!cols.ok) return cols
+		if (!pk.ok) return pk
+
+		const objectType: 'table' | 'view' = head.result.length > 0 && FS(head.result[0]!, 'view_blr') !== null ? 'view' : 'table'
+		const comment = head.result.length > 0 ? FS(head.result[0]!, 'comment') : null
+		const pkNames: string[] = []
+		for (const r of pk.result) {
+			const name = FSN(r, 'name')
+			if (name !== null) pkNames.push(name)
+		}
+
+		const columns: ColumnInfo[] = []
+		for (const r of cols.result) {
+			const name = FSN(r, 'name')
+			if (name === null) continue
+			const dataType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type'))
+			const cat = typeCategory('fb', dataType)
+			const fieldScale = N(r, 'scale')
+			const isChar = dataType === 'char' || dataType === 'varchar'
+			columns.push({
+				position: (N(r, 'field_position') ?? 0) + 1,
+				name,
+				dataType,
+				typeCategory: cat,
+				length: isChar ? N(r, 'char_len') : null,
+				precision: cat === 'decimal' ? N(r, 'field_precision') : null,
+				scale: cat === 'decimal' && fieldScale != null ? -fieldScale : null,
+				nullable: N(r, 'null_flag') === null || N(r, 'null_flag') === 0,
+				defaultValue: stripDefault(FS(r, 'default_source')),
+				isPrimaryKey: pkNames.includes(name),
+				comment: FS(r, 'comment'),
+			})
+		}
+
+		const desc: TableDescription = {
+			schema: null,
+			name: o.table,
+			objectType,
+			comment,
+			columns,
+			primaryKey: pkNames,
+		}
+		return { ok: true, result: desc }
+	},
+
+	async listForeignKeys(db, o) {
+		const tableClause =
+			o.table !== undefined ? 'AND (UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) OR UPPER(ref.RDB$RELATION_NAME) = UPPER(:table))' : ''
+		const params: TDbParam[] = o.table !== undefined ? [p('table', o.table)] : []
+
+		const [meta, cols, refs] = await Promise.all([
+			queryRows(
+				db,
+				`SELECT rc.RDB$CONSTRAINT_NAME AS name, rc.RDB$RELATION_NAME AS table_name,
+				        ref.RDB$RELATION_NAME AS referenced_table,
+				        refc.RDB$DELETE_RULE AS delete_rule, refc.RDB$UPDATE_RULE AS update_rule
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 JOIN RDB$REF_CONSTRAINTS refc ON refc.RDB$CONSTRAINT_NAME = rc.RDB$CONSTRAINT_NAME
+				 JOIN RDB$RELATION_CONSTRAINTS ref ON ref.RDB$CONSTRAINT_NAME = refc.RDB$CONST_NAME_UQ
+				 WHERE rc.RDB$CONSTRAINT_TYPE = 'FOREIGN KEY' ${tableClause}`,
+				params,
+				o,
+			),
+			queryRows(
+				db,
+				`SELECT rc.RDB$CONSTRAINT_NAME AS name, iseg.RDB$FIELD_NAME AS column_name
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 JOIN RDB$REF_CONSTRAINTS refc ON refc.RDB$CONSTRAINT_NAME = rc.RDB$CONSTRAINT_NAME
+				 JOIN RDB$RELATION_CONSTRAINTS ref ON ref.RDB$CONSTRAINT_NAME = refc.RDB$CONST_NAME_UQ
+				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
+				 WHERE rc.RDB$CONSTRAINT_TYPE = 'FOREIGN KEY' ${tableClause}
+				 ORDER BY rc.RDB$CONSTRAINT_NAME, iseg.RDB$FIELD_POSITION`,
+				params,
+				o,
+			),
+			queryRows(
+				db,
+				`SELECT refc.RDB$CONSTRAINT_NAME AS name, iseg.RDB$FIELD_NAME AS referenced_column
+				 FROM RDB$REF_CONSTRAINTS refc
+				 JOIN RDB$RELATION_CONSTRAINTS rc ON rc.RDB$CONSTRAINT_NAME = refc.RDB$CONSTRAINT_NAME
+				 JOIN RDB$RELATION_CONSTRAINTS ref ON ref.RDB$CONSTRAINT_NAME = refc.RDB$CONST_NAME_UQ
+				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = ref.RDB$INDEX_NAME
+				 WHERE rc.RDB$CONSTRAINT_TYPE = 'FOREIGN KEY' ${tableClause}
+				 ORDER BY refc.RDB$CONSTRAINT_NAME, iseg.RDB$FIELD_POSITION`,
+				params,
+				o,
+			),
+		])
+		if (!meta.ok) return meta
+		if (!cols.ok) return cols
+		if (!refs.ok) return refs
+
+		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
+		for (const r of cols.result) {
+			const name = FSN(r, 'name')
+			const col = FSN(r, 'column_name')
+			if (name === null || col === null) continue
+			let e = colMap.get(name)
+			if (!e) {
+				e = { columns: [], referencedColumns: [] }
+				colMap.set(name, e)
+			}
+			e.columns.push(col)
+		}
+		for (const r of refs.result) {
+			const name = FSN(r, 'name')
+			const ref = FSN(r, 'referenced_column')
+			if (name === null || ref === null) continue
+			let e = colMap.get(name)
+			if (!e) {
+				e = { columns: [], referencedColumns: [] }
+				colMap.set(name, e)
+			}
+			e.referencedColumns.push(ref)
+		}
+
+		const out: ForeignKey[] = []
+		for (const r of meta.result) {
+			const name = FSN(r, 'name')
+			const table = FSN(r, 'table_name')
+			const referencedTable = FSN(r, 'referenced_table')
+			if (name === null || table === null || referencedTable === null) continue
+			const c = colMap.get(name) ?? { columns: [], referencedColumns: [] }
+			out.push({
+				name,
+				schema: null,
+				table,
+				columns: c.columns,
+				referencedSchema: null,
+				referencedTable,
+				referencedColumns: c.referencedColumns,
+				onDelete: refAction(FS(r, 'delete_rule')),
+				onUpdate: refAction(FS(r, 'update_rule')),
+			})
+		}
+		return { ok: true, result: out }
+	},
+
+	async listIndexes(db, o) {
+		const [rows, pkIdx] = await Promise.all([
+			queryRows(
+				db,
+				`SELECT idx.RDB$INDEX_NAME AS name, idx.RDB$UNIQUE_FLAG AS unique_flag,
+				        idx.RDB$INDEX_TYPE AS index_type,
+				        iseg.RDB$FIELD_NAME AS column_name
+				 FROM RDB$INDICES idx
+				 LEFT JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = idx.RDB$INDEX_NAME
+				 WHERE UPPER(idx.RDB$RELATION_NAME) = UPPER(:table)
+				 ORDER BY idx.RDB$INDEX_NAME, iseg.RDB$FIELD_POSITION`,
+				[p('table', o.table)],
+				o,
+			),
+			queryRows(
+				db,
+				`SELECT rc.RDB$INDEX_NAME AS index_name
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'`,
+				[p('table', o.table)],
+				o,
+			),
+		])
+		if (!rows.ok) return rows
+		if (!pkIdx.ok) return pkIdx
+
+		const pkIndexes = new Set<string>()
+		for (const r of pkIdx.result) {
+			const indexName = FSN(r, 'index_name')
+			if (indexName !== null) pkIndexes.add(indexName)
+		}
+		const map = new Map<string, IndexInfo>()
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			if (name === null) continue
+			let idx = map.get(name)
+			if (!idx) {
+				idx = { name, unique: N(r, 'unique_flag') === 1, primary: pkIndexes.has(name), columns: [] }
+				map.set(name, idx)
+			}
+			idx.columns.push({ name: FS(r, 'column_name'), descending: N(r, 'index_type') === 1 })
+		}
+		return { ok: true, result: [...map.values()] }
+	},
+
+	async listConstraints(db, o) {
+		const out: ConstraintInfo[] = []
+		const want = o.type
+
+		if (want === undefined || want === 'primary_key' || want === 'unique') {
+			const rows = await queryRows(
+				db,
+				`SELECT rc.RDB$CONSTRAINT_NAME AS name, rc.RDB$CONSTRAINT_TYPE AS type,
+				        iseg.RDB$FIELD_NAME AS column_name
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
+				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY','UNIQUE')
+				 ORDER BY rc.RDB$CONSTRAINT_NAME, iseg.RDB$FIELD_POSITION`,
+				[p('table', o.table)],
+				o,
+			)
+			if (!rows.ok) return rows
+			const map = new Map<string, ConstraintInfo>()
+			for (const r of rows.result) {
+				const name = FSN(r, 'name')
+				const col = FSN(r, 'column_name')
+				if (name === null || col === null) continue
+				const type = FS(r, 'type') === 'PRIMARY KEY' ? ('primary_key' as const) : ('unique' as const)
+				let c = map.get(name)
+				if (!c) {
+					c = { name, type, columns: [], expression: null }
+					map.set(name, c)
+				}
+				c.columns.push(col)
+			}
+			out.push(...map.values())
+		}
+
+		if (want === undefined || want === 'check') {
+			const rows = await queryRows(
+				db,
+				`SELECT cc.RDB$CONSTRAINT_NAME AS name, tr.RDB$TRIGGER_SOURCE AS expression
+				 FROM RDB$CHECK_CONSTRAINTS cc
+				 JOIN RDB$TRIGGERS tr ON tr.RDB$TRIGGER_NAME = cc.RDB$TRIGGER_NAME
+				 WHERE UPPER(tr.RDB$RELATION_NAME) = UPPER(:table) AND tr.RDB$TRIGGER_TYPE = 1`,
+				[p('table', o.table)],
+				o,
+			)
+			if (!rows.ok) return rows
+			for (const r of rows.result) {
+				const name = FSN(r, 'name')
+				if (name === null) continue
+				out.push({ name, type: 'check', columns: [], expression: FS(r, 'expression') })
+			}
+		}
+
+		return { ok: true, result: out }
+	},
+
+	async listRoutines(db, o) {
+		const out: RoutineRef[] = []
+		if (o.kind === undefined || o.kind === 'procedure') {
+			const rows = await queryRows(
+				db,
+				`SELECT p.RDB$PROCEDURE_NAME AS name FROM RDB$PROCEDURES p
+				 WHERE p.RDB$PACKAGE_NAME IS NULL AND (p.RDB$SYSTEM_FLAG IS NULL OR p.RDB$SYSTEM_FLAG = 0)`,
+				[],
+				o,
+			)
+			if (!rows.ok) return rows
+			for (const r of rows.result) {
+				const name = FSN(r, 'name')
+				if (name !== null) out.push({ schema: null, name, kind: 'procedure' })
+			}
+		}
+		if (o.kind === undefined || o.kind === 'function') {
+			const rows = await queryRows(
+				db,
+				`SELECT f.RDB$FUNCTION_NAME AS name FROM RDB$FUNCTIONS f
+				 WHERE f.RDB$PACKAGE_NAME IS NULL AND f.RDB$MODULE_NAME IS NULL
+				   AND (f.RDB$SYSTEM_FLAG IS NULL OR f.RDB$SYSTEM_FLAG = 0)`,
+				[],
+				o,
+			)
+			if (!rows.ok) return rows
+			for (const r of rows.result) {
+				const name = FSN(r, 'name')
+				if (name !== null) out.push({ schema: null, name, kind: 'function' })
+			}
+		}
+		return { ok: true, result: out }
+	},
+
+	async listTriggers(db, o) {
+		const tableClause = o.table !== undefined ? 'AND UPPER(t.RDB$RELATION_NAME) = UPPER(:table)' : ''
+		const rows = await queryRows(
+			db,
+			`SELECT t.RDB$TRIGGER_NAME AS name, t.RDB$RELATION_NAME AS table_name,
+			        t.RDB$TRIGGER_TYPE AS trigger_type, t.RDB$TRIGGER_INACTIVE AS inactive
+			 FROM RDB$TRIGGERS t
+			 WHERE t.RDB$RELATION_NAME IS NOT NULL
+			   AND (t.RDB$SYSTEM_FLAG IS NULL OR t.RDB$SYSTEM_FLAG = 0) ${tableClause}`,
+			o.table !== undefined ? [p('table', o.table)] : [],
+			o,
+		)
+		if (!rows.ok) return rows
+
+		const out: TriggerInfo[] = []
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			const table = FSN(r, 'table_name')
+			if (name === null || table === null) continue
+			const t = N(r, 'trigger_type') ?? 0
+			const spec = fbTrigger(t)
+			out.push({
+				schema: null,
+				name,
+				table,
+				timing: spec.timing,
+				events: spec.events,
+				enabled: N(r, 'inactive') === null || N(r, 'inactive') === 0,
+			})
+		}
+		return { ok: true, result: out }
+	},
+
+	async listSequences(db, o) {
+		const rows = await queryRows(
+			db,
+			`SELECT g.RDB$GENERATOR_NAME AS name FROM RDB$GENERATORS g
+			 WHERE g.RDB$SYSTEM_FLAG IS NULL OR g.RDB$SYSTEM_FLAG = 0`,
+			[],
+			o,
+		)
+		if (!rows.ok) return rows
+		const out: SequenceRef[] = []
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			if (name !== null) out.push({ schema: null, name })
+		}
+		return { ok: true, result: out }
+	},
+}

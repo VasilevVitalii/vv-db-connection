@@ -468,12 +468,15 @@ export class FbAdapter implements IDbAdapter {
 					try {
 						// withMeta requests the per-verb DML counts (one lightweight
 						// statementInfo round-trip) so a DML statement reports rowsAffected
-						// exactly as execStream does; recordCounts is set only for DML, so a
-						// SELECT still leaves rowsAffected unset (the "DML only" contract).
+						// exactly as execStream does. The field is set only when the driver
+						// reports DML counts (recordCounts is absent for a SELECT) AND an actual
+						// affected-row number: gating on recordCounts alone used to emit an
+						// explicit `rowsAffected: undefined` when affectedRows was missing, and
+						// gating on affectedRows alone reported a count for a SELECT too.
 						const res = await transaction.queryAsync<Record<string, unknown>>(q.sql, q.values, { withMeta: true })
 						return {
 							rows: res.rows == null ? [] : (Array.isArray(res.rows) ? res.rows : [res.rows]),
-							...(res.recordCounts ? { rowsAffected: res.affectedRows } : {}),
+							...(res.recordCounts && res.affectedRows != null ? { rowsAffected: res.affectedRows } : {}),
 						}
 					} catch (err) {
 						// Tag the failure as a DB query error so it stays 'query' even
