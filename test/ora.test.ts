@@ -332,7 +332,11 @@ test('ora: a rejected createPool is retried on the next call', async (t) => {
 			if (e.kind === 'finish' && e.error) firstKind = e.error.kind
 		})
 		assert.equal(firstKind, 'connect', 'the first call must surface the connect failure')
-		await adapter.execStream('UPDATE t SET x = 1', [], () => {})
+		let retryError: string | undefined
+		await adapter.execStream('UPDATE t SET x = 1', [], (e) => {
+			if (e.kind === 'finish' && e.error) retryError = e.error.message
+		})
+		assert.equal(retryError, undefined, 'the retried call must commit without error once the pool recovers')
 	} finally {
 		m.mock.restore()
 	}

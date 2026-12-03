@@ -1,6 +1,6 @@
 import sql from 'mssql'
 import type { ISqlType } from 'mssql'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
@@ -169,7 +169,7 @@ export class MssqlAdapter implements IDbAdapter {
 	versionQuery(): string { return 'SELECT @@VERSION AS ver' }
 	pingQuery(): string { return 'SELECT 1 AS p' }
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		// Validate params and rewrite the query before connecting: buildMssqlQuery and
 		// mssqlInput throw on a missing/out/inout/unknown-type param. Doing it here means
 		// the failure never holds a pool slot, and no abort listener is left dangling on a
@@ -251,6 +251,9 @@ export class MssqlAdapter implements IDbAdapter {
 				if (done) return
 				if (typeof count === 'number' && tracker.rowsAffected(count) !== null) {
 					callback({ kind: 'schema', schema: [] })
+					// The consumer may abort from the empty-schema handler; the count must
+					// not follow a finish that was already published synchronously.
+					if (done) return
 					callback({ kind: 'rowsAffected', count })
 				}
 			})
@@ -274,7 +277,7 @@ export class MssqlAdapter implements IDbAdapter {
 	}
 
 	async execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, external?: AbortSignal): Promise<TResult<T, TDbError>> {
-		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline) => {
+		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline, commitConfirmed) => {
 			// A transaction owns its connection for its whole lifetime and must be torn
 			// down hard on timeout (a stuck statement never answers rollback), so it gets
 			// its own pool here rather than the shared one used by execStream.
@@ -284,6 +287,10 @@ export class MssqlAdapter implements IDbAdapter {
 			// rollback in the catches below must then be skipped, or it would run on a dead
 			// socket and — with no deadline to bound it — hang.
 			let tornDown = false
+			// True once the commit is acknowledged and the pool's release has been handed to
+			// the background (see the success path below); the finally must not close() it a
+			// second time. Declared OUTSIDE the try so it is in scope in the finally.
+			let released = false
 			try {
 				pool = await new sql.ConnectionPool(buildPoolConfig(this.p)).connect()
 			} catch (err) {
@@ -464,10 +471,23 @@ export class MssqlAdapter implements IDbAdapter {
 					// retry double-apply. The external abort still applies.
 					armCommitDeadline()
 					await transaction.commit()
+					// The abort can land while COMMIT is in flight: teardown then owns the pool
+					// and the commit was never acknowledged, so the success path below must not
+					// run (no commitConfirmed, no double close).
+					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					// Acknowledged: disarm the hard timer now (commitConfirmed) so the pool
+					// release below can no longer be misattributed to a hanging COMMIT.
+					commitConfirmed()
 				} catch (err) {
 					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
 					return { ok: false, error: toDbError(err, 'tx') }
 				}
+				// COMMIT acknowledged: deliver success now and release the pool in the
+				// background so a hang in pool.close() can neither report COMMIT_TIMEOUT nor
+				// block the caller's result.
+				signal.removeEventListener('abort', teardown)
+				released = true
+				void pool.close().catch(() => {})
 				return { ok: true, result }
 			} catch (err) {
 				// begin() failing is the only thing that reaches here now.
@@ -475,7 +495,7 @@ export class MssqlAdapter implements IDbAdapter {
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				signal.removeEventListener('abort', teardown)
-				if (!signal.aborted) {
+				if (!signal.aborted && !released) {
 					try { await pool.close() } catch {}
 				}
 			}

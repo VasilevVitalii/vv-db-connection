@@ -134,7 +134,19 @@ export const pgCatalog: CatalogAdapter = {
 				        information_schema._pg_char_max_length(a.atttypid, a.atttypmod) AS char_len,
 				        information_schema._pg_numeric_precision(a.atttypid, a.atttypmod) AS num_precision,
 				        information_schema._pg_numeric_scale(a.atttypid, a.atttypmod) AS num_scale,
-				        CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+				        CASE WHEN a.attnotnull OR EXISTS (
+				          WITH RECURSIVE dom AS (
+				            SELECT d.typnotnull, d.typbasetype, d.typtype
+				            FROM pg_type d
+				            WHERE d.oid = a.atttypid
+				            UNION ALL
+				            SELECT d2.typnotnull, d2.typbasetype, d2.typtype
+				            FROM pg_type d2
+				            JOIN dom ON d2.oid = dom.typbasetype
+				            WHERE dom.typtype = 'd'
+				          )
+				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
+				        ) THEN 'NO' ELSE 'YES' END AS is_nullable,
 				        pg_get_expr(d.adbin, d.adrelid) AS default_value
 				 FROM pg_attribute a
 				 JOIN pg_class c ON c.oid = a.attrelid

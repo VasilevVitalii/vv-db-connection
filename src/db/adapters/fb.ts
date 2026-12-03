@@ -4,11 +4,11 @@ import Connection from 'node-firebird/lib/wire/connection'
 import Const from 'node-firebird/lib/wire/const'
 import { parseRecordCounts } from 'node-firebird/lib/wire/xsqlvar'
 import type Transaction from 'node-firebird/lib/wire/transaction'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, skipMaskedComment } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
 // Connection.attach() answers an attach error with doError(err, cb) and never
@@ -379,7 +379,7 @@ export class FbAdapter implements IDbAdapter {
 		})
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		let sql: string
 		let values: unknown[]
 		try {
@@ -393,6 +393,7 @@ export class FbAdapter implements IDbAdapter {
 		const options = this._options()
 		return new Promise<void>((resolve) => {
 			let done = false
+			let committing = false
 			let db: Firebird.Database | undefined
 			let unwatch: (() => void) | undefined
 			const finish = (error?: TDbError): void => {
@@ -421,13 +422,21 @@ export class FbAdapter implements IDbAdapter {
 					db = attached
 					unwatch = watchConnection(db, (error) => {
 						dropConnection(attached)
-						finish(error)
+						// The connection died while COMMIT was in flight: the outcome is
+						// ambiguous (the server may already have applied it). Report
+						// COMMIT_ABORTED, not a retryable 'query' FB_CONN_LOST that a
+						// caller would re-run and double-apply.
+						finish(committing ? commitAbortedError(error.message) : error)
 					})
 					// One prepared statement serves the schema, the streamed rows and the
 					// affected-row count. The high-level sequentially() re-prepares the
 					// statement internally, so this drives the low-level Transaction/Statement
 					// API directly.
-					void this._execStream(attached, sql, values, (event) => { if (!done) callback(event) }).then(
+					void this._execStream(attached, sql, values, signal, (event) => {
+						if (done) return
+						if (event.kind === 'committing') committing = true
+						callback(event)
+					}).then(
 						() => { dropConnection(attached); finish() },
 						(err) => { dropConnection(attached); finish(err) },
 					)
@@ -447,7 +456,7 @@ export class FbAdapter implements IDbAdapter {
 	 * isc_info_sql_records. EXECUTE PROCEDURE with a RETURNS clause delivers its
 	 * single row on execute (no cursor).
 	 */
-	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], callback: (event: TDbStreamEvent) => void): Promise<void> {
+	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TAdapterStreamEvent) => void): Promise<void> {
 		const conn = (db as unknown as { connection: Connection }).connection
 		let tx: Transaction | undefined
 		try {
@@ -464,6 +473,9 @@ export class FbAdapter implements IDbAdapter {
 				const output = statement.output ?? []
 				const hasOutput = output.length > 0
 				callback({ kind: 'schema', schema: hasOutput ? fbSchema(output) : [] })
+				// An abort from the schema handler already dropped the socket; do not issue
+				// the execute on a dead connection (see onAbort).
+				if (signal?.aborted) throw abortError(signal.reason)
 				const ret = (await statement.executeAsync(transaction, values, { asObject: true })) as { data?: unknown[] } | undefined
 				if (hasOutput) {
 					// EXECUTE PROCEDURE with RETURNS delivers its single row on execute;
@@ -473,6 +485,9 @@ export class FbAdapter implements IDbAdapter {
 						for (const row of ret.data) callback({ kind: 'row', row: row as Record<string, unknown> })
 					} else {
 						for (;;) {
+							// An abort from a row handler must stop the cursor before the next
+							// fetch, not rely on the dropped socket alone.
+							if (signal?.aborted) throw abortError(signal.reason)
 							const fret = (await statement.fetchAsync(transaction, Const.DEFAULT_FETCHSIZE)) as { data?: unknown[]; fetched?: boolean }
 							const rows = fret?.data ?? []
 							if (rows.length > 0) {
@@ -504,6 +519,13 @@ export class FbAdapter implements IDbAdapter {
 			// has an unknown outcome (the reply could be lost after the server applied the
 			// changes), so it must not re-release the statement, must not roll back, and is
 			// reported as a non-retryable tx error rather than a retryable query error.
+			// Tell the facade COMMIT is about to be sent: an abort or a silence deadline
+			// from here on has an ambiguous outcome, so the facade reports COMMIT_ABORTED /
+			// COMMIT_TIMEOUT instead of a plain ABORTED/TIMEOUT a caller might retry.
+			// An abort must stop the COMMIT from being sent - a dropped socket alone is not
+			// enough (the awaited operations above may have completed successfully).
+			if (signal?.aborted) throw abortError(signal.reason)
+			callback({ kind: 'committing' })
 			try {
 				await transaction.commitAsync()
 			} catch (err) {
@@ -514,9 +536,10 @@ export class FbAdapter implements IDbAdapter {
 			const asDb = err as TDbError | null | undefined
 			// Roll back only statement/attach failures - a commit failure already carries
 			// its own non-retryable error, and a rollback after a lost COMMIT is just as
-			// ambiguous as the commit itself.
-			if (tx && asDb?.kind !== 'tx') { try { await tx.rollbackAsync() } catch { /* connection is gone */ } }
-			if (asDb?.kind === 'tx') throw asDb
+			// ambiguous as the commit itself. An abort has already dropped the socket, so
+			// there is nothing to roll back and its kind must not be relabelled 'query'.
+			if (tx && asDb?.kind !== 'tx' && asDb?.kind !== 'aborted') { try { await tx.rollbackAsync() } catch { /* connection is gone */ } }
+			if (asDb?.kind === 'tx' || asDb?.kind === 'aborted') throw asDb
 			throw toDbError(err, 'query')
 		}
 	}

@@ -1,10 +1,12 @@
-import type { TDbParam } from '../db/types'
+import type { TDbError, TDbParam, TResult } from '../db/types'
+import type { DbConnection } from '../db'
 import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
 	ForeignKey,
 	IndexInfo,
+	MetaOpts,
 	ReferentialAction,
 	RoutineRef,
 	SequenceRef,
@@ -44,6 +46,65 @@ function oraLength(dataType: string, cat: string, charLen: number | null, dataLe
 	if (cat === 'string') return charLen ?? dataLen
 	if (cat === 'binary') return dataLen
 	return null
+}
+
+// Resolves a schema+table (or table-only) request to exactly ONE catalog object: the
+// exact passed name components first, a case-insensitive fallback only when the exact
+// match is empty (quoted identifiers keep their case). The result is the resolved head
+// row (schema_name/object_name/object_type/obj_comment), so callers query columns/indexes/
+// constraints by the exact (owner, object_name) pair instead of a UPPER() match that could
+// leak a sibling differing only in case, or mix owners when schema is null. A missing
+// object is NO_SUCH_TABLE, several distinct ones AMBIGUOUS_OBJECT.
+async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string | null; table: string }): Promise<TResult<Record<string, unknown>, TDbError>> {
+	const headExact = await queryRows(
+		db,
+		`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
+		 FROM all_objects o
+		 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
+		 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')`,
+		[p('schema', o.schema ?? null), p('table_name', o.table)],
+		o,
+	)
+	if (!headExact.ok) return headExact
+	let head = headExact
+	if (head.result.length === 0) {
+		const ciRows = await queryRows(
+			db,
+			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
+			 FROM all_objects o
+			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
+			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
+			[p('schema', o.schema ?? null), p('table_name', o.table)],
+			o,
+		)
+		if (!ciRows.ok) return ciRows
+		head = ciRows
+	}
+	// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
+	// проглотил бы опечатку в имени.
+	if (head.result.length === 0) {
+		const name = o.schema ? `${o.schema}.${o.table}` : o.table
+		return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+	}
+	// Неоднозначность — по точной паре (owner, object_name), а не по верхнему регистру
+	// владельца: quoted identifiers с разным регистром у одного владельца — разные объекты.
+	const distinct = new Map<string, string>()
+	for (const r of head.result) {
+		const schema = S(r, 'schema_name') ?? ''
+		const obj = S(r, 'object_name') ?? ''
+		distinct.set(gkey(schema, obj), schema ? `${schema}.${obj}` : obj)
+	}
+	if (distinct.size > 1) {
+		return {
+			ok: false,
+			error: {
+				message: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
+				kind: 'query',
+				code: 'AMBIGUOUS_OBJECT',
+			},
+		}
+	}
+	return { ok: true, result: head.result[0]! }
 }
 
 export const oraCatalog: CatalogAdapter = {
@@ -97,63 +158,14 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async describeTable(db, o) {
-		// Resolve the name to ONE object first: with no schema the search spans all owners, and
-		// the old code took the type/comment from the first match while reading columns and PK
-		// from every match - describing a table that does not exist. Try the exact passed
-		// name components first (quoted identifiers keep their case), and fall back to a
-		// case-insensitive search only when the exact match is empty - otherwise two objects
-		// differing only in case would both hit the ambiguity check and "pass an explicit
-		// schema" would not help.
-		const headExact = await queryRows(
-			db,
-			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
-			 FROM all_objects o
-			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-			 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')`,
-			[p('schema', o.schema ?? null), p('table_name', o.table)],
-			o,
-		)
-		if (!headExact.ok) return headExact
-		let head = headExact
-		if (head.result.length === 0) {
-			const ciRows = await queryRows(
-				db,
-				`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
-				 FROM all_objects o
-				 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-				 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
-				[p('schema', o.schema ?? null), p('table_name', o.table)],
-				o,
-			)
-			if (!ciRows.ok) return ciRows
-			head = ciRows
-		}
-		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
-		// проглотил бы опечатку в имени.
-		if (head.result.length === 0) {
-			const name = o.schema ? `${o.schema}.${o.table}` : o.table
-			return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
-		}
-		// Неоднозначность — по точной паре (owner, object_name), а не по верхнему регистру
-		// владельца: quoted identifiers с разным регистром у одного владельца — разные объекты.
-		const distinct = new Map<string, string>()
-		for (const r of head.result) {
-			const schema = S(r, 'schema_name') ?? ''
-			const obj = S(r, 'object_name') ?? ''
-			distinct.set(gkey(schema, obj), schema ? `${schema}.${obj}` : obj)
-		}
-		if (distinct.size > 1) {
-			return {
-				ok: false,
-				error: {
-					message: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
-					kind: 'query',
-					code: 'AMBIGUOUS_OBJECT',
-				},
-			}
-		}
-		const owner = S(head.result[0]!, 'schema_name')
-		const objectName = S(head.result[0]!, 'object_name')
+		// resolveOraObject resolves the name to ONE catalog object (exact name components
+		// first, case-insensitive only when empty; NO_SUCH_TABLE/AMBIGUOUS_OBJECT otherwise)
+		// and hands back its owner/object_name/object_type/comment, so columns and PK are
+		// read from that one object instead of every UPPER() match.
+		const head = await resolveOraObject(db, o)
+		if (!head.ok) return head
+		const owner = S(head.result, 'schema_name')
+		const objectName = S(head.result, 'object_name')
 		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
@@ -184,8 +196,8 @@ export const oraCatalog: CatalogAdapter = {
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		const objectType: 'table' | 'view' = S(head.result[0]!, 'object_type') === 'VIEW' ? 'view' : 'table'
-		const comment = S(head.result[0]!, 'obj_comment')
+		const objectType: 'table' | 'view' = S(head.result, 'object_type') === 'VIEW' ? 'view' : 'table'
+		const comment = S(head.result, 'obj_comment')
 		const pkNames = pk.result.map((r) => S(r, 'name')!)
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
@@ -303,7 +315,13 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listIndexes(db, o) {
-		const schema = o.schema ?? null
+		// Resolve the table to ONE object and query by the exact (owner, table_name) pair:
+		// a UPPER() match could leak a sibling that differs only in case, and with
+		// schema:null could mix indexes of several owners into one answer.
+		const obj = await resolveOraObject(db, o)
+		if (!obj.ok) return obj
+		const owner = S(obj.result, 'schema_name')
+		const tableName = S(obj.result, 'object_name')
 		const [rows, pkIdx] = await Promise.all([
 			queryRows(
 				db,
@@ -311,17 +329,17 @@ export const oraCatalog: CatalogAdapter = {
 				        ic.column_name AS column_name, ic.descend AS descend
 				 FROM all_indexes i
 				 JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
-				 WHERE (UPPER(i.table_owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(i.table_name) = UPPER(:table_name)
+				 WHERE i.table_owner = :owner AND i.table_name = :table_name
 				 ORDER BY i.index_name, ic.column_position`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('owner', owner), p('table_name', tableName)],
 				o,
 			),
 			queryRows(
 				db,
 				`SELECT c.index_owner AS owner, c.index_name AS index_name FROM all_constraints c
-				 WHERE (UPPER(c.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(c.table_name) = UPPER(:table_name)
+				 WHERE c.owner = :owner AND c.table_name = :table_name
 				   AND c.constraint_type = 'P' AND c.index_name IS NOT NULL`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('owner', owner), p('table_name', tableName)],
 				o,
 			),
 		])
@@ -353,7 +371,10 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listConstraints(db, o) {
-		const schema = o.schema ?? null
+		const obj = await resolveOraObject(db, o)
+		if (!obj.ok) return obj
+		const owner = S(obj.result, 'schema_name')
+		const tableName = S(obj.result, 'object_name')
 		const out: ConstraintInfo[] = []
 		const want = o.type
 
@@ -363,9 +384,9 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT con.owner AS owner, con.constraint_name AS name, con.constraint_type AS type, col.column_name AS column_name
 				 FROM all_constraints con
 				 JOIN all_cons_columns col ON col.owner = con.owner AND col.constraint_name = con.constraint_name
-				 WHERE (UPPER(con.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(con.table_name) = UPPER(:table_name) AND con.constraint_type IN ('P','U')
+				 WHERE con.owner = :owner AND con.table_name = :table_name AND con.constraint_type IN ('P','U')
 				 ORDER BY con.owner, con.constraint_name, col.position`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('owner', owner), p('table_name', tableName)],
 				o,
 			)
 			if (!rows.ok) return rows
@@ -392,9 +413,9 @@ export const oraCatalog: CatalogAdapter = {
 				db,
 				`SELECT con.constraint_name AS name, con.search_condition AS expression, con.generated AS generated
 				 FROM all_constraints con
-				 WHERE (UPPER(con.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(con.table_name) = UPPER(:table_name) AND con.constraint_type = 'C'
+				 WHERE con.owner = :owner AND con.table_name = :table_name AND con.constraint_type = 'C'
 				 ORDER BY con.constraint_name`,
-				[p('schema', schema), p('table_name', o.table)],
+				[p('owner', owner), p('table_name', tableName)],
 				o,
 			)
 			if (!rows.ok) return rows
@@ -440,7 +461,15 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listTriggers(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND UPPER(t.owner) = UPPER(:schema)' : ''
+		// A trigger lives in the schema of its owner, but belongs to the table it fires
+		// on. When filtering by a schema+table pair the schema is the TABLE's owner
+		// (t.table_owner); only a schema-only filter matches the trigger's own owner.
+		const schemaClause =
+			o.schema !== undefined
+				? o.table !== undefined
+					? 'AND UPPER(t.table_owner) = UPPER(:schema)'
+					: 'AND UPPER(t.owner) = UPPER(:schema)'
+				: ''
 		const tableClause = o.table !== undefined ? 'AND UPPER(t.table_name) = UPPER(:table_name)' : ''
 		const params: TDbParam[] = []
 		if (o.schema !== undefined) params.push(p('schema', o.schema))

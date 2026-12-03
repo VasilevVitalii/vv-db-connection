@@ -95,11 +95,15 @@ export type TDbStreamEvent =
 	| { kind: 'row'; row: Record<string, unknown> }
 	| { kind: 'rowsAffected'; count: number }
 	| { kind: 'outParams'; params: Record<string, unknown> }
-	// Internal adapter->facade marker: the adapter is about to send COMMIT, so an abort
-	// or deadline from then on has an ambiguous outcome (see db/index.ts finishEarly).
-	// It is consumed by the facade and never forwarded to the consumer's callback.
-	| { kind: 'committing' }
 	| { kind: 'finish'; error?: TDbError }
+
+// Adapter→facade stream event: TDbStreamEvent plus the internal 'committing' marker an
+// adapter emits right before it sends COMMIT. From that point an abort or a silence
+// deadline has an ambiguous outcome, so the facade remaps it to COMMIT_ABORTED /
+// COMMIT_TIMEOUT instead of a retryable code (see db/index.ts finishEarly). It is
+// consumed by the facade and never forwarded to the consumer's callback, so it is
+// deliberately NOT part of the public TDbStreamEvent.
+export type TAdapterStreamEvent = TDbStreamEvent | { kind: 'committing' }
 
 export type TDbTxResult = {
 	rows: Record<string, unknown>[]
@@ -149,7 +153,7 @@ export interface IDbAdapter {
 	// are NOT contained here: a directly-built adapter lets them escape into the driver's
 	// event emitter (an uncaught exception), the same as the driver would on its own.
 	// Containing every event is DbConnection's job - it wraps each one - not the adapter's.
-	execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void>
+	execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void>
 	// Runs cb inside a transaction. The body's exec() rejects once signal is aborted
 	// (deadline or external abort), and a body result arriving after abort is ignored.
 	execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, signal?: AbortSignal): Promise<TResult<T, TDbError>>

@@ -1,5 +1,5 @@
 import oracledb from 'oracledb'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbRes, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnOra } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, SQL_ATOM_ORA } from '../placeholders'
@@ -111,6 +111,12 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 // answers NJS-098 on a bind that has no placeholder. A placeholder with no matching
 // parameter is rejected here - otherwise Oracle would answer ORA-01008 from the server
 // instead of a clear client-side "param not found" like pg and fb give.
+// SQL_ATOM_ORA matches every non-code token (string literal, quoted identifier, line and
+// block comment, q-quote). A global copy reduces a header to code tokens alone, so a
+// comment before CREATE or between keywords, or a REFERENCING/OLD/NEW word inside a
+// string or comment, cannot be mistaken for trigger header syntax.
+const ORA_ATOM_ALL = new RegExp(SQL_ATOM_ORA.source, 'g')
+
 export function buildQuery(query: string, params: TDbParam[]): { sql: string; binds: Record<string, OraBindValue> } {
 	const used = new Set<string>()
 	// SQL_ATOM_ORA additionally treats q'[...]' alternative quoting as one string, so a
@@ -120,12 +126,15 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// NEW AS n OLD AS o, AS optional) and those custom names are correlation names too.
 	// Outside a trigger they are ordinary bind names, so UPDATE ... WHERE ver = :old must
 	// still bind instead of being silently skipped (the server would answer ORA-01008).
-	const isTrigger = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b/i.test(query)
+	// The header is recognized on the masked text, not the raw SQL: a comment or string
+	// literal must not be able to fake (or hide) the CREATE ... TRIGGER / REFERENCING.
+	const header = query.replace(ORA_ATOM_ALL, (m) => ' '.repeat(m.length))
+	const isTrigger = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b/i.test(header)
 	const correlation = new Set(['new', 'old'])
 	if (isTrigger) {
 		// Bound the REFERENCING clause by the first token that starts the row/body part,
 		// so a stray OLD/NEW/PARENT word in the trigger body is not mistaken for a rename.
-		const clause = /\bREFERENCING\b([\s\S]*?)(?=\b(?:FOR\s+EACH\s+ROW|WHEN|BEGIN|DECLARE|CALL|COMPOUND)\b|$)/i.exec(query)?.[1]
+		const clause = /\bREFERENCING\b([\s\S]*?)(?=\b(?:FOR\s+EACH\s+ROW|WHEN|BEGIN|DECLARE|CALL|COMPOUND)\b|$)/i.exec(header)?.[1]
 		if (clause) {
 			for (const m of clause.matchAll(/\b(?:OLD|NEW|PARENT)\s+(?:AS\s+)?([A-Za-z_]\w*)/gi)) {
 				const name = m[1]
@@ -284,7 +293,7 @@ export class OraAdapter implements IDbAdapter {
 		}
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		// Rewrite and validate the query before touching the pool: a "param not found" (or
 		// any other build error) must never hold a pool slot, matching fb validating before
 		// its attach. Like pg and fb, a build failure ends the call with a finish event
@@ -374,8 +383,12 @@ export class OraAdapter implements IDbAdapter {
 								// the current result, and if they fired after the sets they would
 								// stick to the last implicit one instead of the block itself.
 								const emitOwn = (): void => {
+									// An abort from the schema handler publishes the finish synchronously; the
+									// count/outParams must not follow a finish that was already delivered.
 									callback({ kind: 'schema', schema: [] })
+									if (done) return
 									if (typeof res.rowsAffected === 'number') callback({ kind: 'rowsAffected', count: res.rowsAffected })
+									if (done) return
 									if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
 								}
 								if (res.resultSet) {
@@ -387,13 +400,21 @@ export class OraAdapter implements IDbAdapter {
 									const rows = await rs.getRows()
 									if (!done) {
 										callback({ kind: 'schema', schema: toSchema(meta) })
-										for (const row of rows) callback({ kind: 'row', row })
+										for (const row of rows) {
+											if (done) break
+											callback({ kind: 'row', row })
+										}
 									}
 								} else if (implicit.length > 0) {
 									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
+									if (done) return
 									for (const r of implicit) {
 										callback({ kind: 'schema', schema: r.schema })
-										for (const row of r.rows) callback({ kind: 'row', row })
+										for (const row of r.rows) {
+											if (done) break
+											callback({ kind: 'row', row })
+										}
+										if (done) break
 									}
 								} else {
 									// DML or a plain block: no direct rows - one empty-schema
@@ -489,7 +510,7 @@ export class OraAdapter implements IDbAdapter {
 	}
 
 	async execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, external?: AbortSignal): Promise<TResult<T, TDbError>> {
-		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline) => {
+		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline, commitConfirmed) => {
 			let conn: oracledb.Connection
 			try {
 				conn = await (await this.pool()).getConnection()
@@ -557,6 +578,11 @@ export class OraAdapter implements IDbAdapter {
 				await release()
 				return { ok: false, error: abortError(signal.reason) }
 			}
+			// True once the commit is acknowledged and the connection's release has been
+			// handed to the background (see the success path below); the finally must not
+			// close() it a second time. Declared OUTSIDE the try: a let inside the try block
+			// would not be visible to the finally (they are separate lexical scopes).
+			let released = false
 			try {
 				let closed = false
 				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
@@ -656,6 +682,13 @@ export class OraAdapter implements IDbAdapter {
 					inFlightExecs.add(commitMirror)
 					try {
 						await commitP
+						// The abort can land while COMMIT is in flight: teardown (break + close)
+						// then owns the connection and the commit was never acknowledged, so the
+						// success path below must not run (no commitConfirmed, no double close).
+						if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+						// Acknowledged: disarm the hard timer now (commitConfirmed) so the
+						// cleanup below can no longer be misattributed to a hanging COMMIT.
+						commitConfirmed()
 					} finally {
 						operationsInFlight -= 1
 						inFlightExecs.delete(commitMirror)
@@ -667,10 +700,23 @@ export class OraAdapter implements IDbAdapter {
 					if (!signal.aborted) { try { await conn.rollback() } catch {} }
 					return { ok: false, error: toDbError(err, 'tx') }
 				}
+				// COMMIT acknowledged: deliver success now and release the connection in the
+				// background (bounded), so a hang in close() can neither report COMMIT_TIMEOUT
+				// nor block the caller's result.
+				signal.removeEventListener('abort', teardown)
+				released = true
+				void (async () => {
+					try {
+						if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
+						if (!(await boundedWait(conn.close()))) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+						}
+					} catch { /* best-effort release */ }
+				})()
 				return { ok: true, result }
 			} finally {
 				signal.removeEventListener('abort', teardown)
-				if (!signal.aborted) {
+				if (!signal.aborted && !released) {
 					// A callback that did not await its last exec (fire-and-forget) leaves the
 					// execute() in flight here; wait for every one (bounded) before close(),
 					// the same race execStream guards via dmlDone, or close() answers NJS-032

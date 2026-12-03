@@ -14,7 +14,7 @@
 // that ARRAY[:a, :b] and arr[:i] substitute their placeholders. The bracket form lives in
 // SQL_ATOM_MSSQL, which the mssql adapter passes explicitly.
 export const SQL_ATOM =
-	/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//
+	/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n\r]*|\/\*[\s\S]*?\*\//
 
 // SQL_ATOM plus MSSQL's bracket-quoted identifiers, so [a:b] stays a single identifier
 // rather than being split into [a and @b]. A ] inside the identifier is escaped by
@@ -193,9 +193,15 @@ export function maskBlockComments(
 			}
 		}
 		if (c === '-' && sql[i + 1] === '-') {
-			// Line comment runs to the end of the line.
+			// Line comment runs to the end of the line. PostgreSQL ends it at LF or CR,
+			// so both must terminate the comment (a CR-only newline would otherwise leave
+			// the next line's :name unsubstituted).
+			let end = sql.length
 			const nl = sql.indexOf('\n', i)
-			const end = nl < 0 ? sql.length : nl
+			const cr = sql.indexOf('\r', i)
+			if (nl >= 0 && cr >= 0) end = Math.min(nl, cr)
+			else if (nl >= 0) end = nl
+			else if (cr >= 0) end = cr
 			out += sql.slice(i, end)
 			i = end
 			continue

@@ -816,6 +816,7 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
 	const calls: string[] = []
+	let closed = 0
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
 		pingQuery: () => 'SELECT 1 AS p',
@@ -825,10 +826,13 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 			cb({ kind: 'finish' })
 		},
 		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
-		close: async () => {},
+		close: async () => { closed += 1 },
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
+	// Substitute the factory, not _adapter: the real _adapter caches its result in
+	// _adapterPromise, and close() keys off that promise. Overriding _adapter alone would
+	// leave _adapterPromise unset, making close() a no-op and this test vacuous.
+	;(db as unknown as { _createAdapter: () => Promise<IDbAdapter> })._createAdapter = async () => adapter()
 
 	now = 31_000
 	const r = await db.exec('SELECT 2', []) // pings, times out at 5s, query runs
@@ -836,10 +840,15 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 
 	// The probe's adapter call is still hanging. close() must not wait on it: race it
 	// against a real timer (performance.now is mocked, so the wall clock is the timer).
+	let watchdog!: ReturnType<typeof setTimeout>
 	await Promise.race([
 		db.close(),
-		new Promise((_, reject) => setTimeout(() => reject(new Error('close() waited on the orphaned probe')), 2_000)),
+		new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('close() waited on the orphaned probe')), 2_000) }),
 	])
+	clearTimeout(watchdog)
+	// The real caching path was exercised: close() resolved the cached adapter and closed
+	// it, without waiting on the orphaned probe's adapter call.
+	assert.equal(closed, 1, 'close() must close the cached adapter')
 })
 
 // The slot is released only after BOTH the outcome is published and the adapter call has

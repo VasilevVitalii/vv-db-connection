@@ -34,13 +34,20 @@ export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
 // so a raw throw that is not a TDbError is the user's code.
 export function isDbError(err: unknown): err is TDbError {
 	if (typeof err !== 'object' || err === null) return false
-	const e = err as { message?: unknown; kind?: unknown; code?: unknown; stack?: unknown }
-	return typeof e.message === 'string'
-		&& (DB_ERROR_KINDS as readonly string[]).includes(e.kind as string)
-		// A real TDbError carries an error identifier (toDbError folds number/gdscode/
-		// sqlState into `code`) or a stack from the underlying Error. A bare {message,
-		// kind} literal is a user throw, not a database error.
-		&& (e.code != null || e.stack != null)
+	try {
+		const e = err as { message?: unknown; kind?: unknown; code?: unknown; stack?: unknown }
+		return typeof e.message === 'string'
+			&& (DB_ERROR_KINDS as readonly string[]).includes(e.kind as string)
+			// A real TDbError carries a string error identifier (toDbError folds number/
+			// gdscode/sqlState into `code`) or a string stack from the underlying Error.
+			// A bare {message, kind} literal is a user throw, not a database error; a
+			// numeric `code` or an object `stack` would not be a TDbError either.
+			&& (typeof e.code === 'string' || typeof e.stack === 'string')
+	} catch {
+		// A hostile object whose property getters throw must not turn the user's own
+		// throw into a database error: it is not a TDbError.
+		return false
+	}
 }
 
 // The pool defaults OraAdapter passes to oracledb.createPool. assertOraPool compares the
@@ -86,7 +93,11 @@ export function assertOraPool(p: {
 // result that arrives after the deadline is ignored - the race has already been settled.
 export function withTxTimeout<T>(
 	timeoutMs: number | undefined,
-	body: (signal: AbortSignal, armCommitDeadline: () => void) => Promise<TResult<T, TDbError>>,
+	body: (
+		signal: AbortSignal,
+		armCommitDeadline: () => void,
+		commitConfirmed: () => void,
+	) => Promise<TResult<T, TDbError>>,
 	external?: AbortSignal,
 ): Promise<TResult<T, TDbError>> {
 	// Validate the deadline first, synchronously: a negative value would fire the timer
@@ -106,7 +117,7 @@ export function withTxTimeout<T>(
 		// body is called inside .then() so a synchronous throw from a non-async body
 		// becomes a rejection handled below, instead of escaping withTxTimeout.
 		return Promise.resolve()
-			.then(() => body(controller.signal, () => {}))
+			.then(() => body(controller.signal, () => {}, () => {}))
 			.then(
 				(r) => r,
 				(err) => ({ ok: false, error: toDbError(err, 'tx') }),
@@ -126,6 +137,10 @@ export function withTxTimeout<T>(
 		// called). From that point on an external abort can no longer promise the server
 		// did not commit (see onExternalAbort).
 		let commitPhase = false
+		// Whether the server ACKNOWLEDGED the COMMIT (commitResolved(true)). From then on
+		// the transaction is committed and a later external abort cannot undo it, so it is
+		// ignored (the body delivers success).
+		let commitSucceeded = false
 		// Lifts the main deadline before the COMMIT teardown and, in its place, arms a
 		// "hard" timer of the same duration that bounds the commit phase itself. A deadline
 		// firing mid-COMMIT must not report 'timeout' (the server may already have
@@ -148,6 +163,17 @@ export function withTxTimeout<T>(
 				settle({ ok: false, error: { message: 'COMMIT outcome unknown', kind: 'tx', code: 'COMMIT_TIMEOUT' } })
 			}, timeoutMs)
 		}
+		// The server ACKNOWLEDGED the COMMIT: the transaction is committed, so the hard
+		// commit timer must not fire during post-commit cleanup (a hang in close() is not
+		// a hanging COMMIT), and a later external abort cannot undo it - the body is
+		// delivering success, so the abort is ignored (see onExternalAbort).
+		const commitConfirmed = (): void => {
+			if (settled) return
+			commitPhase = false
+			commitSucceeded = true
+			if (timer) clearTimeout(timer)
+			timer = undefined
+		}
 		const cleanup = (): void => {
 			if (timer) clearTimeout(timer)
 			external?.removeEventListener('abort', onExternalAbort)
@@ -159,6 +185,9 @@ export function withTxTimeout<T>(
 			resolve(r)
 		}
 		const onExternalAbort = (): void => {
+			// The commit was already acknowledged: the transaction is committed and the body
+			// is delivering success; an abort cannot undo it, so it is ignored.
+			if (commitSucceeded) return
 			controller.abort(external!.reason)
 			// Keep kind 'aborted' for compatibility, but tell the two phases apart: before
 			// the COMMIT the transaction is guaranteed not to have committed ('ABORTED'),
@@ -184,7 +213,7 @@ export function withTxTimeout<T>(
 				// listener above and this body has already settled the call (ABORTED); the body
 				// must not open a connection for a call that is already dead.
 				if (settled) return
-				return body(controller.signal, armCommitDeadline)
+				return body(controller.signal, armCommitDeadline, commitConfirmed)
 			})
 			.then(
 				(r) => { if (r !== undefined) settle(r) },

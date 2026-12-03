@@ -54,7 +54,9 @@ function mssqlCategory(t: string): TypeCategory {
 }
 
 function pgCategory(t: string): TypeCategory {
-	const base = t.replace(/\[\]$/, '').replace(/\(\d+(,\d+)?\)/, '')
+	// Strip the array suffix and the type modifier. The modifier may carry a negative
+	// scale (numeric(10,-2)) and whitespace, both of which must not defeat the strip.
+	const base = t.replace(/\[\]$/, '').replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '')
 	if (['smallint', 'integer', 'bigint'].includes(base)) return 'integer'
 	if (['numeric', 'money'].includes(base)) return 'decimal'
 	if (['real', 'double precision'].includes(base)) return 'float'

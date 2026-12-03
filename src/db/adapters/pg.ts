@@ -1,5 +1,5 @@
 import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult } from 'pg'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
@@ -176,7 +176,7 @@ export class PgAdapter implements IDbAdapter {
 		try { internals.connection?.stream?.destroy() } catch {}
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		// Validate params and rewrite the query before borrowing a pool slot: buildQuery
 		// throws on a missing param, and a throw after connect() would occupy the slot
 		// (and route the error through a client that was never needed). Same order as
@@ -329,17 +329,18 @@ export class PgAdapter implements IDbAdapter {
 			const teardown = (): void => {
 				this._teardownClient(client)
 			}
-			signal.addEventListener('abort', teardown, { once: true })
-			// connect() may have resolved after the deadline already fired: the listener
-			// above was added too late to ever run, and the finally below skips release()
-			// on an aborted signal. Rip the socket here and release the (now broken) client,
-			// so the pool slot is returned instead of leaking it.
+			// connect() may have resolved after the deadline already fired. Check before
+			// registering the listener: an early abort below must not leave a listener on
+			// the long-lived signal (it would pin the client and its closure). Rip the
+			// socket here and release the (now broken) client, so the pool slot is
+			// returned instead of leaking it.
 			if (signal.aborted) {
 				teardown()
 				client.removeListener('error', onError)
 				dropClient(client)
 				return { ok: false, error: abortError(signal.reason) }
 			}
+			signal.addEventListener('abort', teardown, { once: true })
 			try {
 				await client.query('BEGIN')
 				let closed = false
