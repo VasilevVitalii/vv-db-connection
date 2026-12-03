@@ -112,6 +112,36 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 	return out
 }
 
+// Reads one ResultSet in bounded chunks (ORA_READ_CHUNK rows per getRows) and emits each
+// row as it arrives, instead of materializing the whole set before the first event - a
+// large implicit result set would otherwise exhaust memory or trip the first-event
+// deadline while rows are already streaming in (review finding #26). setInFlight toggles
+// the caller's operationInFlight flag around each getRows so an abort that lands between
+// chunks (connection idle) does not issue a break(): break() on an idle session cancels it
+// and poisons the pooled connection. A getRows() error propagates to the caller, which
+// closes the cursor; emitRow returning false (consumer aborted) stops the fetch early.
+const ORA_READ_CHUNK = 100
+
+async function streamResultSet(
+	rs: oracledb.ResultSet<Record<string, unknown>>,
+	emitRow: (row: Record<string, unknown>) => boolean,
+	setInFlight: (v: boolean) => void,
+): Promise<void> {
+	for (;;) {
+		setInFlight(true)
+		let rows: Record<string, unknown>[]
+		try {
+			rows = await rs.getRows(ORA_READ_CHUNK)
+		} finally {
+			setInFlight(false)
+		}
+		if (rows.length === 0) return
+		for (const row of rows) {
+			if (!emitRow(row)) return
+		}
+	}
+}
+
 // :name stays :name for the driver, but only the bindings the SQL actually mentions are
 // passed: the other adapters ignore extra parameters, and so must Oracle, or the driver
 // answers NJS-098 on a bind that has no placeholder. A placeholder with no matching
@@ -213,11 +243,17 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	if (isTrigger) {
 		for (const name of oracleReferencingNames(header)) correlation.add(name)
 	}
-	const sql = mapPlaceholders(query, (name) => {
-		if (isTrigger && correlation.has(name.toUpperCase())) return `:${name}`
-		used.add(name)
-		return `:${name}`
-	}, undefined, SQL_ATOM_ORA)
+	const sql = mapPlaceholders(query, (raw) => {
+		// A quoted bind name (:"name") keeps its exact case; an unquoted :name folds to
+		// upper case (Oracle folds unquoted identifiers). A correlation reference is left
+		// verbatim and not bound: quoted names match case-preserved, unquoted names after
+		// folding - so "new value" is never confused with an unquoted :NEW.
+		const quoted = raw.charCodeAt(0) === 0x22
+		const name = quoted ? raw.slice(1, -1).replace(/""/g, '"') : raw
+		const isCorrelation = isTrigger && (correlation.has(name) || correlation.has(name.toUpperCase()))
+		if (!isCorrelation) used.add(name)
+		return `:${raw}`
+	}, undefined, SQL_ATOM_ORA, true)
 	for (const name of used) {
 		if (!params.some((p) => p.name.toLowerCase() === name.toLowerCase())) throw new Error(`ora: param not found: ${name}`)
 	}
@@ -469,16 +505,18 @@ export class OraAdapter implements IDbAdapterInternal {
 					operationInFlight = true
 					dmlDone = conn.execute<Record<string, unknown>>(sql, binds, { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT, resultSet: true })
 						.then(async (res) => {
+							// Cursors closed in the streaming path are recorded here so the
+							// post-finish safety-net finally does not close() them again: an
+							// already-closed ResultSet still issues a round-trip on the pooled
+							// connection, and a close() landing between finish() (which resolves
+							// db.exec) and the connection's return makes pool.close(0) hang.
+							const closedCursors = new Set<oracledb.ResultSet<Record<string, unknown>>>()
 							try {
-								// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
-								// sets here; emit each as its own schema+rows so exec() reports
-								// one result per result set instead of dropping the rows.
-								const implicit = await readImplicitResults(res)
-								// Aborted while the implicit rows were fetched: the caller has
-								// given up, but the unread cursor (isRowQuery may have misjudged
-								// a SELECT, leaving res.resultSet non-empty) must still be closed
-								// by the finally below - or its server cursor leaks.
-								if (done) return
+								// execute() has settled; the result-set fetches below are each
+								// guarded individually by operationInFlight (streamResultSet toggles
+								// it per chunk), so an abort between chunks lands on an idle
+								// connection and does not poison the pooled session.
+								operationInFlight = false
 								// The block's own result (affected count and out-parameters)
 								// comes BEFORE the implicit sets: exec() attaches outParams to
 								// the current result, and if they fired after the sets they would
@@ -492,38 +530,55 @@ export class OraAdapter implements IDbAdapterInternal {
 									if (done) return
 									if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
 								}
+								// Emits one row and reports whether to keep going: false once the
+								// consumer aborted mid-stream (its handler called abort() or threw),
+								// so streamResultSet stops fetching instead of draining a cancelled set.
+								const emitRow = (row: Record<string, unknown>): boolean => {
+									callback({ kind: 'row', row })
+									return !done
+								}
+								const setInFlight = (v: boolean): void => { operationInFlight = v }
 								if (res.resultSet) {
 									// isRowQuery misjudged a SELECT: the primary result is an
-									// unread cursor. Emit its schema and rows (the caller asked
-									// for a stream and the rows exist) instead of dropping them.
-									const rs = res.resultSet
-									const meta = rs.metaData as unknown as OraMetadata[]
-									const rows = await rs.getRows()
-									operationInFlight = false
-									if (!done) {
-										callback({ kind: 'schema', schema: toSchema(meta) })
-										for (const row of rows) {
-											if (done) break
-											callback({ kind: 'row', row })
-										}
-									}
-								} else if (implicit.length > 0) {
-									operationInFlight = false
-									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
-									if (done) return
-									for (const r of implicit) {
-										callback({ kind: 'schema', schema: r.schema })
-										for (const row of r.rows) {
-											if (done) break
-											callback({ kind: 'row', row })
-										}
-										if (done) break
-									}
+									// unread cursor. Stream its schema and rows in chunks
+									// (finding #26) instead of buffering the whole set before
+									// the first event.
+									callback({ kind: 'schema', schema: toSchema(res.resultSet.metaData as unknown as OraMetadata[]) })
+									if (!done) await streamResultSet(res.resultSet, emitRow, setInFlight)
+									// Close the primary cursor before commit (finding #26): a cursor
+									// still open when the caller's close() drains the pool races
+									// pool.close() and hangs it, so it must not be left to the
+									// post-finish finally.
+									if (!done) { try { await res.resultSet.close(); closedCursors.add(res.resultSet) } catch { /* best-effort */ } }
 								} else {
-									// DML or a plain block: no direct rows - one empty-schema
-									// result carrying the affected count and out-parameters.
-									operationInFlight = false
-									emitOwn()
+									// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
+									// sets in res.implicitResults; stream each as its own schema+rows
+									// in chunks (finding #26) so exec() reports one result per result
+									// set instead of dropping the rows, and a large set does not sit
+									// fully materialized before its first row.
+									const implicit: oracledb.ResultSet<Record<string, unknown>>[] = []
+									for (const item of res.implicitResults ?? []) {
+										// With resultSet:false each element would be a plain row array
+										// (no metadata); the adapter always executes with resultSet:true,
+										// so skip that shape defensively.
+										if (Array.isArray(item)) continue
+										implicit.push(item)
+									}
+									// A plain DML (no implicit sets) still gets its empty-schema result;
+									// with sets, emitOwn only if there is a count/outParams to surface
+									// (the sets' own schemas cover the no-count case).
+									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined || implicit.length === 0) emitOwn()
+									for (const item of implicit) {
+										if (done) return
+										callback({ kind: 'schema', schema: toSchema(item.metaData as unknown as OraMetadata[]) })
+										if (done) return
+										await streamResultSet(item, emitRow, setInFlight)
+										// Close each implicit cursor right after it is drained, before
+										// commit (finding #26): leaving it to the post-finish finally
+										// lets the cursor outlive db.exec and hang pool.close() in the
+										// caller's close().
+										if (!done) { try { await item.close(); closedCursors.add(item) } catch { /* best-effort */ } }
+									}
 								}
 								// All rows are read and emitted: make the block's work durable now.
 								// A commit failure is ambiguous (the server may already have applied it),
@@ -552,11 +607,17 @@ export class OraAdapter implements IDbAdapterInternal {
 								}
 								finish()
 							} finally {
-								// The primary cursor is closed on every path - success, abort
-								// (done) and getRows()/readImplicitResults() failure alike - so a
-								// read error cannot leak the server cursor. Best-effort: a close()
-								// failure must not mask the original error.
-								try { await res.resultSet?.close() } catch { /* best-effort */ }
+								// Safety net for the abort/error paths where streaming stopped
+								// mid-cursor. Cursors closed on the success path above are
+								// recorded in closedCursors and skipped here: close() on an
+								// already-closed ResultSet still issues a round-trip, and one
+								// landing after finish() hangs pool.close(0). Best-effort - a
+								// close() failure must not mask the original error.
+								if (res.resultSet && !closedCursors.has(res.resultSet)) { try { await res.resultSet.close() } catch { /* best-effort */ } }
+								for (const item of res.implicitResults ?? []) {
+									if (Array.isArray(item) || closedCursors.has(item)) continue
+									try { await item.close() } catch { /* best-effort */ }
+								}
 							}
 						})
 						.catch((err) => finish(toDbError(err, 'query')))
@@ -614,7 +675,7 @@ export class OraAdapter implements IDbAdapterInternal {
 				try { await boundedWait(conn.close({ drop: true })) } catch {}
 				return
 			}
-			// The DML/PL-SQL path keeps fetching implicit rows (readImplicitResults) after
+			// The DML/PL-SQL path keeps fetching implicit rows (streamResultSet) after
 			// execute() settles. An abort tears the connection down while that fetch is
 			// still in flight; close() before the fetch settles answers NJS-032 and drops
 			// the connection out of the pool instead of returning it - the same race the

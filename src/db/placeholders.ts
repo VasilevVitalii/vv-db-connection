@@ -92,8 +92,10 @@ export function lineCommentEnd(sql: string, i: number): number {
 // Calls fn for every :name placeholder that is real code - not inside a string literal, a
 // quoted identifier or a comment - and replaces it with whatever fn returns. A colon that
 // follows another colon is a cast/scope operator (::), never a placeholder. A name starts
-// with a letter or underscore, so a slice like arr[1:2] is not a placeholder either.
-// Everything else is left byte for byte as it was. `to` optionally bounds the scan: a
+// with a letter or underscore, so a slice like arr[1:2] is not a placeholder either. With
+// `quoted` set, a quoted bind name (:"name") is a placeholder too: its name is the quoted
+// text between the quotes, passed to fn verbatim (including the quotes), so the caller may
+// match it case-preserved. Everything else is left byte for byte as it was. `to` optionally bounds the scan: a
 // placeholder at or past that offset is left alone (EXECUTE BLOCK passes the index of its
 // AS - the PSQL body after it must not be rewritten). `atom` picks the atoms to skip:
 // pg passes SQL_ATOM_PG so its E'' strings are treated as strings, the other dialects use
@@ -104,18 +106,25 @@ export function lineCommentEnd(sql: string, i: number): number {
 // stays tiny. String.replace gathers every match of a global regex before it invokes the
 // first callback, so fn may re-enter mapPlaceholders freely: once a callback runs, the
 // outer scan's lastIndex is no longer consulted.
-const scanCache = new Map<RegExp, RegExp>()
-function scanFor(atom: RegExp): RegExp {
-	let scan = scanCache.get(atom)
+const scanCache = new Map<string, RegExp>()
+function scanFor(atom: RegExp, quoted: boolean): RegExp {
+	const key = `${quoted ? 'q' : 'n'}:${atom.source}:${atom.flags}`
+	let scan = scanCache.get(key)
 	if (scan === undefined) {
-		scan = new RegExp(`${atom.source}|(?<!:):(?<ph>[A-Za-z_]\\w*)`, atom.flags.includes('u') ? 'gu' : 'g')
-		scanCache.set(atom, scan)
+		// `quoted` adds a quoted bind-name alternative (:"name"). Only Oracle has quoted
+		// bind names: the name may contain spaces and characters a plain identifier cannot,
+		// and the caller matches it case-preserved. It runs after the plain alternative so
+		// the intent stays explicit even though the two cannot overlap (one starts with a
+		// letter/underscore, the other with a quote).
+		const quotedAlt = quoted ? `|(?<!:):(?<ph>"(?:[^"]|"")*")` : ''
+		scan = new RegExp(`${atom.source}|(?<!:):(?<ph>[A-Za-z_]\\w*)${quotedAlt}`, atom.flags.includes('u') ? 'gu' : 'g')
+		scanCache.set(key, scan)
 	}
 	return scan
 }
 
-export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM): string {
-	const scan = scanFor(atom)
+export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false): string {
+	const scan = scanFor(atom, quoted)
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,

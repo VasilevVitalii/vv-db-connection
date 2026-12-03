@@ -186,7 +186,7 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 		execute: async () => ({
 			resultSet: {
 				metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }],
-				getRows: async () => [{ V: 1 }, { V: 2 }],
+				getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ V: 1 }, { V: 2 }] : []) })(),
 				close: async () => { closed += 1 },
 			},
 			rowsAffected: undefined,

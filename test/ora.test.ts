@@ -458,6 +458,29 @@ test('ora: EDITIONABLE trigger and REFERENCING NEW AS are correlation names', as
 	assert.deepEqual({ ...b.binds }, {})
 })
 
+// review finding #24: a quoted correlation name (REFERENCING NEW AS "new value") is
+// referenced in the body as :"new value". The lexer must recognize the quoted reference and
+// match it case-preserved against the correlation set, leaving it a correlation (not a
+// bind); an unquoted :new value is folded to upper case and must never match a quoted name.
+test('ora: quoted correlation references match case-preserved, not as binds', () => {
+	const a = buildQuery(
+		'CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "new value" OLD AS "old ref" FOR EACH ROW BEGIN :"new value".a := :"old ref".b; :v := 1; END;',
+		[{ name: 'v', value: 1 }],
+	)
+	assert.deepEqual(Object.keys(a.binds).sort(), ['v'])
+	assert.ok(a.sql.includes(':"new value".a := :"old ref".b'), 'correlation references stay verbatim (quoted)')
+	assert.ok(a.sql.includes(':v := 1'))
+})
+
+// A quoted bind name outside a trigger (or a quoted name that is not a correlation) is an
+// ordinary bind: it must be added to binds and matched case-preserved, not silently dropped
+// (which left the server answering ORA-01008 with an empty binds map).
+test('ora: a quoted bind name is bound case-preserved', () => {
+	const a = buildQuery('SELECT :"my col" FROM dual', [{ name: 'my col', value: 1 }])
+	assert.deepEqual(Object.keys(a.binds), ['my col'])
+	assert.ok(a.sql.includes(':"my col"'))
+})
+
 // REFERENCING may also rename PARENT (PARENT AS p), and the clause is bounded by the row /
 // body part (FOR EACH ROW, WHEN, BEGIN, ...): a word later in the trigger body is not a
 // rename, and the default NEW/OLD correlation names keep applying there.
@@ -575,8 +598,8 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 			return {
 				rowsAffected: undefined,
 				implicitResults: [
-					{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => [{ A: 1 }], close: async () => { closed += 1 } },
-					{ metaData: [{ name: 'B', dbTypeName: 'VARCHAR2' }], getRows: async () => [{ B: 'x' }, { B: 'y' }], close: async () => { closed += 1 } },
+					{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 1 }] : []) })(), close: async () => { closed += 1 } },
+					{ metaData: [{ name: 'B', dbTypeName: 'VARCHAR2' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ B: 'x' }, { B: 'y' }] : []) })(), close: async () => { closed += 1 } },
 				],
 			}
 		},
@@ -600,6 +623,49 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 	assert.equal(closed, 2, 'every implicit ResultSet must be closed')
 })
 
+// review finding #26: execStream used to read each implicit ResultSet whole (getRows()
+// with no bound) and buffer every set before the first schema/row event. A large set
+// could exhaust memory or trip the first-event deadline while rows were already streaming
+// in. The adapter now reads each set in bounded chunks and emits rows as they arrive, so
+// the first row lands after the first chunk, not after the whole set.
+test('ora: implicit rows stream in bounded chunks, not as one whole buffered set', async (t) => {
+	const chunks: number[] = []
+	let closed = 0
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
+		execute: async () => ({
+			rowsAffected: undefined,
+			implicitResults: [
+				{
+					metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+					getRows: async (numRows: number) => {
+						chunks.push(numRows)
+						if (chunks.length === 1) return [{ A: 1 }, { A: 2 }]
+						if (chunks.length === 2) return [{ A: 3 }]
+						return []
+					},
+					close: async () => { closed += 1 },
+				},
+			],
+		}),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+
+	const rows = events.filter((e) => e.kind === 'row')
+	assert.deepEqual(rows.map((e) => e.row), [{ A: 1 }, { A: 2 }, { A: 3 }])
+	assert.ok(chunks.length >= 2, 'the set must be fetched in more than one bounded chunk')
+	assert.ok(chunks.every((n) => typeof n === 'number' && n > 0), 'every getRows must be bounded (a number > 0), never unbounded')
+	assert.equal(closed, 1)
+	assert.equal(events[events.length - 1].kind, 'finish')
+})
+
 
 // review finding #6: the DML/PL-SQL path used to auto-commit inside execute(), so a read
 // that hung or failed after the commit left the caller with a retriable query/timeout
@@ -615,7 +681,7 @@ test('ora: DML commits only after its result sets are read', async (t) => {
 		execute: async () => ({
 			rowsAffected: undefined,
 			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => { rowsRead = true; return [{ A: 1 }] }, close: async () => {} },
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => { rowsRead = true; return n++ === 0 ? [{ A: 1 }] : [] } })(), close: async () => {} },
 			],
 		}),
 		commit: () => { committed += 1; return Promise.resolve() },
@@ -688,7 +754,7 @@ test('ora: an abort from a consumer callback must not commit the block', async (
 		execute: async () => ({
 			rowsAffected: undefined,
 			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => [{ A: 1 }], close: async () => {} },
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 1 }] : []) })(), close: async () => {} },
 			],
 		}),
 		commit: () => { committed += 1; return Promise.resolve() },
@@ -779,7 +845,7 @@ test('ora: outParams come before implicit result sets and keep the block rowsAff
 		execute: async () => ({
 			rowsAffected: 2,
 			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => [{ A: 1 }], close: async () => {} },
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 1 }] : []) })(), close: async () => {} },
 			],
 			outBinds: { n: 42 },
 		}),
@@ -835,7 +901,7 @@ test('ora: execTxDynamic exec returns implicit results and closes ResultSets', a
 			resultSet: undefined,
 			rowsAffected: undefined,
 			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => [{ A: 7 }], close: async () => { closed += 1 } },
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 7 }] : []) })(), close: async () => { closed += 1 } },
 			],
 		}),
 	}
@@ -864,7 +930,7 @@ test('ora: execTxDynamic exec reads a SELECT from res.resultSet', async (t) => {
 		rollback: () => Promise.resolve(),
 		commit: () => Promise.resolve(),
 		execute: async () => ({
-			resultSet: { metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }], getRows: async () => [{ V: 'world' }], close: async () => { closed += 1 } },
+			resultSet: { metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ V: 'world' }] : []) })(), close: async () => { closed += 1 } },
 			rowsAffected: undefined,
 			implicitResults: undefined,
 		}),
@@ -907,7 +973,7 @@ test('ora: execTxDynamic surfaces PL/SQL implicit results', { skip }, async () =
 // execute handler before closing res.resultSet, leaking the unread cursor (a SELECT
 // misrouted to execute() leaves its rows on res.resultSet). The abort branch must still
 // close it, exactly like the normal path does.
-test('ora: an abort while fetching implicit rows still closes the unread resultSet', async (t) => {
+test('ora: an abort while fetching the misjudged-SELECT resultSet still closes it', async (t) => {
 	let resultSetClosed = 0
 	let resolveRows!: (rows: unknown[]) => void
 	const fakeConn = {
@@ -916,11 +982,13 @@ test('ora: an abort while fetching implicit rows still closes the unread resultS
 		queryStream: () => { throw new Error('not a row query') },
 		commit: () => Promise.resolve(),
 		execute: async () => ({
-			resultSet: { close: async () => { resultSetClosed += 1 } },
-			rowsAffected: 0,
-			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: () => new Promise<unknown[]>((resolve) => { resolveRows = resolve }), close: async () => {} },
-			],
+			resultSet: {
+				metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+				getRows: () => new Promise<unknown[]>((resolve) => { resolveRows = resolve }),
+				close: async () => { resultSetClosed += 1 },
+			},
+			rowsAffected: undefined,
+			implicitResults: undefined,
 			outBinds: undefined,
 		}),
 	}
@@ -931,9 +999,9 @@ test('ora: an abort while fetching implicit rows still closes the unread resultS
 	const events: string[] = []
 	const run = adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e.kind), controller.signal)
 
-	await new Promise((resolve) => setImmediate(resolve)) // execute() ran, readImplicitResults blocked on getRows
+	await new Promise((resolve) => setImmediate(resolve)) // execute() ran, the resultSet fetch blocked on getRows
 	controller.abort(new Error('cancelled'))               // done = true, finish(aborted)
-	resolveRows([])                                         // readImplicitResults completes -> aborted branch closes resultSet
+	resolveRows([])                                         // getRows completes -> aborted branch closes resultSet
 	await run
 	await new Promise((resolve) => setImmediate(resolve))  // flush the execute handler's close
 
