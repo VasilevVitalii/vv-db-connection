@@ -7,6 +7,10 @@ import type { TResult } from '../src/tresult'
 
 const unknown = { kind: 'unknown' } as unknown as TConnectionParam
 
+// A validation failure is a TypeError specifically - a plain Error with the right message
+// is not the contract. Assert both the constructor and the message.
+const typeErrorWith = (msg: RegExp) => (e: unknown): boolean => e instanceof TypeError && msg.test((e as Error).message)
+
 // review3 §2.2: a missing/unloadable driver (or an unknown kind) must surface through the
 // normal result contract - a finish event for execStream, { ok: false } for the rest -
 // never a bare rejection that escapes the DbConnection layer.
@@ -63,7 +67,7 @@ test('execStream rejects with a TypeError on a negative, NaN or infinite silence
 	for (const options of [{ firstDataTimeoutMs: -1 }, { idleTimeoutMs: NaN }, { idleTimeoutMs: Infinity }]) {
 		await assert.rejects(
 			db.execStream('SELECT 1', [], () => {}, options),
-			/must be a non-negative finite number of milliseconds/,
+			typeErrorWith(/must be a non-negative finite number of milliseconds/),
 		)
 	}
 })
@@ -75,7 +79,7 @@ test('exec rejects with a TypeError on a negative, NaN or infinite silence timeo
 	for (const options of [{ firstDataTimeoutMs: -1 }, { idleTimeoutMs: NaN }, { idleTimeoutMs: Infinity }]) {
 		await assert.rejects(
 			db.exec('SELECT 1', [], options),
-			/must be a non-negative finite number of milliseconds/,
+			typeErrorWith(/must be a non-negative finite number of milliseconds/),
 		)
 	}
 })
@@ -86,7 +90,7 @@ test('constructor rejects with a TypeError on a negative, NaN or infinite connec
 	for (const connectTimeout of [-1, NaN, Infinity]) {
 		assert.throws(
 			() => new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p', connectTimeout } as TConnPg),
-			/must be a non-negative finite number of milliseconds/,
+			typeErrorWith(/must be a non-negative finite number of milliseconds/),
 		)
 	}
 })
@@ -107,10 +111,21 @@ test('version does not fall back to the second query on a timeout failure', asyn
 
 test('version still falls back to the second query on a query failure', async (t) => {
 	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
-	const exec = t.mock.method(db, 'exec', async () =>
-		({ ok: false, error: { message: 'insufficient privileges', kind: 'query' } }) as TResult<TDbRes[], TDbError>,
-	)
-	await db.version()
+	const sql: string[] = []
+	const exec = t.mock.method(db, 'exec', async (q: string) => {
+		sql.push(q)
+		if (sql.length === 1) {
+			return { ok: false, error: { message: 'insufficient privileges', kind: 'query' } } as TResult<TDbRes[], TDbError>
+		}
+		return { ok: true, result: [{ schema: [], rows: [{ ver: '19.0.0.0.0' }] }] } as TResult<TDbRes[], TDbError>
+	})
+	const v = await db.version()
+	assert.equal(v.ok, true)
+	assert.equal(v.result, '19.0.0.0.0')
+	assert.deepEqual(sql, [
+		'SELECT banner AS ver FROM v$version WHERE rownum = 1',
+		'SELECT version AS ver FROM PRODUCT_COMPONENT_VERSION WHERE rownum = 1',
+	])
 	assert.equal(exec.mock.callCount(), 2)
 })
 
@@ -149,12 +164,17 @@ test('version/ping reject a bad timeout as a TypeError before loading the driver
 // fallback's own reason was dropped. It must be kept in the message.
 test('version reports both failures when the fallback also fails', async (t) => {
 	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
-	t.mock.method(db, 'exec', async () =>
-		({ ok: false, error: { message: 'insufficient privileges', kind: 'query' } }) as TResult<TDbRes[], TDbError>,
-	)
+	let calls = 0
+	t.mock.method(db, 'exec', async () => {
+		calls += 1
+		return calls === 1
+			? { ok: false, error: { message: 'primary denied', kind: 'query', code: 'ORA-01031' } } as TResult<TDbRes[], TDbError>
+			: { ok: false, error: { message: 'fallback denied', kind: 'query', code: 'ORA-01031' } } as TResult<TDbRes[], TDbError>
+	})
 	const v = await db.version()
 	assert.equal(v.ok, false)
-	assert.match(v.error.message, /fallback also failed/)
+	assert.match(v.error.message, /primary denied/)
+	assert.match(v.error.message, /fallback denied/)
 })
 
 // An abort that fires while the fallback query is already running (not before it) used to
@@ -197,9 +217,9 @@ test('version reports NO_VERSION when the version value is NULL', async (t) => {
 // promise. The validation must run first and reject before any driver is touched.
 test('execTxDynamic rejects an invalid timeout before the driver is loaded', async () => {
 	const db = new DbConnection(unknown)
-	await assert.rejects(db.execTxDynamic(async () => {}, -5), /non-negative/)
-	await assert.rejects(db.execTxDynamic(async () => {}, NaN), /non-negative/)
-	await assert.rejects(db.execTxDynamic(async () => {}, Infinity), /non-negative/)
+	await assert.rejects(db.execTxDynamic(async () => {}, -5), typeErrorWith(/non-negative/))
+	await assert.rejects(db.execTxDynamic(async () => {}, NaN), typeErrorWith(/non-negative/))
+	await assert.rejects(db.execTxDynamic(async () => {}, Infinity), typeErrorWith(/non-negative/))
 })
 
 // review4 §2.8: close() awaited _adapterPromise bare, so a load that failed while close() was
@@ -444,11 +464,9 @@ test('a ping ends on its finish even if the teardown hangs', async (t) => {
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => hangingTeardown()
 
 	now = 31_000 // idle past the 30s threshold: a ping fires
-	const start = Date.now()
 	const r = await db.exec('SELECT 2', [])
-	assert.equal(r.ok, true)
-	assert.ok(Date.now() - start < 1000, 'the ping must not wait out a hanging teardown')
-	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'])
+	assert.equal(r.ok, true, 'the ping finish releases the waiter despite the hanging teardown')
+	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the ping fires first, then the query')
 })
 
 // The root fix: a query that produces no first event must be bounded by the first-data
@@ -550,7 +568,7 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 // A ping that never answers (the half-open socket itself) must be cut off by its own 5s
 // deadline, not wait out the 30s hard deadline: the timeout releases the waiter on the spot
 // even though the abort it sends out is ignored and the adapter never resolves.
-test('a never-answering liveness ping is cut off at its 5s deadline', async (t) => {
+test('a never-answering liveness ping is cut off at its deadline', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
 	const calls: string[] = []
@@ -566,14 +584,17 @@ test('a never-answering liveness ping is cut off at its 5s deadline', async (t) 
 		close: async () => {},
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	now = 31_000 // idle: the ping fires and never answers
-	const start = Date.now()
-	const r = await db.exec('SELECT 2', [])
-	const elapsed = Date.now() - start
+	const p = db.exec('SELECT 2', [])
+	// The ping is in flight and the real query must wait for the deadline, not run first.
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the ping must be in flight before the real query runs')
+	const r = await p
 	assert.equal(r.ok, true, 'the ping timeout must be swallowed, the real query runs')
-	assert.ok(elapsed < 10_000, `the ping must be cut off at 5s, waited ${elapsed}ms`)
+	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the query runs only after the ping deadline')
 })
 
 // A ping answered with a query error is NOT proof of health: the probe could not be
@@ -663,6 +684,12 @@ test('a second caller joins the in-flight ping instead of starting its own', asy
 	const p1 = db.exec('SELECT 2', [])
 	await started // the ping is in flight and p1 is waiting on it
 	const p2 = db.exec('SELECT 3', []) // a second call arrives mid-ping
+	// The second call must join the SAME in-flight ping, not run its query nor start a
+	// second probe: while the barrier is still closed exactly one probe is in flight and
+	// no user query has reached the adapter.
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'exactly one ping in flight')
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the second caller must wait on the shared ping, not run its query')
 	releasePing() // the ping answers
 	const [r1, r2] = await Promise.all([p1, p2])
 	assert.equal(r1.ok, true)
@@ -725,15 +752,18 @@ test('a timed-out ping does not spawn a second probe over the unfinished one', a
 		close: async () => {},
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	now = 31_000
-	const r1 = await db.exec('SELECT 2', []) // pings, times out at 5s, the query still runs
+	const r1 = await db.exec('SELECT 2', []) // pings, times out at the deadline, the query still runs
 	assert.equal(r1.ok, true)
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the idle clock fired exactly one ping')
 
-	// The timed-out ping's adapter call is still unfinished (hanging forever): the next
-	// query must not start a second probe over it.
+	// The timed-out ping's adapter call is still unfinished (hanging forever): advance the
+	// idle clock past the threshold so a second probe WOULD fire if the slot were free, and
+	// prove the unfinished first probe (grace not passed) still blocks it.
+	now = 70_000
 	await db.exec('SELECT 3', [])
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'no second probe while the first is still unfinished')
 })
@@ -832,11 +862,15 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 	// Substitute the factory, not _adapter: the real _adapter caches its result in
 	// _adapterPromise, and close() keys off that promise. Overriding _adapter alone would
 	// leave _adapterPromise unset, making close() a no-op and this test vacuous.
+	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
 	;(db as unknown as { _createAdapter: () => Promise<IDbAdapter> })._createAdapter = async () => adapter()
 
 	now = 31_000
-	const r = await db.exec('SELECT 2', []) // pings, times out at 5s, query runs
+	const r = await db.exec('SELECT 2', []) // pings, times out at the deadline, query runs
 	assert.equal(r.ok, true)
+	// The ping really ran (its adapter call still hangs) and the real query followed it.
+	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the ping ran first, then the query')
+	assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'the orphaned probe is still in flight')
 
 	// The probe's adapter call is still hanging. close() must not wait on it: race it
 	// against a real timer (performance.now is mocked, so the wall clock is the timer).
@@ -1053,28 +1087,22 @@ function stubAdapter(execStream: IDbAdapter['execStream']): IDbAdapter {
 	}
 }
 
-function quietDb(t: { mock: { method: (o: object, m: string, f: () => number) => unknown } }): DbConnection {
+function quietDb(t: { mock: { method: (o: object, m: string, f: () => number) => unknown } }, execStream: IDbAdapter['execStream']): DbConnection {
 	t.mock.method(performance, 'now', () => 0) // never idle -> no liveness ping
 	const db = new DbConnection(pgConn())
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => stubAdapter(adapterExec)
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => stubAdapter(execStream)
 	return db
 }
 
-// The adapter is wired after quietDb (which stubs _adapter to return `adapterExec`), so the
-// tests just set this variable to the behaviour under test before calling execStream.
-let adapterExec: IDbAdapter['execStream'] = () => Promise.resolve()
-
 test('a double finish is collapsed into one', async (t) => {
-	adapterExec = async (_q, _p, cb) => { cb({ kind: 'finish' }); cb({ kind: 'finish' }) }
-	const db = quietDb(t)
+	const db = quietDb(t, async (_q, _p, cb) => { cb({ kind: 'finish' }); cb({ kind: 'finish' }) })
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1, 'the second finish must be swallowed')
 })
 
 test('an adapter that resolves without a finish yields exactly one error finish', async (t) => {
-	adapterExec = async () => {} // resolve, no finish
-	const db = quietDb(t)
+	const db = quietDb(t, async () => {}) // resolve, no finish
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
@@ -1084,8 +1112,7 @@ test('an adapter that resolves without a finish yields exactly one error finish'
 })
 
 test('an adapter that rejects without a finish yields exactly one error finish', async (t) => {
-	adapterExec = async () => { throw new Error('boom') }
-	const db = quietDb(t)
+	const db = quietDb(t, async () => { throw new Error('boom') })
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
@@ -1093,8 +1120,7 @@ test('an adapter that rejects without a finish yields exactly one error finish',
 })
 
 test('a finish followed by a reject keeps the first (successful) outcome', async (t) => {
-	adapterExec = async (_q, _p, cb) => { cb({ kind: 'finish' }); throw new Error('boom after finish') }
-	const db = quietDb(t)
+	const db = quietDb(t, async (_q, _p, cb) => { cb({ kind: 'finish' }); throw new Error('boom after finish') })
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
@@ -1102,8 +1128,7 @@ test('a finish followed by a reject keeps the first (successful) outcome', async
 })
 
 test('a synchronous throw from the adapter yields exactly one error finish', async (t) => {
-	adapterExec = () => { throw new Error('sync boom') }
-	const db = quietDb(t)
+	const db = quietDb(t, () => { throw new Error('sync boom') })
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
@@ -1111,8 +1136,7 @@ test('a synchronous throw from the adapter yields exactly one error finish', asy
 })
 
 test('a consumer callback that throws on finish still yields a single finish', async (t) => {
-	adapterExec = async (_q, _p, cb) => { cb({ kind: 'finish' }) }
-	const db = quietDb(t)
+	const db = quietDb(t, async (_q, _p, cb) => { cb({ kind: 'finish' }) })
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => { events.push(e); throw new Error('consumer bug') })
 	assert.equal(countFinishes(events), 1)
@@ -1120,10 +1144,9 @@ test('a consumer callback that throws on finish still yields a single finish', a
 
 test('a late finish after a timeout does not re-answer the timeout outcome', async (t) => {
 	let lateFinish!: () => void
-	adapterExec = async (_q, _p, cb) => {
+	const db = quietDb(t, async (_q, _p, cb) => {
 		await new Promise<void>((resolve) => { lateFinish = () => { cb({ kind: 'finish' }); resolve() } })
-	}
-	const db = quietDb(t)
+	})
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT X', [], (e) => events.push(e), { firstDataTimeoutMs: 50 })
 	assert.equal(countFinishes(events), 1)
@@ -1151,9 +1174,14 @@ test('a throw from liveness ends the call as exactly one finish', async (t) => {
 // _markUsed is wrapped so its throw is contained, the published outcome stands, and the
 // structural slot guarantee still fires - a follow-up call gets the slot back.
 test('a cleanup error after a published finish does not re-answer it', async (t) => {
-	t.mock.method(performance, 'now', () => 0)
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	const calls: string[] = []
 	const db = new DbConnection(pgConn())
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => stubAdapter(async (_q, _p, cb) => cb({ kind: 'finish' }))
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => stubAdapter(async (q: string, _p, cb) => {
+		calls.push(q)
+		cb({ kind: 'finish' })
+	})
 	// _markUsed runs in the inner finally after the finish was published; make it throw to
 	// prove the throw is contained and does not break the slot guarantee below it.
 	;(db as unknown as { _markUsed: () => void })._markUsed = () => { throw new Error('cleanup boom') }
@@ -1161,17 +1189,14 @@ test('a cleanup error after a published finish does not re-answer it', async (t)
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
 	assert.equal((events[0] as { error?: TDbError }).error, undefined, 'the published success must stand')
-	// The thrown cleanup must not leak the reserved slot: the structural guarantee still
-	// releases it, so a follow-up call completes instead of hanging on the held slot. The
-	// wait is bounded so a regression fails fast with a message rather than hanging CI.
+	// The thrown cleanup must not leak the reserved slot: a leaked slot (_active never
+	// returning to 0) suppresses the liveness ping on the follow-up call. Advance the idle
+	// clock past the threshold so the follow-up MUST ping, and prove it does.
+	now = 31_000
 	const events2: TDbStreamEvent[] = []
-	const second = db.execStream('SELECT 2', [], (e) => events2.push(e))
-	const hung = new Promise<never>((_, reject) => {
-		const timer = setTimeout(() => reject(new Error('the follow-up call hung on the held slot')), 2000)
-		second.then(() => clearTimeout(timer), () => clearTimeout(timer))
-	})
-	await Promise.race([second, hung])
+	await db.execStream('SELECT 2', [], (e) => events2.push(e))
 	assert.equal(countFinishes(events2), 1)
+	assert.deepEqual(calls, ['SELECT 1', 'SELECT 1 AS p', 'SELECT 2'], 'the ping fires before the second query, proving the slot was released')
 })
 
 // The try/catch around _markUsed must not only contain the throw but also let the orphan
