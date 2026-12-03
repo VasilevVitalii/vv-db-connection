@@ -70,14 +70,19 @@ export function toSchema(fields: FieldDef[]): TDbCol[] {
 // it keeps the buffered path, while a single statement may stream like a parameterized one.
 const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
 function isSingleStatement(sql: string): boolean {
+	// pg nests block comments: mask them first (as buildQuery does) so a ';' that sits
+	// inside an outer comment - after an inner comment closed - is not mistaken for a
+	// statement boundary in the raw text. The masked text keeps every non-comment byte, so
+	// a ';' that survives the atom scan is real code.
+	const { masked } = maskPgBlockComments(sql)
 	PG_ATOM_SCAN.lastIndex = 0
 	let pos = 0
 	let m: RegExpExecArray | null
-	while ((m = PG_ATOM_SCAN.exec(sql)) !== null) {
-		if (sql.slice(pos, m.index).includes(';')) return false
+	while ((m = PG_ATOM_SCAN.exec(masked)) !== null) {
+		if (masked.slice(pos, m.index).includes(';')) return false
 		pos = m.index + m[0].length
 	}
-	return !sql.slice(pos).includes(';')
+	return !masked.slice(pos).includes(';')
 }
 
 // Converts :name placeholders to $1, $2, ... and collects values.
@@ -139,11 +144,22 @@ export class PgAdapter implements IDbAdapterInternal {
 		return this._pool
 	}
 
+	private _closePromise?: Promise<void>
 	async close(): Promise<void> {
-		if (this._pool) {
-			try { await this._pool.end() } catch {}
-			this._pool = undefined
+		// One shared close promise: concurrent close() calls must not both end() the same
+		// pool (a second end() rejects) or clear _pool mid-flight and then have the first
+		// call wipe a pool that was created in between. Clear the reference only for the
+		// pool instance this close is actually ending.
+		if (!this._pool) return
+		const pool = this._pool
+		if (!this._closePromise) {
+			this._closePromise = (async () => {
+				try { await pool.end() } catch {}
+				if (this._pool === pool) this._pool = undefined
+				this._closePromise = undefined
+			})()
 		}
+		await this._closePromise
 	}
 
 	private _sslConfig() {
@@ -352,9 +368,20 @@ export class PgAdapter implements IDbAdapterInternal {
 	async execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, external?: AbortSignal): Promise<TResult<T, TDbError>> {
 		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline) => {
 			let client: PoolClient
+			// A caller that aborted before connect() must not queue a pool slot at all.
+			if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+			// Race the slot wait against the signal so an abort during connect() ends the call
+			// at once instead of waiting out the queue. The connect() promise keeps running; if
+			// it later resolves, that client is returned to the pool (it is healthy - no query
+			// ran on it).
+			const connectP = this.pool().connect()
 			try {
-				client = await this.pool().connect()
+				client = await awaitWithSignal(connectP, signal)
 			} catch (err) {
+				if (signal.aborted) {
+					void connectP.then((c) => c.release(false), () => {})
+					return { ok: false, error: abortError(signal.reason) }
+				}
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
 			// A connection lost with no query in flight emits "error" on the client; with
@@ -392,19 +419,22 @@ export class PgAdapter implements IDbAdapterInternal {
 					broken = true
 				}
 			}
-			// connect() may have resolved after the deadline already fired. Check before
-			// registering the listener: an early abort below must not leave a listener on
-			// the long-lived signal (it would pin the client and its closure). Rip the
-			// socket here and release the (now broken) client, so the pool slot is
-			// returned instead of leaking it.
+			// connect() may have resolved after the deadline already fired: the client arrived
+			// but is healthy (BEGIN has not run), so return it to the pool and report the abort
+			// - tearing it down would drop a perfectly good slot. Remove the 'error' listener
+			// registered above before release, then release the slot directly.
 			if (signal.aborted) {
-				teardown()
 				client.removeListener('error', onError)
+				client.release(false)
 				return { ok: false, error: abortError(signal.reason) }
 			}
 			signal.addEventListener('abort', teardown, { once: true })
 			try {
 				await client.query('BEGIN')
+				// BEGIN may have resolved after the deadline fired mid-await: teardown already
+				// ripped the socket and dropped the client, but re-check so the callback does not
+				// run side effects after the caller already holds 'aborted'.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				let closed = false
 				const inFlightExecs = new Set<Promise<TDbTxResult>>()
 				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {

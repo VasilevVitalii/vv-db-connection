@@ -83,12 +83,10 @@ test('pg: param not found fails before connecting', async (t) => {
 	assert.match(events[0]!.error?.message ?? '', /param not found: missing/)
 })
 
-// review3 1.1: when the tx deadline fires while connect() is still in flight, the abort
-// event has already fired before the listener is attached, so the listener never runs,
-// and the finally below skips release() on an aborted signal - the freshly-connected pool
-// client would leak its slot forever. The fix releases the client right there (it is
-// broken anyway after the socket is ripped).
-test('pg: execTxDynamic releases the pool client when the deadline fires during connect', async (t) => {
+// When the tx deadline fires while connect() is still in flight, the abort wins the race
+// and the call ends at once. The connect() promise keeps running; once it resolves, the
+// late client is healthy (BEGIN never ran), so it is returned to the pool, not destroyed.
+test('pg: execTxDynamic returns a healthy client to the pool when the deadline fires during connect', async (t) => {
 	let release!: () => void
 	const gate = new Promise<void>((resolve) => { release = resolve })
 	let released = 0
@@ -111,12 +109,12 @@ test('pg: execTxDynamic releases the pool client when the deadline fires during 
 	if (!r.ok) assert.equal(r.error.kind, 'timeout')
 
 	// Let connect() finish: the body resumes on an already-aborted signal and must
-	// release the client itself, since the abort event will not fire again.
+	// return the healthy client to the pool, since the abort event will not fire again.
 	release()
 	await new Promise((resolve) => setImmediate(resolve))
 
 	assert.equal(released, 1)
-	assert.equal(destroyed, 1)
+	assert.equal(destroyed, 0)
 })
 
 // review9 §1.1: a cb that ignores the abort and still resolves must not reach COMMIT -
@@ -420,9 +418,9 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	assert.doesNotThrow(() => fakeClient.emit('error', new Error('socket torn down')))
 })
 
-// The same hole on the transaction path: the early-abort branch drops the client right
-// after removing the adapter's listener.
-test('pg: a client dropped on a transaction abort keeps an error listener', async (t) => {
+// The transaction path returns a late-connected (healthy) client to the pool instead of
+// dropping it - the socket was never used, so a tear-down would waste a slot.
+test('pg: execTxDynamic returns a late client to the pool without dropping it', async (t) => {
 	let release!: () => void
 	const gate = new Promise<void>((resolve) => { release = resolve })
 	let released = 0
@@ -444,9 +442,7 @@ test('pg: a client dropped on a transaction abort keeps an error listener', asyn
 	}
 
 	assert.equal(released, 1)
-	assert.equal(destroyed, 1)
-	assert.ok(fakeClient.listenerCount('error') >= 1, 'the dropped client must keep an error listener')
-	assert.doesNotThrow(() => fakeClient.emit('error', new Error('socket torn down')))
+	assert.equal(destroyed, 0)
 })
 
 // review20 2.1: a parameterless multi-statement query (simple protocol) used to

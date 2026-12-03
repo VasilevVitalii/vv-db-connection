@@ -168,8 +168,11 @@ export function withTxTimeout<T>(
 			if (timer) clearTimeout(timer)
 			if (!hasDeadline) { timer = undefined; return }
 			timer = setTimeout(() => {
-				controller.abort(new CommitTimeout())
+				// Settle (fix the winner) BEFORE aborting: controller.abort() synchronously
+				// notifies subscribers, and a subscriber that re-enters must not be able to
+				// change the outcome (commitPhase / settled) after the winner is decided.
 				settle({ ok: false, error: { message: 'COMMIT outcome unknown', kind: 'tx', code: 'COMMIT_TIMEOUT' } })
+				controller.abort(new CommitTimeout())
 			}, timeoutMs)
 		}
 		// The server ACKNOWLEDGED the COMMIT: the transaction is committed, so the hard
@@ -197,20 +200,23 @@ export function withTxTimeout<T>(
 			// The commit was already acknowledged: the transaction is committed and the body
 			// is delivering success; an abort cannot undo it, so it is ignored.
 			if (commitSucceeded) return
-			controller.abort(external!.reason)
 			// Keep kind 'aborted' for compatibility, but tell the two phases apart: before
 			// the COMMIT the transaction is guaranteed not to have committed ('ABORTED'),
 			// after it the server may already have applied it ('COMMIT_ABORTED'), so a
-			// retry must be idempotent.
+			// retry must be idempotent. Settle FIRST so commitPhase is read and fixed before
+			// abort() synchronously notifies subscribers - a subscriber (or the body resumed
+			// by the resolve) calling commitConfirmed() must not flip the phase afterwards and
+			// downgrade a COMMIT_ABORTED into a plain ABORTED.
 			settle({
 				ok: false,
 				error: commitPhase ? commitAbortedError(external!.reason) : abortedError(external!.reason),
 			})
+			controller.abort(external!.reason)
 		}
 		if (hasDeadline) {
 			timer = setTimeout(() => {
-				controller.abort(new TxTimeout())
 				settle({ ok: false, error: { message: 'TIMEOUT', kind: 'timeout', code: 'TIMEOUT' } })
+				controller.abort(new TxTimeout())
 			}, timeoutMs)
 		}
 		external?.addEventListener('abort', onExternalAbort, { once: true })
