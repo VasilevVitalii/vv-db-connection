@@ -4,7 +4,7 @@ import oracledb from 'oracledb'
 import { EventEmitter } from 'node:events'
 import { DbConnection } from '../src/index'
 import type { TDbTxResult } from '../src/index'
-import { OraAdapter, oraBind, buildQuery, isRowQuery } from '../src/db/adapters/ora'
+import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames } from '../src/db/adapters/ora'
 import type { TConnOra } from '../src/db/connection'
 import { loadConnections, reachable, runDbSuite, connHost, connPort } from './helpers'
 
@@ -404,9 +404,9 @@ test('ora: an abort between statements leaves the pool clean (idle break would p
 test('ora: :NEW/:OLD are correlation names only inside CREATE TRIGGER', async () => {
 	const t = buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :NEW.name := :OLD.name; END;', [])
 	assert.equal(t.sql, 'CREATE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :NEW.name := :OLD.name; END;')
-	assert.deepEqual(t.binds, {})
+	assert.deepEqual({ ...t.binds }, {})
 	const u = buildQuery('UPDATE t SET ver = ver + 1 WHERE ver = :old', [{ name: 'old', value: 5 }])
-	assert.deepEqual(u.binds, { old: 5 })
+	assert.deepEqual({ ...u.binds }, { old: 5 })
 	const v = buildQuery('SELECT :new AS x FROM dual', [{ name: 'new', value: 1 }])
 	assert.ok('new' in v.binds)
 })
@@ -416,7 +416,7 @@ test('ora: :NEW/:OLD are correlation names only inside CREATE TRIGGER', async ()
 // answer ORA-01008 for the unbound spelling.
 test('ora: a param written in two cases binds under both spellings', () => {
 	const q = buildQuery('SELECT :V AS a, :v AS b FROM dual', [{ name: 'v', value: 1 }])
-	assert.deepEqual(q.binds, { V: 1, v: 1 })
+	assert.deepEqual({ ...q.binds }, { V: 1, v: 1 })
 })
 
 // review8 §2.7: two params differing only by case (:V vs :v) are the same Oracle bind,
@@ -440,7 +440,7 @@ test('ora: unused params differing only by case are ignored, not rejected', () =
 		{ name: 'v', value: 2 },
 		{ name: 'V', value: 3 },
 	])
-	assert.deepEqual(q.binds, { a: 1 })
+	assert.deepEqual({ ...q.binds }, { a: 1 })
 })
 
 // review4 §2.4: the isTrigger probe missed CREATE [OR REPLACE] EDITIONABLE/NONEDITIONABLE
@@ -449,9 +449,9 @@ test('ora: unused params differing only by case are ignored, not rejected', () =
 // (param not found: n). Both must be correlation names, not placeholders.
 test('ora: EDITIONABLE trigger and REFERENCING NEW AS are correlation names', async () => {
 	const a = buildQuery('CREATE OR REPLACE EDITIONABLE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :NEW.n := :OLD.o; END;', [])
-	assert.deepEqual(a.binds, {})
+	assert.deepEqual({ ...a.binds }, {})
 	const b = buildQuery('CREATE OR REPLACE NONEDITIONABLE TRIGGER trg BEFORE UPDATE ON x REFERENCING NEW AS n OLD AS o FOR EACH ROW BEGIN :n.x := :o.y; END;', [])
-	assert.deepEqual(b.binds, {})
+	assert.deepEqual({ ...b.binds }, {})
 })
 
 // REFERENCING may also rename PARENT (PARENT AS p), and the clause is bounded by the row /
@@ -462,12 +462,23 @@ test('ora: REFERENCING PARENT AS is a correlation name and the body is not scann
 		'CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON x REFERENCING OLD AS o NEW AS n PARENT AS p FOR EACH ROW BEGIN :p.id := :n.id + :o.id; END;',
 		[],
 	)
-	assert.deepEqual(a.binds, {})
+	assert.deepEqual({ ...a.binds }, {})
 	const b = buildQuery(
 		"CREATE TRIGGER trg2 BEFORE INSERT ON x REFERENCING OLD AS o FOR EACH ROW BEGIN :new.id := :o.id; INSERT INTO log VALUES ('NEW row'); END;",
 		[],
 	)
-	assert.deepEqual(b.binds, {})
+	assert.deepEqual({ ...b.binds }, {})
+})
+
+// oracleReferencingNames folds unquoted names to UPPER (Oracle folds unquoted identifiers)
+// and keeps quoted names byte-exact, so a quoted "Foo" is never confused with an unquoted
+// :foo bind. The clause ends at the first body keyword, and a quoted identifier containing
+// the word REFERENCING is skipped rather than faking the clause.
+test('ora: oracleReferencingNames folds unquoted and keeps quoted names', () => {
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n OLD AS o PARENT AS p FOR EACH ROW'), ['N', 'O', 'P'])
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS "Foo" OLD AS "old" FOR EACH ROW'), ['Foo', 'old'])
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n BEGIN'), ['N'])
+	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING" FOR EACH ROW'), [])
 })
 
 // review3 §2.7: connection.ts documents queueTimeout 0 as "never", but the pool dropped it
@@ -947,10 +958,10 @@ test('ora: a throw from the finish callback on a direct adapter still resolves',
 	// adapter's resolve() (which would hang the call forever).
 })
 
-// review14 2.2: execStream's bounded wait for the stream 'close' used to leave its 1s
-// fallback timer armed after the race settled, holding the event loop and delaying
-// short-lived scripts/tests by ~1s. The timer must be cleared once the race is over.
-test('ora: execStream clears its close-wait fallback timer after the stream closes', async (t) => {
+// review14 2.2: each bounded wait for a pre-close settle (the stream 'close', then
+// close() itself) arms a 1s fallback timer that must be cleared once its race is over,
+// otherwise it holds the event loop and delays short-lived scripts/tests by ~1s.
+test('ora: execStream clears its close-wait fallback timers after the stream closes', async (t) => {
 	const stream = new EventEmitter()
 	const fakeConn = {
 		break: () => Promise.resolve(),
@@ -969,16 +980,16 @@ test('ora: execStream clears its close-wait fallback timer after the stream clos
 	}
 	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
 
-	let armed: unknown
-	const cleared: unknown[] = []
-	t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { armed = { fn }; return armed })
-	t.mock.method(globalThis, 'clearTimeout', (handle?: unknown) => { cleared.push(handle) })
+	let armedCount = 0
+	let clearedCount = 0
+	t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { armedCount += 1; return { fn } })
+	t.mock.method(globalThis, 'clearTimeout', (handle?: unknown) => { clearedCount += 1 })
 
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	await adapter.execStream('SELECT 1 FROM dual', [], () => {})
 
-	assert.equal(cleared.length, 1, 'the fallback timer must be cleared once the race settles')
-	assert.equal(cleared[0], armed, 'the cleared handle must be the armed fallback timer')
+	assert.ok(armedCount > 0, 'a fallback timer must be armed for each bounded close-wait')
+	assert.equal(clearedCount, armedCount, 'every armed fallback timer must be cleared once its race settles')
 })
 
 // review15 2.2: an abort that lands between statements (or while the callback does

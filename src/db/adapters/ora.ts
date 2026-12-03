@@ -34,8 +34,11 @@ export function oraBind(p: TDbParam): OraBindValue {
 		if (dir !== oracledb.BIND_IN) throw new Error(`ora: ${p.direction} parameter ${p.name} needs a type`)
 		return p.value as OraBindValue
 	}
+	// ORA_IN_TYPES[p.type] also resolves Object.prototype members ('toString', 'constructor',
+	// ...), which pass a plain undefined check and would be bound as a bogus DbType. Require an
+	// own property (as the mssql adapter does) so unknown names throw before the query is sent.
+	if (!Object.prototype.hasOwnProperty.call(ORA_IN_TYPES, p.type)) throw new Error(`ora: unknown param type: ${p.type}`)
 	const t = ORA_IN_TYPES[p.type]
-	if (t === undefined) throw new Error(`ora: unknown param type: ${p.type}`)
 	// An OUT bind carries no input value; INOUT keeps the caller's value as its in value.
 	return { dir, type: t, val: dir === oracledb.BIND_OUT ? undefined : p.value } as OraBindValue
 }
@@ -117,12 +120,14 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 // string or comment, cannot be mistaken for trigger header syntax.
 const ORA_ATOM_ALL = new RegExp(SQL_ATOM_ORA.source, 'g')
 
-// Correlation names a trigger's REFERENCING clause renames (OLD/NEW/PARENT [AS] name),
-// lowercased. Scanned token by token on the header where strings, q-quotes and comments
-// are masked but quoted identifiers are kept whole: a quoted correlation name
-// (REFERENCING NEW AS "new value") is one token, and a quoted trigger/table name
-// containing REFERENCING is skipped instead of faking the clause. The clause ends at the
-// first FOR/WHEN/BEGIN/DECLARE/CALL/COMPOUND keyword. Exported for its unit test.
+// Correlation names a trigger's REFERENCING clause renames (OLD/NEW/PARENT [AS] name).
+// Unquoted names are folded to upper case (Oracle folds unquoted identifiers), quoted names
+// keep their exact case: buildQuery matches an unquoted :name placeholder by folding it, so a
+// quoted "Foo" is never confused with an unquoted :foo bind. Scanned token by token on the
+// header where strings, q-quotes and comments are masked but quoted identifiers are kept
+// whole: a quoted correlation name (REFERENCING NEW AS "new value") is one token, and a quoted
+// trigger/table name containing REFERENCING is skipped instead of faking the clause. The clause
+// ends at the first FOR/WHEN/BEGIN/DECLARE/CALL/COMPOUND keyword. Exported for its unit test.
 export function oracleReferencingNames(header: string): string[] {
 	const names: string[] = []
 	let i = 0
@@ -147,7 +152,10 @@ export function oracleReferencingNames(header: string): string[] {
 			i = end < 0 ? header.length : end + 1
 			continue
 		}
-		const w = /[A-Za-z_]\w*/.exec(header.slice(i))
+		// Anchored at the slice start: an unanchored exec would match a word later in the
+		// slice and w.index would be non-zero, so `i += w[0].length` would skip past the
+		// intervening punctuation and corrupt the token position.
+		const w = /^[A-Za-z_]\w*/.exec(header.slice(i))
 		if (!w) { i++; continue }
 		const upper = w[0].toUpperCase()
 		i += w[0].length
@@ -165,13 +173,13 @@ export function oracleReferencingNames(header: string): string[] {
 		if (header[j] === '"') {
 			const end = header.indexOf('"', j + 1)
 			if (end < 0) return names
-			names.push(header.slice(j + 1, end).toLowerCase())
+			names.push(header.slice(j + 1, end))
 			i = end + 1
 			continue
 		}
-		const nm = /[A-Za-z_]\w*/.exec(header.slice(j))
+		const nm = /^[A-Za-z_]\w*/.exec(header.slice(j))
 		if (!nm) return names
-		names.push(nm[0].toLowerCase())
+		names.push(nm[0].toUpperCase())
 		i = j + nm[0].length
 	}
 }
@@ -193,12 +201,12 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// cannot fake the clause either.
 	const header = query.replace(ORA_ATOM_ALL, (m) => (m[0] === '"' ? m : ' '.repeat(m.length)))
 	const isTrigger = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b/i.test(header)
-	const correlation = new Set(['new', 'old'])
+	const correlation = new Set(['NEW', 'OLD'])
 	if (isTrigger) {
 		for (const name of oracleReferencingNames(header)) correlation.add(name)
 	}
 	const sql = mapPlaceholders(query, (name) => {
-		if (isTrigger && correlation.has(name.toLowerCase())) return `:${name}`
+		if (isTrigger && correlation.has(name.toUpperCase())) return `:${name}`
 		used.add(name)
 		return `:${name}`
 	}, undefined, SQL_ATOM_ORA)
@@ -216,7 +224,11 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		if (seen.has(lower)) throw new Error(`ora: duplicate param (case-insensitive): ${p.name}`)
 		seen.add(lower)
 	}
-	const binds: Record<string, OraBindValue> = {}
+	// A bind name of "__proto__" (a legal Oracle identifier) must not walk into
+	// Object.prototype: on a plain object binds['__proto__'] = v mutates the prototype (or is a
+	// silent no-op for null/undefined) instead of creating an own bind entry. A null-prototype
+	// object makes every name an own property.
+	const binds: Record<string, OraBindValue> = Object.create(null) as Record<string, OraBindValue>
 	for (const p of params) {
 		// Oracle bind names are case-insensitive: bind the value under every spelling the
 		// query actually uses, so `:V` and `:v` (the same name) both resolve the param.
@@ -376,6 +388,13 @@ export class OraAdapter implements IDbAdapterInternal {
 		let stream: oracledb.QueryStream<Record<string, unknown>> | undefined
 		let streamClosed: Promise<void> | undefined
 		let dmlDone: Promise<void> | undefined
+		// True while a driver operation (execute, a result-set fetch, or COMMIT) is in flight on
+		// this connection. break() only interrupts an operation that is actually running; issuing
+		// it on an idle connection leaves the session cancelled and its next statement answering
+		// ORA-01013 (the same rule execTxDynamic's operationsInFlight follows). Set around each
+		// driver call, cleared once its rows are read / it settles, so an abort from a consumer
+		// callback between operations does not poison the pooled session.
+		let operationInFlight = false
 		try {
 			await new Promise<void>((resolve) => {
 				let done = false
@@ -394,7 +413,11 @@ export class OraAdapter implements IDbAdapterInternal {
 				// to skip this, so a slow UPDATE/PL-SQL block kept its connection past the
 				// abort until it finished on its own.
 				const onAbort = (): void => {
-					interrupt = conn.break().catch(() => {})
+					// Only interrupt a statement that is actually running (see the flag's comment):
+					// an abort from a schema/row/rowsAffected handler lands after the rows are read
+					// and before COMMIT is sent, when the connection is idle, and a break() there
+					// would leave the pooled session cancelled for its next statement.
+					if (operationInFlight) interrupt = conn.break().catch(() => {})
 					stream?.destroy()
 					finish(abortError(signal?.reason))
 				}
@@ -421,6 +444,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					// close() (see the finally comment). autoCommit is OFF: the block's changes
 					// are committed only after every result set is read, so a read that hangs
 					// or fails leaves nothing applied and a retry is safe (review finding #6).
+					operationInFlight = true
 					dmlDone = conn.execute<Record<string, unknown>>(sql, binds, { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT, resultSet: true })
 						.then(async (res) => {
 							try {
@@ -453,6 +477,7 @@ export class OraAdapter implements IDbAdapterInternal {
 									const rs = res.resultSet
 									const meta = rs.metaData as unknown as OraMetadata[]
 									const rows = await rs.getRows()
+									operationInFlight = false
 									if (!done) {
 										callback({ kind: 'schema', schema: toSchema(meta) })
 										for (const row of rows) {
@@ -461,6 +486,7 @@ export class OraAdapter implements IDbAdapterInternal {
 										}
 									}
 								} else if (implicit.length > 0) {
+									operationInFlight = false
 									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined) emitOwn()
 									if (done) return
 									for (const r of implicit) {
@@ -474,6 +500,7 @@ export class OraAdapter implements IDbAdapterInternal {
 								} else {
 									// DML or a plain block: no direct rows - one empty-schema
 									// result carrying the affected count and out-parameters.
+									operationInFlight = false
 									emitOwn()
 								}
 								// All rows are read and emitted: make the block's work durable now.
@@ -488,11 +515,18 @@ export class OraAdapter implements IDbAdapterInternal {
 								// so the facade reports COMMIT_ABORTED / COMMIT_TIMEOUT instead of a plain ABORTED
 								// or TIMEOUT that a caller might retry.
 								callback({ kind: 'committing' })
+								// The committing handler may itself abort synchronously (finish() published
+								// the outcome and onAbort may have broken the session); do not issue COMMIT
+								// on a cancelled call.
+								if (done) return
+								operationInFlight = true
 								try {
 									await conn.commit()
 								} catch (err) {
 									if (!done) finish(toDbError(err, 'tx'))
 									return
+								} finally {
+									operationInFlight = false
 								}
 								finish()
 							} finally {
@@ -507,6 +541,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					return
 				}
 				try {
+					operationInFlight = true
 					stream = conn.queryStream(sql, binds, { outFormat: oracledb.OUT_FORMAT_OBJECT })
 					// Remember when the driver releases the slot, so finally can wait for it
 					// (not just break()) before close() - on abort/error the stream's 'close'
@@ -530,7 +565,7 @@ export class OraAdapter implements IDbAdapterInternal {
 				// closing the connection, otherwise close() races the in-flight statement and
 				// throws NJS-032. finish() resolves the interrupt awaited in finally, so doing
 				// it on 'close' guarantees close() runs after the driver released the slot.
-				stream.on('close', () => finish())
+				stream.on('close', () => { operationInFlight = false; finish() })
 			})
 		} finally {
 			// Wait for the interrupt before closing, so close() does not race the in-flight
@@ -546,21 +581,35 @@ export class OraAdapter implements IDbAdapterInternal {
 			}
 			// On abort/error the stream's 'close' fires after destroy/error; wait for it (bounded
 			// so a stuck stream cannot hang release) before close(), or the driver answers
-			// NJS-032 and the connection is dropped instead of pooled.
-			if (streamClosed) await boundedWait(streamClosed)
+			// NJS-032 and the connection is dropped instead of pooled. A boundedWait that times
+			// out means the stream is still open (the statement still running server-side): drop
+			// the connection at once instead of waiting for a graceful close() that would race it
+			// into NJS-032.
+			if (streamClosed && !(await boundedWait(streamClosed))) {
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				return
+			}
 			// The DML/PL-SQL path keeps fetching implicit rows (readImplicitResults) after
 			// execute() settles. An abort tears the connection down while that fetch is
 			// still in flight; close() before the fetch settles answers NJS-032 and drops
 			// the connection out of the pool instead of returning it - the same race the
 			// the row path guards against via streamClosed. Wait for the DML handler, bounded
-			// like streamClosed so a truly stuck fetch cannot hang release.
-			if (dmlDone) await boundedWait(dmlDone)
-			// close() can itself throw (connection in use after a stream failure); drop it
-			// rather than leak the pool slot silently. A drop discards the session and any
-			// uncommitted work without surfacing it - an accepted trade-off (a lost session is
-			// cheaper than a permanently leaked pool slot), and there is no logging channel in
-			// this library to report it through.
-			try { await conn.close() } catch { try { await conn.close({ drop: true }) } catch {} }
+			// like streamClosed so a truly stuck fetch cannot hang release; a timeout means
+			// the fetch is still running, so drop instead of a graceful close.
+			if (dmlDone && !(await boundedWait(dmlDone))) {
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				return
+			}
+			// close() can itself throw (connection in use after a stream failure) or hang; either
+			// way drop the connection rather than leak the pool slot silently. A drop discards the
+			// session and any uncommitted work without surfacing it - an accepted trade-off (a lost
+			// session is cheaper than a permanently leaked pool slot), and there is no logging channel
+			// in this library to report it through. Both branches are bounded so a stuck close()
+			// cannot hang execStream()'s release.
+			try {
+				if (await boundedWait(conn.close())) return
+			} catch { /* close() rejected - drop below */ }
+			try { await boundedWait(conn.close({ drop: true })) } catch {}
 		}
 	}
 
@@ -587,12 +636,13 @@ export class OraAdapter implements IDbAdapterInternal {
 			// first one settling and clearing the flag: the abort teardown must break() as
 			// long as ANY statement is still running.
 			let operationsInFlight = 0
-			// Every in-flight execute() promise (each a never-rejecting mirror); close()
-			// must wait for all of them to settle or the driver answers NJS-032 and drops
-			// the connection out of the pool instead of returning it — the same race
-			// execStream guards against via dmlDone. A Set (not a single "latest" slot)
-			// so a still-running earlier execute() cannot be hidden by a later one
-			// settling first (review17 2.3).
+			// Every in-flight execute() promise; close() must wait for all of them to settle or
+			// the driver answers NJS-032 and drops the connection out of the pool instead of
+			// returning it — the same race execStream guards against via dmlDone. A Set (not a
+			// single "latest" slot) so a still-running earlier execute() cannot be hidden by a
+			// later one settling first (review17 2.3). The REAL promises are kept (not mirrors)
+			// so the pre-COMMIT check can inspect each exec's outcome; drain() settles them via
+			// allSettled so a rejection cannot escape a cleanup block.
 			const inFlightExecs = new Set<Promise<unknown>>()
 			// Wait out any in-flight execute() calls, then close. close() can hang (the
 			// driver is stuck) or reject; either way the connection must not go back to the
@@ -600,7 +650,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			// fall through to a hard close({drop:true}). Shared by release() and the
 			// post-COMMIT background release so neither leaks on a close() failure.
 			const drain = async (): Promise<void> => {
-				if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
+				if (inFlightExecs.size > 0) await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {}))
 				try {
 					if (await boundedWait(conn.close())) return
 				} catch { /* close() rejected - drop below */ }
@@ -692,15 +742,10 @@ export class OraAdapter implements IDbAdapterInternal {
 							return out
 						})
 						.catch((err) => { throw toDbError(err, 'query') })
-					// Never-rejecting mirror of this in-flight execute(): release()/finally
-					// await every mirror (bounded) so close() does not race a still-running
-					// statement into NJS-032. Each exec removes its own mirror on settle, so
-					// a settled exec never adds a pointless boundedWait to the release path.
-					const mirror = p.catch(() => {})
-					inFlightExecs.add(mirror)
+					inFlightExecs.add(p)
 					const clearInFlight = (): void => {
 						operationsInFlight -= 1
-						inFlightExecs.delete(mirror)
+						inFlightExecs.delete(p)
 					}
 					p.then(clearInFlight, clearInFlight)
 					return p
@@ -717,6 +762,21 @@ export class OraAdapter implements IDbAdapterInternal {
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
+				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves a
+				// statement in flight here. Wait for it and inspect its OUTCOME: committing over a
+				// failed statement would fixate partial work and still report success. If it failed,
+				// roll back and surface the exec's own error; if it succeeded, the COMMIT below is
+				// safe. (The connection drain is bounded; this wait is not — a stuck abandoned
+				// statement is recovered by the commit deadline / external abort.)
+				if (inFlightExecs.size > 0) {
+					const outcomes = await Promise.allSettled([...inFlightExecs])
+					const failed = outcomes.find((o) => o.status === 'rejected')
+					if (failed !== undefined) {
+						if (!signal.aborted) { try { await conn.rollback() } catch {} }
+						const reason = (failed as PromiseRejectedResult).reason
+						return { ok: false, error: isDbError(reason) ? reason : toDbError(reason, 'query') }
+					}
+				}
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
@@ -775,13 +835,10 @@ export class OraAdapter implements IDbAdapterInternal {
 				signal.removeEventListener('abort', teardown)
 				if (!signal.aborted && !released) {
 					// A callback that did not await its last exec (fire-and-forget) leaves the
-					// execute() in flight here; wait for every one (bounded) before close(),
-					// the same race execStream guards via dmlDone, or close() answers NJS-032
-					// and drops the connection.
-					if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
-					try { await conn.close() } catch {
-						try { await conn.close({ drop: true }) } catch {}
-					}
+					// execute() in flight here. drain() waits for every one (bounded) and closes
+					// (bounded, dropping on a hang or rejection) — the same race execStream guards
+					// via dmlDone, so close() never answers NJS-032 nor hangs release.
+					await drain()
 				}
 			}
 		}, external)

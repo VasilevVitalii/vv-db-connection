@@ -187,7 +187,16 @@ test('pg: exec inside a transaction rejects after the deadline', async (t) => {
 test('pg: execStream removes its error listener before returning the client to the pool', async (t) => {
 	const fakeClient = Object.assign(new EventEmitter(), {
 		release: (): void => {},
-		query: async (): Promise<unknown> => ({ fields: [], rows: [], rowCount: null }),
+		query: (arg: unknown): unknown => {
+			// A single parameterless statement now takes the stream path (a Query with a
+			// 'row' listener). Emit 'end' so the streamed run resolves; the buffered path
+			// still gets a plain result.
+			if (arg instanceof Query) {
+				queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))
+				return arg
+			}
+			return Promise.resolve({ fields: [], rows: [], rowCount: null })
+		},
 	})
 	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
 
@@ -200,9 +209,10 @@ test('pg: execStream removes its error listener before returning the client to t
 
 // review4 1.1: the deadline can fire while pool.connect() is still in flight; the abort
 // event has already fired by the time the listener is attached, so it never runs, and the
-// query would go on to execute on a healthy client while the slot is held. The fix tears
-// the client down and drops it as soon as connect() resolves on an aborted signal.
-test('pg: execStream tears down and drops the client when abort fires during connect', async (t) => {
+// query would go on to execute on a healthy client while the slot is held. The fix reports
+// the abort as soon as connect() resolves on an aborted signal and returns the healthy
+// client to the pool (no query ran on it), instead of tearing a good slot down.
+test('pg: execStream returns a healthy client to the pool when abort fires during connect', async (t) => {
 	let release!: () => void
 	const gate = new Promise<void>((resolve) => { release = resolve })
 	let released = 0
@@ -227,9 +237,14 @@ test('pg: execStream tears down and drops the client when abort fires during con
 	release()
 	await run
 
+	// The late client is returned to the pool fire-and-forget, so let that microtask land.
+	for (let i = 0; i < 20 && released === 0; i += 1) {
+		await new Promise<void>((resolve) => setImmediate(resolve))
+	}
+
 	assert.equal(queried, 0, 'the query must not run after an abort during connect')
-	assert.equal(released, 1, 'the client must be dropped, not returned to the pool')
-	assert.equal(destroyed, 1, 'the socket must be ripped so nothing runs on the server')
+	assert.equal(released, 1, 'the healthy client is returned to the pool')
+	assert.equal(destroyed, 0, 'the socket is not ripped - no query ran on it')
 })
 
 // review22 2.1: a direct adapter consumer used to see buffered stream rows delivered after
@@ -270,9 +285,10 @@ test('pg: execStream stops delivering rows after abort (direct adapter)', async 
 	assert.equal(events[events.length - 1]!.kind, 'finish', 'the stream ends with a finish event')
 })
 
-// review23 2.1: the simple protocol buffers the result, so an abort during the await can
-// still see the query resolve. The `done` guard skips the buffered rows, and the guarded
-// finish reports the abort instead of a success finish.
+// review23 2.1: a parameterless multi-statement batch still buffers its result (the
+// simple-protocol row stream has no dependable set boundary), so an abort during the await
+// can still see the query resolve. The `done` guard skips the buffered rows, and the
+// guarded finish reports the abort instead of a success finish.
 test('pg: execStream suppresses buffered simple-protocol rows after abort', async (t) => {
 	let resolveQuery!: (value: unknown) => void
 	const gate = new Promise((resolve) => { resolveQuery = resolve })
@@ -289,7 +305,7 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const events: { kind: string; error?: { kind?: string } }[] = []
 	const abort = new AbortController()
-	const run = adapter.execStream('SELECT 1', [], (e) => events.push(e), abort.signal)
+	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
 
 	// Let execStream reach the awaited client.query(text).
 	await new Promise<void>((resolve) => setImmediate(resolve))
@@ -363,7 +379,7 @@ test('pg: a consumer abort from the buffered schema callback stops the buffered 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const events: { kind: string }[] = []
 	const abort = new AbortController()
-	const run = adapter.execStream('SELECT 1', [], (e) => {
+	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => {
 		events.push(e)
 		if (e.kind === 'schema') abort.abort(new Error('consumer cancelled'))
 	}, abort.signal)
@@ -391,7 +407,7 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const abort = new AbortController()
-	const run = adapter.execStream('SELECT 1', [], () => {}, abort.signal)
+	const run = adapter.execStream('SELECT 1; SELECT 2', [], () => {}, abort.signal)
 
 	await new Promise<void>((resolve) => setImmediate(resolve))
 	abort.abort(new Error('timeout'))

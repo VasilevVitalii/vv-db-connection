@@ -3,7 +3,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEven
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, awaitWithSignal, assertTimeoutMs } from '../helpers'
 
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
 // scalar and array types to their canonical names so `kind` is readable instead of a
@@ -22,9 +22,9 @@ const PG_TYPE_NAME: Record<number, string> = {
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
 	3926: 'int8range', 4089: 'regnamespace', 4096: 'regrole',
 	// built-in array types (fixed OIDs)
-	199: 'json[]', 651: 'cidr[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
+	199: 'json[]', 651: 'cidr[]', 775: 'macaddr8[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
 	1005: 'int2[]', 1007: 'int4[]', 1009: 'text[]', 1014: 'bpchar[]', 1015: 'varchar[]',
-	1016: 'int8[]', 1021: 'float4[]', 1022: 'float8[]', 1040: 'macaddr8[]', 1041: 'inet[]',
+	1016: 'int8[]', 1021: 'float4[]', 1022: 'float8[]', 1040: 'macaddr[]', 1041: 'inet[]',
 	1115: 'timestamp[]', 1182: 'date[]', 1183: 'time[]', 1185: 'timestamptz[]', 1187: 'interval[]',
 	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]',
 }
@@ -59,6 +59,25 @@ export function toSchema(fields: FieldDef[]): TDbCol[] {
 		}
 		return col
 	})
+}
+
+// A ';' is only a statement boundary in code - inside a string literal, quoted identifier,
+// dollar-quote, E-string or comment it is text. Scan the query with the same atom regex
+// mapPlaceholders uses (SQL_ATOM_PG) and treat the text as a single statement only when no
+// ';' falls outside an atom. A global exec walks the atoms left to right, so code is
+// whatever lies between them. Used to pick the streaming path for a parameterless query: a
+// multi-statement batch has no dependable set boundary in the simple-protocol row stream, so
+// it keeps the buffered path, while a single statement may stream like a parameterized one.
+const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
+function isSingleStatement(sql: string): boolean {
+	PG_ATOM_SCAN.lastIndex = 0
+	let pos = 0
+	let m: RegExpExecArray | null
+	while ((m = PG_ATOM_SCAN.exec(sql)) !== null) {
+		if (sql.slice(pos, m.index).includes(';')) return false
+		pos = m.index + m[0].length
+	}
+	return !sql.slice(pos).includes(';')
 }
 
 // Converts :name placeholders to $1, $2, ... and collects values.
@@ -188,11 +207,33 @@ export class PgAdapter implements IDbAdapterInternal {
 			try { callback({ kind: 'finish', error: toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
+		// A caller that aborted before connect() must not queue a pool slot at all.
+		if (signal?.aborted) {
+			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+			return
+		}
 		let client: PoolClient
+		// Race the slot wait against the signal so an abort during connect() ends the call at
+		// once instead of waiting out the queue. The connect() promise keeps running; if it
+		// later resolves, that client is returned to the pool (it is healthy - no query ran).
+		const connectP = this.pool().connect()
 		try {
-			client = await this.pool().connect()
+			client = signal ? await awaitWithSignal(connectP, signal) : await connectP
 		} catch (err) {
-			try { callback({ kind: 'finish', error: toDbError(err, 'connect') }) } catch { /* the consumer's finish handler threw */ }
+			if (signal?.aborted) {
+				void connectP.then((c) => c.release(false), () => {})
+				try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+			} else {
+				try { callback({ kind: 'finish', error: toDbError(err, 'connect') }) } catch { /* the consumer's finish handler threw */ }
+			}
+			return
+		}
+		// connect() may have resolved after the deadline already fired: the client arrived but
+		// is healthy (no query ran on it), so return it to the pool and report the abort. Do NOT
+		// tear it down - that would drop a perfectly good slot.
+		if (signal?.aborted) {
+			client.release(false)
+			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
 		// The socket is destroyed rather than ended: a graceful end waits for a server
@@ -214,48 +255,16 @@ export class PgAdapter implements IDbAdapterInternal {
 			done = true
 			this._teardownClient(client)
 		}
-		// connect() may have resolved after the deadline already fired. Register the abort
-		// listener only once the signal is known to be live: on an early abort, adding it
-		// would leave a listener on the long-lived signal (pinning the client and its closure).
-		if (signal?.aborted) {
-			onAbort()
-			client.removeListener('error', onError)
-			dropClient(client)
-			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
-			return
-		}
 		signal?.addEventListener('abort', onAbort)
 		try {
 			const { text, values } = q
-			// Multi-statement works only on the simple query protocol (no parameters) and
-			// comes back buffered as an array of results. A parameterized query goes over
-			// the extended protocol, where Query streams rows instead of buffering them.
-			if (values.length === 0) {
-				const result = await client.query(text)
-				// Abort may have fired during the await: the result was already buffered
-				// before the socket was torn down, so the promise still resolved. Skip the
-				// emission; the guarded finish below reports the abort instead.
-				if (!done) {
-					const sets = (Array.isArray(result) ? result : [result]) as QueryResult[]
-					for (const rs of sets) {
-						callback({ kind: 'schema', schema: toSchema(rs.fields ?? []) })
-						if (done) break
-						for (const row of rs.rows) {
-							callback({ kind: 'row', row })
-							if (done) break
-						}
-						if (done) break
-						// Report rows changed by a DML (whitelist, so FETCH/COPY/CTAS stay out).
-						if (isDmlCommand(rs.command) && typeof rs.rowCount === 'number') {
-							callback({ kind: 'rowsAffected', count: rs.rowCount })
-							if (done) break
-						}
-					}
-				}
-			} else {
-				await new Promise<void>((resolve, reject) => {
-					// `stream`, not `q`: the outer `q` (the rewritten query) is still in
-					// scope here, and shadowing it made the two reads of the name confusing.
+			// Stream one statement's rows over whichever protocol pg picks for it (extended
+			// when there are values, simple when not): with a 'row' listener attached pg does
+			// not buffer, so rows reach the consumer as they arrive and a huge SELECT does not
+			// fill memory. `stream`, not `q`: the outer `q` (the rewritten query) is still in
+			// scope here, and shadowing it made the two reads of the name confusing.
+			const streamRows = (text: string, values: unknown[]): Promise<void> =>
+				new Promise<void>((resolve, reject) => {
 					const stream = new Query({ text, values })
 					let schemaEmitted = false
 					stream.on('row', (row: Record<string, unknown>, result?: { fields?: FieldDef[] }) => {
@@ -282,6 +291,38 @@ export class PgAdapter implements IDbAdapterInternal {
 					})
 					client.query(stream)
 				})
+			if (values.length === 0) {
+				// Multi-statement works only on the simple query protocol (no parameters). A
+				// single statement streams rows like a parameterized one; a multi-statement
+				// batch has no dependable set boundary in the row stream, so it keeps the
+				// buffered array-of-results path.
+				if (isSingleStatement(text)) {
+					await streamRows(text, [])
+				} else {
+					const result = await client.query(text)
+					// Abort may have fired during the await: the result was already buffered
+					// before the socket was torn down, so the promise still resolved. Skip the
+					// emission; the guarded finish below reports the abort instead.
+					if (!done) {
+						const sets = (Array.isArray(result) ? result : [result]) as QueryResult[]
+						for (const rs of sets) {
+							callback({ kind: 'schema', schema: toSchema(rs.fields ?? []) })
+							if (done) break
+							for (const row of rs.rows) {
+								callback({ kind: 'row', row })
+								if (done) break
+							}
+							if (done) break
+							// Report rows changed by a DML (whitelist, so FETCH/COPY/CTAS stay out).
+							if (isDmlCommand(rs.command) && typeof rs.rowCount === 'number') {
+								callback({ kind: 'rowsAffected', count: rs.rowCount })
+								if (done) break
+							}
+						}
+					}
+				}
+			} else {
+				await streamRows(text, values)
 			}
 			try {
 				if (signal?.aborted) {
@@ -337,6 +378,20 @@ export class PgAdapter implements IDbAdapterInternal {
 				released = true
 				dropClient(client)
 			}
+			// Best-effort rollback on the way out of a failed transaction. A ROLLBACK that
+			// itself errors leaves the session in an unknown state (possibly still inside the
+			// transaction): mark the client broken so release() drops it from the pool instead
+			// of handing a possibly-open session to the next caller. The original error is
+			// untouched - rollback is cleanup, never a replacement for the failure that got us
+			// here.
+			const rollback = async (): Promise<void> => {
+				if (signal.aborted) return
+				try {
+					await client.query('ROLLBACK')
+				} catch {
+					broken = true
+				}
+			}
 			// connect() may have resolved after the deadline already fired. Check before
 			// registering the listener: an early abort below must not leave a listener on
 			// the long-lived signal (it would pin the client and its closure). Rip the
@@ -351,23 +406,26 @@ export class PgAdapter implements IDbAdapterInternal {
 			try {
 				await client.query('BEGIN')
 				let closed = false
-				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
+				const inFlightExecs = new Set<Promise<TDbTxResult>>()
+				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// Lifecycle guard: once the callback has returned (or thrown), exec must
 					// reject before touching the driver - the client is about to be released
 					// or rolled back, and a late call would run SQL outside this transaction
-					// or inside another call's transaction.
-					if (closed) throw toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx')
-					if (signal.aborted) throw abortError(signal.reason)
+					// or inside another call's transaction. Not async, so the abort/closed
+					// rejections are explicit (an async wrapper would be an untracked second
+					// promise a fire-and-forget caller could leave unhandled).
+					if (closed) return Promise.reject(toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
+					if (signal.aborted) return Promise.reject(abortError(signal.reason))
 					let q: ReturnType<typeof buildQuery>
 					try {
 						q = buildQuery(query, params)
 					} catch (err) {
-						// buildQuery throws synchronously on a missing param; the async
-						// wrapper turns it into a rejection so exec(...).catch(...) sees it,
-						// and tagging it 'query' keeps it from being misreported as 'user'.
-						throw toDbError(err, 'query')
+						// buildQuery throws synchronously on a missing param; the explicit
+						// rejection keeps exec(...).catch(...) seeing it, and tagging it
+						// 'query' keeps it from being misreported as 'user'.
+						return Promise.reject(toDbError(err, 'query'))
 					}
-					return client.query({ text: q.text, values: q.values }).then(
+					const p = client.query({ text: q.text, values: q.values }).then(
 						(res) => {
 							// A parameterless multi-statement query runs the simple protocol,
 							// whose results pg delivers as an array of per-statement results
@@ -399,6 +457,14 @@ export class PgAdapter implements IDbAdapterInternal {
 						// it bubbles through the user's callback (which may re-throw it).
 						(err) => { throw toDbError(err, 'query') },
 					)
+					// A callback may fire-and-forget exec() (call it without awaiting). The
+					// never-rejecting mirror keeps a rejection handled so it cannot surface as
+					// an unhandledRejection; the real promise stays in the set so the COMMIT
+					// below waits for its outcome instead of queueing behind it.
+					p.catch(() => {})
+					inFlightExecs.add(p)
+					p.then(() => inFlightExecs.delete(p), () => inFlightExecs.delete(p))
+					return p
 				}
 				let result!: T
 				try {
@@ -407,12 +473,27 @@ export class PgAdapter implements IDbAdapterInternal {
 					// A callback that threw may still have saved exec: close it before the
 					// ROLLBACK so a late call cannot reach the driver.
 					closed = true
-					if (!signal.aborted) { try { await client.query('ROLLBACK') } catch {} }
+					await rollback()
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				// The callback finished normally: close exec before COMMIT so a saved
 				// reference cannot run a statement after the transaction is committed.
 				closed = true
+				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves
+				// a statement in flight here. Committing would queue behind it - the commit
+				// deadline would start before COMMIT is actually sent, misreporting the outcome,
+				// and a failed fire-and-forget exec would be swallowed. Wait for every abandoned
+				// exec (bounded by the transaction deadline) and, if one failed, roll back and
+				// surface its error instead of committing over it.
+				if (inFlightExecs.size > 0) {
+					const outcomes = await Promise.allSettled([...inFlightExecs])
+					const failed = outcomes.find((o) => o.status === 'rejected')
+					if (failed !== undefined) {
+						await rollback()
+						const reason = (failed as PromiseRejectedResult).reason
+						return { ok: false, error: isDbError(reason) ? reason : toDbError(reason, 'query') }
+					}
+				}
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
@@ -432,13 +513,21 @@ export class PgAdapter implements IDbAdapterInternal {
 						return { ok: false, error: { message: 'pg: COMMIT was answered with ROLLBACK - the transaction was in a failed state and nothing was applied', kind: 'tx', code: 'COMMIT_ROLLED_BACK' } }
 					}
 				} catch (err) {
-					if (!signal.aborted) { try { await client.query('ROLLBACK') } catch {} }
-					return { ok: false, error: toDbError(err, 'tx') }
+					// COMMIT was sent but the connection died before the server answered: the
+					// server may already have committed, so this is an ambiguous outcome, NOT a
+					// confirmed failure. Distinguish it from COMMIT_ROLLED_BACK (where the server
+					// said nothing was applied): the code must tell a retry to be idempotent. If
+					// the deadline fired (signal aborted) the hard timer already owns the outcome
+					// (COMMIT_TIMEOUT); the return here is ignored.
+					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					await rollback()
+					const msg = err instanceof Error ? err.message : String(err)
+					return { ok: false, error: { message: `pg: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				return { ok: true, result }
 			} catch (err) {
 				// BEGIN failing is the only thing that reaches here now.
-				if (!signal.aborted) { try { await client.query('ROLLBACK') } catch {} }
+				await rollback()
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				signal.removeEventListener('abort', teardown)
