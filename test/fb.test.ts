@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
-import { loadConnections, reachable, runDbSuite, connHost, connPort } from './helpers'
+import { loadConnections, reachable, runDbSuite, connHost, connPort, scratchName, withScratchDrop } from './helpers'
 import { DbConnection } from '../src/index'
+import type { TDbStreamEvent } from '../src/index'
 import { FbAdapter, buildQuery, execBlockBodyAt } from '../src/db/adapters/fb'
 import type { TConnFb } from '../src/db/connection'
 
@@ -36,46 +37,46 @@ test('fb: an out param is rejected', async () => {
 // JS Number and silently rounds.
 test('fb: Buffer round-trips through a BLOB column', { skip }, async () => {
 	const db = new DbConnection(conn as TConnFb)
-	// A unique name per run so a leftover table from an aborted run can neither fail the
+	// A run-wide unique name so a leftover table from an aborted run can neither fail the
 	// CREATE (already exists) nor be dropped out from under another test; only a table
 	// this test actually created is dropped.
-	const table = `vv_ra_blob_${Date.now().toString(36)}`
-	let createdTable = false
+	const table = scratchName('vv_ra_blob')
 	try {
 		const created = await db.exec(`CREATE TABLE ${table} (id INTEGER, data BLOB SUB_TYPE TEXT)`, [])
-		createdTable = created.ok
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		const ins = await db.exec(`INSERT INTO ${table} (id, data) VALUES (1, :d)`, [{ name: 'd', value: Buffer.from('hello blob') }])
-		assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
-		const sel = await db.exec(`SELECT data FROM ${table} WHERE id = 1`, [])
-		assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
-		if (!sel.ok) return
-		const row = sel.result[0]!.rows[0] as Record<string, unknown>
-		assert.equal(Object.values(row)[0], 'hello blob')
+		if (!created.ok) return
+		await withScratchDrop(db, `DROP TABLE ${table}`, async () => {
+			const ins = await db.exec(`INSERT INTO ${table} (id, data) VALUES (1, :d)`, [{ name: 'd', value: Buffer.from('hello blob') }])
+			assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
+			const sel = await db.exec(`SELECT data FROM ${table} WHERE id = 1`, [])
+			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
+			if (!sel.ok) return
+			const row = sel.result[0]!.rows[0] as Record<string, unknown>
+			assert.equal(Object.values(row)[0], 'hello blob')
+		})
 	} finally {
-		if (createdTable) await db.exec(`DROP TABLE ${table}`, [])
 		await db.close()
 	}
 })
 
 test('fb: bigint round-trips exactly with numericMode string', { skip }, async () => {
 	const db = new DbConnection({ ...(conn as TConnFb), numericMode: 'string' } as TConnFb)
-	const table = `vv_ra_big_${Date.now().toString(36)}`
-	let createdTable = false
+	const table = scratchName('vv_ra_big')
 	try {
 		const created = await db.exec(`CREATE TABLE ${table} (id INTEGER, n BIGINT)`, [])
-		createdTable = created.ok
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		const big = 9007199254740993n // 2^53 + 1, not exactly representable as a Number
-		const ins = await db.exec(`INSERT INTO ${table} (id, n) VALUES (1, :n)`, [{ name: 'n', value: big }])
-		assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
-		const sel = await db.exec(`SELECT n FROM ${table} WHERE id = 1`, [])
-		assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
-		if (!sel.ok) return
-		const row = sel.result[0]!.rows[0] as Record<string, unknown>
-		assert.equal(Object.values(row)[0], '9007199254740993')
+		if (!created.ok) return
+		await withScratchDrop(db, `DROP TABLE ${table}`, async () => {
+			const big = 9007199254740993n // 2^53 + 1, not exactly representable as a Number
+			const ins = await db.exec(`INSERT INTO ${table} (id, n) VALUES (1, :n)`, [{ name: 'n', value: big }])
+			assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
+			const sel = await db.exec(`SELECT n FROM ${table} WHERE id = 1`, [])
+			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
+			if (!sel.ok) return
+			const row = sel.result[0]!.rows[0] as Record<string, unknown>
+			assert.equal(Object.values(row)[0], '9007199254740993')
+		})
 	} finally {
-		if (createdTable) await db.exec(`DROP TABLE ${table}`, [])
 		await db.close()
 	}
 })
@@ -85,15 +86,29 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 // connectTimeout the socket is ripped and the call fails as kind 'connect' promptly.
 // 192.0.2.1 (TEST-NET-1) never answers: either the SYN is dropped and the timeout fires,
 // or the route is unreachable and the connect fails fast - both must end quickly.
-test('fb: a stuck attach to an unreachable host is cut off by connectTimeout', async () => {
-	const t0 = Date.now()
-	const db = new DbConnection({ kind: 'fb', host: '192.0.2.1', port: 3050, database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 500 } as TConnFb)
-	const r = await db.exec('SELECT 1 FROM rdb$database', [])
-	const elapsed = Date.now() - t0
-	await db.close()
+test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
+	t.mock.timers.enable(['setTimeout'])
+	guardFbConnection(t)
+	let destroyed = 0
+	const fakeConn = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyed += 1 } } }
+
+	t.mock.method(fbLive, 'attach', () => {
+		// node-firebird assigns the in-flight Connection synchronously; never call cb so
+		// the attach stays stuck until the connect timeout tears the socket.
+		fbLive.connection = fakeConn
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 500 } as TConnFb)
+	let settled = false
+	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') }).then((r) => { settled = true; return r })
+	await Promise.resolve()
+	await t.mock.timers.tick(499)
+	assert.equal(settled, false, 'the attach must stay stuck until the deadline')
+	await t.mock.timers.tick(1) // t=500 → the connect timeout fires
+	const r = await p
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
-	assert.ok(elapsed < 10000, `attach should be cut off, took ${elapsed}ms`)
+	assert.equal(destroyed, 1, 'the connect timeout must rip the stuck socket')
 })
 
 // node-firebird stores the in-flight Connection on one global (exports.connection); the
@@ -104,11 +119,26 @@ const fbLive = createRequire(import.meta.url)('node-firebird') as {
 	attach: (options: unknown, callback: (err: unknown, db: unknown) => void) => void
 }
 
+// Tests that mock attach() also assign to fbLive.connection, and node:test only restores
+// the mocked attach method — the connection property would otherwise leak into the next
+// test (a later mock that never assigns would observe the previous test's connection).
+// Save and restore it, or its absence, around every test that touches it.
+function guardFbConnection(t: { after: (fn: () => void) => void }): void {
+	const live = fbLive as unknown as Record<string, unknown>
+	const had = Object.prototype.hasOwnProperty.call(live, 'connection')
+	const saved = live.connection
+	t.after(() => {
+		if (had) live.connection = saved
+		else delete live.connection
+	})
+}
+
 // review3 1.3: two concurrent attaches overwrite the global handle, and the old timeout
 // handler read that global at fire time - so the first timeout ripped the *second* attach's
 // socket and left the first one hanging. The fix captures each attach's own connection
 // synchronously right after calling attach().
 test('fb: a connect timeout tears down its own socket, not a concurrent attach', async (t) => {
+	guardFbConnection(t)
 	let destroyedA = 0
 	let destroyedB = 0
 	const connA = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyedA += 1 } } }
@@ -141,6 +171,7 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 // connection that came back has no one waiting for it. The fix drops it so it does not
 // leak a socket; the old code ignored it (done() is a no-op once the timeout settled).
 test('fb: an attach that completes after the timeout drops the connection', async (t) => {
+	guardFbConnection(t)
 	let dropped = 0
 	let savedCb!: (err: unknown, db: unknown) => void
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: null as { destroy(): void } | null }
@@ -152,14 +183,12 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
-	await new Promise((resolve) => setTimeout(resolve, 80)) // the connect timeout fires
+	const r = await p // waits out the connect timeout (50ms); the attach is now settled
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	// the attach now completes late, with an open socket
 	fakeDbConn._socket = { destroy: () => { dropped += 1 } }
 	savedCb(null, { connection: fakeDbConn })
-	const r = await p
-
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	assert.equal(dropped, 1, 'the late connection must be dropped, not leaked')
 })
 
@@ -167,6 +196,7 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 // release) must not crash inside the driver's own callback: dropConnection() would read
 // `.connection` of undefined and throw a TypeError there.
 test('fb: an attach that answers without an error and without a db does not throw', async (t) => {
+	guardFbConnection(t)
 	let savedCb!: (err: unknown, db: unknown) => void
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
@@ -175,44 +205,51 @@ test('fb: an attach that answers without an error and without a db does not thro
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 30 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
-	await new Promise((resolve) => setTimeout(resolve, 60)) // the connect timeout settles the attach
+	const r = await p // waits out the connect timeout (30ms)
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	// The late answer carries no error and no connection: the `settled` branch must
 	// simply do nothing instead of calling dropConnection(undefined).
 	assert.doesNotThrow(() => savedCb(null, undefined))
-	const r = await p
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'connect')
 })
 
 // review3 4.20 (second half): aborting during an in-flight attach must rip the socket at
 // once instead of leaving it until the OS TCP timeout. The attach timeout already tore it
 // down; the same teardown is now shared with the external abort signal.
 test('fb: aborting execStream during a stuck attach tears the socket down', async (t) => {
+	guardFbConnection(t)
 	let destroyed = 0
+	let attachStarted!: () => void
+	const attachP = new Promise<void>((resolve) => { attachStarted = resolve })
 	const fakeConn = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyed += 1 } } }
 
 	t.mock.method(fbLive, 'attach', () => {
 		// node-firebird assigns the in-flight Connection synchronously; never call cb so
 		// the attach stays stuck until the abort signal fires.
 		fbLive.connection = fakeConn
+		attachStarted()
 	})
 
 	const ac = new AbortController()
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
-	const events: { kind: string }[] = []
+	const events: TDbStreamEvent[] = []
 	const p = adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e), ac.signal)
-	await new Promise((resolve) => setImmediate(resolve)) // let attach run and register its abort listener
+	await attachP // wait until the attach started and its abort listener is registered
 	ac.abort()
 	await p
 
 	assert.equal(destroyed, 1, 'the in-flight attach socket must be ripped on abort')
-	assert.equal(events[events.length - 1]?.kind, 'finish')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must be emitted')
+	const finish = finishes[0] as Extract<TDbStreamEvent, { kind: 'finish' }>
+	assert.equal(finish.error?.kind, 'aborted')
 })
 
 // review9 §1.2: a lost connection inside a transaction used to be re-labelled 'user'
 // (the {message, kind} literal carried no code/stack, so isDbError() said false). The
 // loss now carries code 'FB_CONN_LOST' and stays kind 'query', so retry logic sees it.
 test('fb: a connection lost in a transaction is classified as query, not user', async (t) => {
+	guardFbConnection(t)
 	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
@@ -248,6 +285,7 @@ test('fb: a connection lost in a transaction is classified as query, not user', 
 // reattaches on its own mid-transaction must read as a connection loss (kind 'query',
 // code 'FB_CONN_LOST'), so a subsequent exec rejects instead of running on the new socket.
 test('fb: a driver reattach in a transaction is classified as query', async (t) => {
+	guardFbConnection(t)
 	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
@@ -281,6 +319,7 @@ test('fb: a driver reattach in a transaction is classified as query', async (t) 
 // review11 §4: the socket 'close' branch of watchConnection was untested. An unsolicited
 // socket close (not our own detach) must read as a connection loss, not be swallowed.
 test('fb: a socket close in a transaction is classified as query', async (t) => {
+	guardFbConnection(t)
 	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
@@ -315,6 +354,7 @@ test('fb: a socket close in a transaction is classified as query', async (t) => 
 // transaction the error/reconnect listeners on the db and the close listener on the socket
 // are removed (a future pooled Firebird would otherwise accumulate one set per query).
 test('fb: the connection-loss listeners are removed when the transaction ends', async (t) => {
+	guardFbConnection(t)
 	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
@@ -349,6 +389,7 @@ test('fb: the connection-loss listeners are removed when the transaction ends', 
 // deadline (the same class as mssql's tornDown watchdog). The rollback must be skipped
 // once the connection is lost; nothing is left to roll back.
 test('fb: a lost connection before a throwing callback skips rollback on the dead socket', async (t) => {
+	guardFbConnection(t)
 	let rollbacks = 0
 	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
@@ -409,7 +450,10 @@ test('fb: execBlockBodyAt finds the AS outside parentheses, literals and comment
 // Firebird nests block comments; an AS inside an outer comment must not be read as the
 // body opener (the flat /*...*/ stop at the first */ used to expose it).
 test('fb: execBlockBodyAt skips an AS inside a nested block comment', () => {
-	const q = 'EXECUTE BLOCK (p INTEGER = :p) /* outer /* AS */ still */ AS BEGIN END'
+	// The false AS sits after the inner comment closes but before the outer one does; a
+	// flat scanner (stops at the first */) would read it as the body opener, a nested one
+	// must skip the whole outer comment and find only the real AS before BEGIN.
+	const q = 'EXECUTE BLOCK (p INTEGER = :p) /* outer /* inner */ AS still */ AS BEGIN END'
 	assert.equal(execBlockBodyAt(q), q.lastIndexOf('AS'))
 })
 

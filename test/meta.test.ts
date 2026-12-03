@@ -2,7 +2,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/index'
 import { fbTrigger } from '../src/meta/fb'
-import { loadConnections, reachable, connHost, connPort } from './helpers'
+import { loadConnections, reachable, connHost, connPort, withScratchDrop, scratchName } from './helpers'
 import type { TConnectionParam } from '../src/db/connection'
 
 // ---------------------------------------------------------------------------
@@ -36,11 +36,16 @@ test('fbTrigger: BEFORE UPDATE OR INSERT (type 11, порядок событий
 const conns = await loadConnections()
 const providers: Array<'mssql' | 'pg' | 'ora' | 'fb'> = ['mssql', 'pg', 'ora', 'fb']
 
+// A run-wide unique name so a parallel job, a leftover from an interrupted run, or an
+// unrelated same-named table in another schema can neither collide nor be dropped. The
+// hex suffix keeps it within the shortest identifier limit (Firebird ~31 chars).
+const table = scratchName('vv_meta_test')
+
 const DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', { create: string; drop: string }> = {
-	mssql: { create: 'CREATE TABLE vv_meta_test (id INT NOT NULL PRIMARY KEY, name NVARCHAR(20) NULL)', drop: 'DROP TABLE vv_meta_test' },
-	pg: { create: 'CREATE TABLE vv_meta_test (id INTEGER PRIMARY KEY, name VARCHAR(20))', drop: 'DROP TABLE vv_meta_test' },
-	ora: { create: 'CREATE TABLE vv_meta_test (id NUMBER PRIMARY KEY, name VARCHAR2(20))', drop: 'DROP TABLE vv_meta_test' },
-	fb: { create: 'CREATE TABLE vv_meta_test (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))', drop: 'DROP TABLE vv_meta_test' },
+	mssql: { create: `CREATE TABLE ${table} (id INT NOT NULL PRIMARY KEY, name NVARCHAR(20) NULL)`, drop: `DROP TABLE ${table}` },
+	pg: { create: `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name VARCHAR(20))`, drop: `DROP TABLE ${table}` },
+	ora: { create: `CREATE TABLE ${table} (id NUMBER PRIMARY KEY, name VARCHAR2(20))`, drop: `DROP TABLE ${table}` },
+	fb: { create: `CREATE TABLE ${table} (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))`, drop: `DROP TABLE ${table}` },
 }
 
 for (const name of providers) {
@@ -110,31 +115,29 @@ for (const name of providers) {
 		const created = await db.exec(DDL[name].create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
-		try {
+		await withScratchDrop(db, DDL[name].drop, async () => {
 			// Схему берём из listTables — дефолтная схема пользователя (dbo/public) может
 			// не совпадать с предполагаемой, а Oracle/Firebird ищут по имени без схемы.
 			const tables = await db.meta.listTables()
 			assert.equal(tables.ok, true, tables.ok ? '' : tables.error.message)
 			if (!tables.ok) return
-			const found = tables.result.find((t) => t.name.toLowerCase() === 'vv_meta_test')
+			const found = tables.result.find((t) => t.name.toLowerCase() === table.toLowerCase())
 			assert.ok(found, 'scratch table not listed by listTables')
 
-			const desc = await db.meta.describeTable({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			const desc = await db.meta.describeTable({ schema: found?.schema ?? null, table: found?.name ?? table })
 			assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
 			if (!desc.ok) return
-			assert.equal(desc.result.name.toLowerCase(), 'vv_meta_test')
+			assert.equal(desc.result.name.toLowerCase(), table.toLowerCase())
 			assert.equal(desc.result.columns.length, 2)
 			assert.deepEqual(desc.result.primaryKey.map((c) => c.toLowerCase()), ['id'])
 
-			const idx = await db.meta.listIndexes({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			const idx = await db.meta.listIndexes({ schema: found?.schema ?? null, table: found?.name ?? table })
 			assert.equal(idx.ok, true, idx.ok ? '' : idx.error.message)
 			if (idx.ok) assert.ok(idx.result.length >= 1, 'PK index not reported')
 
-			const cons = await db.meta.listConstraints({ schema: found?.schema ?? null, table: found?.name ?? 'vv_meta_test' })
+			const cons = await db.meta.listConstraints({ schema: found?.schema ?? null, table: found?.name ?? table })
 			assert.equal(cons.ok, true, cons.ok ? '' : cons.error.message)
 			if (cons.ok) assert.ok(cons.result.some((c) => c.type === 'primary_key'), 'PK constraint not reported')
-		} finally {
-			await db.exec(DDL[name].drop, [])
-		}
+		})
 	})
 }

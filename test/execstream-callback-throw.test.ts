@@ -20,9 +20,10 @@ const conn: TConnMssql = {
 class FakeRequest {
 	stream = false
 	private handlers = new Map<string, (...args: any[]) => void>()
+	constructor(private readonly onCancel?: () => void) {}
 	input(_name: string, _value: unknown): void {}
 	on(event: string, cb: (...args: any[]) => void): void { this.handlers.set(event, cb) }
-	cancel(): void {}
+	cancel(): void { this.onCancel?.() }
 	query(_q: string): void {
 		// Emit a row and then finish synchronously, exactly as tedious does inside its
 		// own event handlers.
@@ -32,11 +33,12 @@ class FakeRequest {
 }
 
 test('a throw from the row callback becomes a finish error, not an uncaughtException', async (t) => {
+	let canceled = 0
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		return new FakeRequest() as unknown as sql.Request
+		return new FakeRequest(() => { canceled += 1 }) as unknown as sql.Request
 	})
 
 	const db = new DbConnection(conn)
@@ -46,10 +48,11 @@ test('a throw from the row callback becomes a finish error, not an uncaughtExcep
 		events.push(event)
 	})
 
-	const finish = events.find((e): e is Extract<TDbStreamEvent, { kind: 'finish' }> => e.kind === 'finish')
-	assert.ok(finish, 'a finish event must still be delivered after the throw')
-	assert.equal(finish?.error?.message, 'consumer boom')
-	assert.equal(finish?.error?.kind, 'query')
+	const finishes = events.filter((e): e is Extract<TDbStreamEvent, { kind: 'finish' }> => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must be delivered after the throw')
+	assert.equal(finishes[0]?.error?.message, 'consumer boom')
+	assert.equal(finishes[0]?.error?.kind, 'query')
+	assert.equal(canceled, 1, 'the abort must cancel the in-flight request')
 })
 
 test('a throw from the finish callback itself is dropped, not re-thrown', async (t) => {
@@ -61,9 +64,16 @@ test('a throw from the finish callback itself is dropped, not re-thrown', async 
 	})
 
 	const db = new DbConnection(conn)
-	await db.execStream('SELECT 1', [], () => { throw new Error('always throws') })
-	// Reaching here is the assertion: the throw on every event must not reject
-	// execStream nor propagate into the driver.
+	let finishCalls = 0
+	await db.execStream('SELECT 1', [], (event) => {
+		if (event.kind === 'finish') {
+			finishCalls += 1
+			throw new Error('always throws')
+		}
+	})
+	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
+	// Reaching here is the assertion: the throw must not reject execStream nor propagate
+	// into the driver.
 })
 
 // review12 §2.2: DbConnection contains the finish-callback throw, but a direct
@@ -78,9 +88,14 @@ test('a throw from the finish callback on a direct adapter still resolves execSt
 	})
 
 	const adapter = new MssqlAdapter(conn)
+	let finishCalls = 0
 	await adapter.execStream('SELECT 1', [], (event) => {
-		if (event.kind === 'finish') throw new Error('finish boom')
+		if (event.kind === 'finish') {
+			finishCalls += 1
+			throw new Error('finish boom')
+		}
 	})
+	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
 	// Reaching here is the assertion: the throw must not reject execStream nor skip the
 	// adapter's resolve() (which would hang the call forever).
 })

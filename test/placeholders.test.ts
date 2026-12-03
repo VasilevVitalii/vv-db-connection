@@ -181,6 +181,15 @@ test('pg: a dollar-quoted string with a non-ASCII tag is still one string', () =
 	assert.equal(pgRewrite('SELECT $тег$ :not_a_param $тег$ , :a'), 'SELECT $тег$ :not_a_param $тег$ , @a')
 })
 
+// The test above exercises a non-ASCII tag's body, not its boundary: a $ directly after a
+// non-ASCII identifier character must not open a dollar-quote, or the :x after it would be
+// swallowed as dollar-quoted text and stay unbound. The negative lookbehind covers \p{L}, so
+// the first $t$ (after 'а') is code, the trailing lone $t$ is an unterminated opener that
+// falls through, and :x still binds.
+test('pg: a $ right after a non-ASCII identifier char is not a dollar-quote opener', () => {
+	assert.equal(pgRewrite('SELECT цена$t$ :x $t$'), 'SELECT цена$t$ @x $t$')
+})
+
 // review12 §4: the old masker tagged every comment with a fixed NUL token (`\0<i>\0`), so
 // a literal copy of that token in the input was rewritten into a comment on restore. The
 // separator is now picked from control characters absent from the input, so a literal NUL

@@ -17,7 +17,8 @@ if (mssql && pg) {
 test('two connections in parallel (mssql + pg)', { skip }, async (t) => {
 	const mssqlDb = new DbConnection(mssql!)
 	const pgDb = new DbConnection(pg!)
-	t.after(async () => { await mssqlDb.close(); await pgDb.close() })
+	t.after(async () => { await mssqlDb.close() })
+	t.after(async () => { await pgDb.close() })
 	assert.equal(mssqlDb.kind(), 'mssql')
 	assert.equal(pgDb.kind(), 'pg')
 	const [r1, r2] = await Promise.all([mssqlDb.ping(), pgDb.ping()])

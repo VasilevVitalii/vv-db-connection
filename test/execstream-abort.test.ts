@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import sql from 'mssql'
 import { MssqlAdapter } from '../src/db/adapters/mssql'
 import type { TConnMssql } from '../src/db/connection'
+import type { TDbStreamEvent } from '../src/db/types'
 
 // Regression guard for review2 1.2: on abort, execStream must tear the borrowed
 // connection down hard (destroy the socket), not just send an ATTN via request.cancel()
@@ -19,66 +20,84 @@ class FakeRequest {
 	constructor(
 		private readonly onClose: () => void,
 		private readonly onCancel: () => void,
+		private readonly onQuery?: () => void,
 	) {}
 	input(_name: string, _value: unknown): void {}
 	on(_event: string, _cb: (...args: any[]) => void): void {}
 	cancel(): void { this.onCancel() }
 	query(_q: string): void {
 		this._currentRequest = { connection: { close: this.onClose } }
+		this.onQuery?.()
 	}
+}
+
+// The stream must end with exactly one finish carrying the abort error — not silence,
+// not a query error, not a success.
+function assertAbortedFinish(events: TDbStreamEvent[]): void {
+	const finishes = events.filter((e): e is Extract<TDbStreamEvent, { kind: 'finish' }> => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish event must be delivered')
+	assert.equal(finishes[0]?.error?.kind, 'aborted', 'the finish must report the abort, not success or a query error')
 }
 
 test('execStream tears the borrowed connection down hard on abort', async (t) => {
 	let closed = 0
 	let canceled = 0
 	let request!: FakeRequest
+	let queryReached!: () => void
+	const queryReachedP = new Promise<void>((resolve) => { queryReached = resolve })
 
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		request = new FakeRequest(() => { closed += 1 }, () => { canceled += 1 })
+		request = new FakeRequest(() => { closed += 1 }, () => { canceled += 1 }, queryReached)
 		return request as unknown as sql.Request
 	})
 
 	const adapter = new MssqlAdapter(conn)
 	const controller = new AbortController()
-	const run = adapter.execStream('SELECT 1', [], () => {}, controller.signal)
+	const events: TDbStreamEvent[] = []
+	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	// Let execStream borrow the (fake) connection and call query(), so that
-	// request._currentRequest is set before the abort fires.
-	await new Promise((resolve) => setImmediate(resolve))
+	// The adapter has sent the query and borrowed the connection (_currentRequest is
+	// set); only now fire the abort, so the test fails if query() is ever deferred.
+	await queryReachedP
 	controller.abort()
 	await run
 
 	assert.equal(closed, 1, 'socket must be destroyed')
 	assert.equal(canceled, 0, 'graceful ATTN cancel must not be used')
+	assertAbortedFinish(events)
 })
 
 test('execStream falls back to cancel() when abort fires before the connection is borrowed', async (t) => {
 	let closed = 0
 	let canceled = 0
 	let request!: FakeRequest
+	let queryReached!: () => void
+	const queryReachedP = new Promise<void>((resolve) => { queryReached = resolve })
 
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
 		request = new FakeRequest(() => { closed += 1 }, () => { canceled += 1 })
-		// Simulate an abort that lands before the acquire completes: no borrowed
-		// connection, so _currentRequest stays undefined.
-		request.query = () => {}
+		// Simulate an abort that lands before the acquire completes: query() signals
+		// readiness but never sets _currentRequest (no borrowed connection).
+		request.query = () => { queryReached() }
 		return request as unknown as sql.Request
 	})
 
 	const adapter = new MssqlAdapter(conn)
 	const controller = new AbortController()
-	const run = adapter.execStream('SELECT 1', [], () => {}, controller.signal)
+	const events: TDbStreamEvent[] = []
+	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	await new Promise((resolve) => setImmediate(resolve))
+	await queryReachedP
 	controller.abort()
 	await run
 
 	assert.equal(canceled, 1, 'must fall back to request.cancel()')
 	assert.equal(closed, 0, 'no connection to destroy')
+	assertAbortedFinish(events)
 })

@@ -80,6 +80,7 @@ function scratchName(base: string): string {
 	scratchSeq += 1
 	return `${base}_${RUN_ID}_${scratchSeq}`
 }
+export { scratchName }
 
 // Runs a test body that created a scratch table and drops it afterwards, without letting
 // a cleanup failure mask the body's own failure: when both fail, node:test would otherwise

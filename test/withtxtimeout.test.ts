@@ -120,17 +120,35 @@ test('withTxTimeout without a deadline reports a throwing body as tx', async () 
 // review8 §1.1 (variant A): a commit that hangs longer than the deadline is bounded by a
 // separate "hard" timer reporting an ambiguous outcome (kind 'tx', code 'COMMIT_TIMEOUT')
 // - the server may already have committed, so a retry must be idempotent.
-test('withTxTimeout: a hanging commit is bounded by the hard timer', async () => {
-	const r = await withTxTimeout<unknown>(30, async (_signal, armCommitDeadline) => {
-		armCommitDeadline()
-		// A commit that never settles (half-open TCP / stuck server).
-		await new Promise<never>(() => {})
-		return { ok: true as const, result: undefined }
-	})
-	assert.equal(r.ok, false)
-	if (!r.ok) {
-		assert.equal(r.error.kind, 'tx')
-		assert.equal(r.error.code, 'COMMIT_TIMEOUT')
+test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) => {
+	t.mock.timers.enable(['setTimeout'])
+	try {
+		let settled = false
+		const rPromise = withTxTimeout<unknown>(30, async (_signal, armCommitDeadline) => {
+			// Spend part of the deadline budget BEFORE the COMMIT phase: the hard timer
+			// must run the FULL timeoutMs from arming, not the remaining budget.
+			await new Promise<void>((resolve) => { setTimeout(resolve, 10) })
+			armCommitDeadline()
+			// A commit that never settles (half-open TCP / stuck server).
+			await new Promise<never>(() => {})
+			return { ok: true as const, result: undefined }
+		}).then((r) => { settled = true; return r })
+
+		// The body is invoked from a microtask; flush it so its 10ms delay is registered.
+		await Promise.resolve()
+		await t.mock.timers.tick(10) // budget spent, armCommitDeadline now runs
+		await t.mock.timers.tick(29) // t=39: a fresh full interval must not have fired
+		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
+		await t.mock.timers.tick(1) // t=40: exactly timeoutMs after arming
+		const r = await rPromise
+		assert.equal(settled, true, 'the call must settle at the hard deadline')
+		assert.equal(r.ok, false)
+		if (!r.ok) {
+			assert.equal(r.error.kind, 'tx')
+			assert.equal(r.error.code, 'COMMIT_TIMEOUT')
+		}
+	} finally {
+		t.mock.timers.reset()
 	}
 })
 
@@ -150,18 +168,48 @@ test('an already-aborted external signal settles at once without running the bod
 // review9 §2.2: armCommitDeadline() called after the race already settled (the deadline
 // fired while the body ignored the signal) must not arm a fresh timer - cleanup() has
 // already run, so a new timer would outlive the call and keep the event loop alive.
-test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async () => {
-	const r = await withTxTimeout<unknown>(20, async (_signal, armCommitDeadline) => {
-		// Run past the deadline (20ms) without reacting to the abort, like an adapter
-		// whose cb ignores the signal and still reaches the commit phase.
-		await new Promise<void>((resolve) => { setTimeout(resolve, 40) })
-		// The adapter would call this before commit. It must neither throw nor arm a
-		// timer now that the race is settled.
-		armCommitDeadline()
-		return { ok: true as const, result: undefined }
-	})
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'timeout')
+test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t) => {
+	t.mock.timers.enable(['setTimeout'])
+	try {
+		let releaseBody!: () => void
+		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
+		let armThrew = false
+		let armDone!: () => void
+		const armDoneP = new Promise<void>((resolve) => { armDone = resolve })
+
+		const rPromise = withTxTimeout<unknown>(20, async (_signal, armCommitDeadline) => {
+			// Block on a caller-controlled barrier: the deadline fires first, then the
+			// caller releases us to simulate an adapter that ignores the signal and still
+			// reaches the commit phase after the race is settled.
+			await bodyGate
+			try {
+				armCommitDeadline()
+			} catch {
+				armThrew = true
+			} finally {
+				armDone()
+			}
+			return { ok: true as const, result: undefined }
+		})
+
+		await Promise.resolve() // start the body up to the barrier
+		await t.mock.timers.tick(20) // deadline fires, settling as 'timeout'
+		const r = await rPromise
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+
+		// Now release the body and wait for its late armCommitDeadline() to finish.
+		releaseBody()
+		await armDoneP
+		assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
+
+		// No fresh timer must have been armed by the late call: advancing the clock well
+		// past timeoutMs must not fire anything (a stray timer would re-abort a dead
+		// controller and keep the event loop alive).
+		await t.mock.timers.tick(200)
+	} finally {
+		t.mock.timers.reset()
+	}
 })
 
 // review9 §3: an external abort whose reason is not an Error (a plain string, an object)

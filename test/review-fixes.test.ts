@@ -69,7 +69,7 @@ test('withTxTimeout: an external abort before the commit phase keeps the plain A
 // --- 3. Deadlines above the setTimeout range are rejected ---------------------------------
 
 test('assertTimeoutMs rejects a deadline above the setTimeout 32-bit limit', async () => {
-	assert.throws(() => assertTimeoutMs('x', 2_147_483_648), /non-negative finite number of milliseconds/)
+	assert.throws(() => assertTimeoutMs('x', 2_147_483_648), { name: 'TypeError', message: /non-negative finite number of milliseconds/ })
 	assert.doesNotThrow(() => assertTimeoutMs('x', 2_147_483_647))
 	const db = new DbConnection(pgConn())
 	await assert.rejects(() => db.execStream('SELECT 1', [], () => {}, { firstDataTimeoutMs: 2_147_483_648 }), TypeError)
@@ -178,15 +178,18 @@ test('ora: isRowQuery skips comments after an opening paren', () => {
 
 test('ora: rows returned on res.resultSet by the execute path are emitted, not dropped', async (t) => {
 	let closed = 0
+	let commits = 0
+	let rowsRead = 0
+	let commitAfterRead = false
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
-		commit: () => Promise.resolve(),
+		commit: () => { commits += 1; commitAfterRead = rowsRead > 0; return Promise.resolve() },
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async () => ({
 			resultSet: {
 				metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }],
-				getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ V: 1 }, { V: 2 }] : []) })(),
+				getRows: (() => { let n = 0; return async () => { const page = n++ === 0 ? [{ V: 1 }, { V: 2 }] : []; rowsRead += page.length; return page } })(),
 				close: async () => { closed += 1 },
 			},
 			rowsAffected: undefined,
@@ -204,6 +207,8 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')
 	assert.deepEqual(events[2]!.row, { V: 2 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
+	assert.equal(commits, 1, 'the DML path must commit exactly once after reading the result set')
+	assert.equal(commitAfterRead, true, 'commit must run only after the rows are read')
 	assert.equal((events[3] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
 })
 
@@ -286,20 +291,74 @@ test('pg: a saved exec rejects after the callback returns without touching the d
 	assert.equal(queries.length, afterCommit, 'the late call must not reach the driver')
 })
 
+// A saved exec must also be unusable while COMMIT is still in flight, not just after the
+// transaction settles: the adapter closes it before sending COMMIT, so a late call cannot
+// run a statement on a connection that is about to be released.
+test('pg: a saved exec rejects while COMMIT is in flight, without touching the driver', async (t) => {
+	let releaseCommit!: () => void
+	const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve })
+	let enteredCommit = false
+	const queries: unknown[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			queries.push(text)
+			if (text === 'COMMIT') { enteredCommit = true; await commitGate }
+			return { rows: [], rowCount: null, command: text }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter(pgConn())
+	let saved: ((query: string, params: unknown[]) => Promise<unknown>) | undefined
+	const run = adapter.execTxDynamic(async (exec) => {
+		saved = exec as unknown as (query: string, params: unknown[]) => Promise<unknown>
+	})
+	try {
+		// Wait until COMMIT has been issued (not yet answered).
+		for (let i = 0; i < 100 && !enteredCommit; i++) await new Promise((r) => setImmediate(r))
+		assert.ok(enteredCommit, 'COMMIT must be issued before the saved exec is probed')
+		const before = queries.length
+		let lateErr: unknown
+		try {
+			await saved!('SELECT 1', [])
+			assert.fail('a saved exec during COMMIT must reject')
+		} catch (err) {
+			lateErr = err
+		}
+		assert.equal((lateErr as { kind?: string }).kind, 'tx')
+		assert.equal(queries.length, before, 'the in-commit call must not reach the driver')
+	} finally {
+		releaseCommit()
+	}
+	const r = await run
+	assert.equal(r.ok, true)
+})
+
 // --- meta tests helper --------------------------------------------------------------------
 
-function captureDb(rowsFor: (statement: string) => Record<string, unknown>[]): { db: DbConnectionType; statements: string[] } {
+function captureDb(rowsFor: (statement: string) => Record<string, unknown>[]): {
+	db: DbConnectionType
+	statements: string[]
+	calls: Array<{ statement: string; params: unknown[] }>
+} {
 	const statements: string[] = []
+	const calls: Array<{ statement: string; params: unknown[] }> = []
 	const db = {
-		exec: async (statement: string): Promise<TResult<Array<{ schema: never[]; rows: Record<string, unknown>[] }>, TDbError>> => {
+		exec: async (statement: string, params?: unknown[]): Promise<TResult<Array<{ schema: never[]; rows: Record<string, unknown>[] }>, TDbError>> => {
 			statements.push(statement)
+			calls.push({ statement, params: params ?? [] })
 			return { ok: true, result: [{ schema: [], rows: rowsFor(statement) }] }
 		},
 	} as unknown as DbConnectionType
-	return { db, statements }
+	return { db, statements, calls }
 }
 
-// --- 12. listConstraints filters to the requested type ------------------------------------
+// --- 13. listConstraints filters to the requested type ------------------------------------
 
 test('meta: listConstraints returns only the requested type (pg)', async () => {
 	const pg = captureDb((statement) => {
@@ -316,7 +375,7 @@ test('meta: listConstraints returns only the requested type (pg)', async () => {
 	if (r.ok) assert.deepEqual(r.result.map((c) => c.name), ['pk_t'])
 })
 
-// --- 13. prototype members as unknown kinds -----------------------------------------------
+// --- 14. prototype members as unknown kinds -----------------------------------------------
 
 test('meta: an unknown kind named after a prototype member still answers through TResult', async () => {
 	for (const kind of ['constructor', 'toString', 'hasOwnProperty']) {
@@ -327,7 +386,7 @@ test('meta: an unknown kind named after a prototype member still answers through
 	}
 })
 
-// --- 14. describeTable restricts the head query to tables/views ----------------------------
+// --- 15. describeTable restricts the head query to tables/views ----------------------------
 
 test('meta: describeTable only accepts tables/views in its head query', async () => {
 	const pg = captureDb(() => [])
@@ -403,7 +462,11 @@ test('meta: fb listIndexes resolves the table name by exact match before the UPP
 	const r = await fbCatalog.listIndexes(fb.db, { schema: null, table: 'Foo' })
 	assert.equal(r.ok, true)
 	if (r.ok) assert.equal(r.result.length, 1)
-	// The index query must use the resolved exact name, never a case-insensitive match.
-	assert.ok(fb.statements.some((s) => s.includes('WHERE idx.RDB$RELATION_NAME = :table')), 'the index query must filter by the resolved exact name')
-	assert.ok(!fb.statements.some((s) => s.includes('UPPER(idx.RDB$RELATION_NAME)')), 'no UPPER() may remain in the index query')
+	// The index query must bind the resolved exact name, never a case-insensitive match.
+	const indexCall = fb.calls.find((c) => c.statement.includes('WHERE idx.RDB$RELATION_NAME = :table'))
+	assert.ok(indexCall, 'the index query must be issued')
+	const tableParam = (indexCall!.params as Array<{ name: string; value: unknown }>).find((p) => p.name === 'table')
+	assert.equal(tableParam?.value, 'Foo', 'the index query must bind the resolved exact name')
+	// The case-insensitive fallback resolution must not run once the exact match hit.
+	assert.ok(!fb.statements.some((s) => s.includes('UPPER(')), 'no UPPER() fallback may run after an exact match')
 })

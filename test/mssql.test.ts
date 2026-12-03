@@ -58,11 +58,10 @@ test('mssql: mssqlType throws on an unknown type name', () => {
 	assert.throws(() => mssqlType('NoSuchType'), /unknown param type: NoSuchType/)
 })
 
-test('mssql: a typed param passes the type as the second input argument', () => {
+test('mssql: a typed param passes the type as the second input argument', (t) => {
 	const calls: [string, unknown, unknown][] = []
-	const request = {
-		input(name: string, a?: unknown, b?: unknown): void { calls.push([name, a, b]) },
-	} as any
+	const request = new sql.Request()
+	t.mock.method(request, 'input', (name: string, a?: unknown, b?: unknown): void => { calls.push([name, a, b]) })
 	mssqlInput(request, { name: 'ts', value: new Date(), type: 'DateTime2' })
 	mssqlInput(request, { name: 's', value: 'hello' })
 	assert.equal(calls.length, 2)
@@ -77,7 +76,7 @@ test('mssql: a typed param passes the type as the second input argument', () => 
 // review2 §3 (group A): out/inout binds are Oracle-only; the other adapters reject the
 // direction rather than silently binding an undefined value and inserting NULL.
 test('mssql: an out param is rejected', () => {
-	const request = { input(): void {} } as any
+	const request = new sql.Request()
 	assert.throws(
 		() => mssqlInput(request, { name: 'x', value: 1, type: 'Int', direction: 'out' }),
 		/mssql: out parameters are not supported/,
@@ -89,10 +88,17 @@ test('mssql: an out param is rejected', () => {
 // serializes concurrent connect() calls on an internal stack, so there is no create race
 // here (unlike the ora pool). This pins the adapter's own behaviour: one pool, and
 // connect() is tried again after a rejection.
-test('mssql: pool() keeps one ConnectionPool and reconnects after a failed connect', async () => {
+test('mssql: a failed connect reconnects on the same pool (public execStream)', async () => {
 	const orig = sql.ConnectionPool
 	let created = 0
 	let connects = 0
+	class FakeRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		query(): void {
+			setImmediate(() => { this.emit('done', { rowsAffected: [] }) })
+		}
+	}
 	class FakePool {
 		constructor() { created += 1 }
 		on() { /* swallow the pool-level error re-emit */ }
@@ -100,16 +106,26 @@ test('mssql: pool() keeps one ConnectionPool and reconnects after a failed conne
 			connects += 1
 			return connects === 1 ? Promise.reject(new Error('login failed')) : Promise.resolve(this)
 		}
+		request() { return new FakeRequest() }
 		close() { return Promise.resolve() }
 	}
 	try {
 		;(sql as any).ConnectionPool = FakePool
 		const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
-		await assert.rejects(() => (adapter as any).pool(), /login failed/)
-		const pool = await (adapter as any).pool()
-		assert.ok(pool instanceof FakePool)
-		assert.equal(created, 1)
-		assert.equal(connects, 2)
+		const first: { kind: string; error?: { message?: string } }[] = []
+		await adapter.execStream('SELECT 1 AS x', [], (e) => first.push(e))
+		assert.equal(first.length, 1, 'a failed connect ends with exactly one finish')
+		assert.equal(first[0]!.kind, 'finish')
+		assert.match(first[0]!.error?.message ?? '', /login failed/)
+
+		// The second call must reuse the same pool (created stays 1) and reconnect on it.
+		const second: { kind: string; error?: { message?: string } }[] = []
+		await adapter.execStream('SELECT 1 AS x', [], (e) => second.push(e))
+		assert.equal(second[second.length - 1]!.kind, 'finish')
+		assert.equal(second[second.length - 1]!.error, undefined, 'the retried connect succeeds')
+
+		assert.equal(created, 1, 'one ConnectionPool across both calls')
+		assert.equal(connects, 2, 'connect() is tried again after the rejection')
 	} finally {
 		;(sql as any).ConnectionPool = orig
 	}
@@ -293,6 +309,20 @@ test('mssql: param not found fails before connecting', async () => {
 	assert.match(events[0]!.error?.message ?? '', /param not found: missing/)
 })
 
+// An unknown param type must fail before connecting, exactly like a missing param: the
+// streaming path validates types up front, so the failure never holds a pool slot.
+test('mssql: an unknown param type fails before connecting (streaming)', async () => {
+	let connected = 0
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
+	const events: { kind: string; error?: { message?: string } }[] = []
+	await adapter.execStream('SELECT :v AS v', [{ name: 'v', value: 1, type: 'NoSuchType' }], (e) => events.push(e))
+	assert.equal(connected, 0, 'connect must not be attempted for an unknown type')
+	assert.equal(events.length, 1)
+	assert.equal(events[0]!.kind, 'finish')
+	assert.match(events[0]!.error?.message ?? '', /unknown param type: NoSuchType/)
+})
+
 // SQL Server nests block comments; a :name inside an outer comment must not be read as a
 // parameter (which would otherwise fail with "param not found" before ever connecting).
 test('mssql: a :name inside a nested block comment is not a placeholder', async () => {
@@ -300,8 +330,10 @@ test('mssql: a :name inside a nested block comment is not a placeholder', async 
 	let connected = 0
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
 	const events: { kind: string; error?: { message?: string } }[] = []
-	// :ghost sits inside an outer block comment (nesting included); only :x is a real param.
-	await adapter.execStream('SELECT :x AS a /* outer /* inner :ghost */ */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e))
+	// :ghost sits between the inner comment's close and the outer comment's close, so only
+	// a nesting-aware scanner skips it; a flat scanner would stop at the first */ and read
+	// :ghost as a real param. Only :x is a real param.
+	await adapter.execStream('SELECT :x AS a /* outer /* inner */ :ghost */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e))
 	assert.equal(connected, 1) // reached connect -> buildMssqlQuery did not reject :ghost
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
@@ -322,18 +354,49 @@ test('mssql: an out param fails before connecting', async () => {
 
 // review4 §2.2: execStream with an already-aborted signal used to `return` silently after
 // connect(), breaking the adapter's contract that every call ends with one finish. A
-// direct adapter call must still emit exactly one aborted finish, not zero events.
-test('mssql: execStream with an already-aborted signal emits one aborted finish', async () => {
+// direct adapter call must still emit exactly one aborted finish, and it must do so
+// WITHOUT even starting connect().
+test('mssql: execStream with an already-aborted signal emits one aborted finish without connecting', async () => {
+	let connected = 0
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
-	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => ({}) }) }
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; return { request: () => ({}) } } }
 	const controller = new AbortController()
 	controller.abort(new Error('cancelled'))
 	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
 	await adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e), controller.signal)
+	assert.equal(connected, 0, 'an already-aborted call must not even start connecting')
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
 	assert.equal(events[0]!.error?.kind, 'aborted')
 	assert.equal(events[0]!.error?.message, 'cancelled')
+})
+
+// review4 §2.2 (mid-connect): an abort that fires while connect() is still in flight must
+// also end the call with one aborted finish, without waiting for connect() to resolve.
+test('mssql: abort during an in-progress connect emits an aborted finish without waiting', async () => {
+	let releaseConnect!: () => void
+	const gate = new Promise<void>((resolve) => { releaseConnect = resolve })
+	let connected = 0
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = {
+		connect: async () => { connected += 1; await gate; return { request: () => ({}) } },
+	}
+	const controller = new AbortController()
+	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+	const run = adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e), controller.signal)
+
+	// Let connect() enter, then abort while it is still blocked.
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	controller.abort(new Error('cancelled'))
+	await run // must settle on abort, not wait for the blocked connect
+
+	assert.equal(connected, 1, 'connect() was started before the abort')
+	assert.equal(events.length, 1)
+	assert.equal(events[0]!.kind, 'finish')
+	assert.equal(events[0]!.error?.kind, 'aborted')
+	assert.equal(events[0]!.error?.message, 'cancelled')
+
+	releaseConnect() // unblock the connect so nothing dangles
 })
 
 // review3 §4 (MSSQL): onAbort hard-closes the borrowed tedious connection via
@@ -355,14 +418,30 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 
 	for (let round = 0; round < 12; round++) {
 		const controller = new AbortController()
-		let torn = false
+		let abortedOnRow = false
+		const events: { kind: string; error?: { kind?: string } }[] = []
 		const run = adapter.execStream(q, [], (e) => {
-			if (e.kind === 'row' && !torn) {
-				torn = true
+			events.push(e)
+			if (e.kind === 'row' && !abortedOnRow) {
+				abortedOnRow = true
 				controller.abort()
 			}
 		}, controller.signal)
-		await run
+
+		// Bound the stream itself, not just the borrowed() poll below: a stream that never
+		// settles must fail the round instead of hanging the suite.
+		const timeout = new Promise<never>((_, reject) => {
+			const timer = setTimeout(() => reject(new Error(`round ${round}: execStream did not finish in time`)), 30_000)
+			timer.unref()
+		})
+		await Promise.race([run, timeout])
+
+		// The first row must actually have triggered the abort (not just a slot that
+		// happened to be free), and the stream must end with exactly one aborted finish.
+		assert.equal(abortedOnRow, true, `round ${round}: the first row must trigger the abort`)
+		const finishes = events.filter((e) => e.kind === 'finish')
+		assert.equal(finishes.length, 1, `round ${round}: exactly one finish must be emitted`)
+		assert.equal(finishes[0]!.error?.kind, 'aborted', `round ${round}: the finish must report the abort`)
 
 		// The borrowed slot must be released back (then destroyed by validation) rather than
 		// held forever. Poll so the rounds do not pile up and deadlock each other.

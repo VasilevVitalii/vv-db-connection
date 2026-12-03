@@ -29,7 +29,12 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 	})
 
 	const adapter = new MssqlAdapter(conn)
-	const r = await adapter.execTxDynamic(async () => { throw new Error('body must not run') }, 50)
+	// The callback must not run at all: the deadline fires while connect() hangs, and the
+	// body is only invoked after connect resolves — by then the signal is aborted and the
+	// pool is torn down without entering the body. Recording entry (not just throwing)
+	// proves it: a throw after the race settled would not change the result.
+	let bodyRan = false
+	const r = await adapter.execTxDynamic(async () => { bodyRan = true; throw new Error('body must not run') }, 50)
 
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'timeout')
@@ -40,6 +45,7 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 	await new Promise((resolve) => setImmediate(resolve))
 
 	assert.equal(closed, 1)
+	assert.equal(bodyRan, false, 'the callback must not run once the deadline settled the call')
 })
 
 // Regression guard for review2 §2 "тело транзакции после таймаута": a graceful
@@ -105,11 +111,15 @@ test('execTxDynamic turns a sync param throw from exec into a query error', asyn
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
 
 	const adapter = new MssqlAdapter(conn)
+	let rejected = false
 	const r = await adapter.execTxDynamic(async (exec) => {
-		// ':missing' is not in params, so buildMssqlQuery throws synchronously.
-		await exec('SELECT :missing AS x', [])
+		// ':missing' is not in params, so buildMssqlQuery throws synchronously. exec()
+		// must not throw synchronously: .catch() would never run on a sync throw. Record
+		// that the rejection path was taken, then rethrow to keep the 'query' kind check.
+		await exec('SELECT :missing AS x', []).catch((err) => { rejected = true; throw err })
 	})
 
+	assert.equal(rejected, true, 'exec() must reject (not throw sync) so .catch() runs')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'query')
 })
@@ -191,11 +201,13 @@ test('execTxDynamic tx rowsAffected stays unset for a SELECT-only batch', async 
 	})
 
 	const adapter = new MssqlAdapter(conn)
-	let affected: number | undefined
-	await adapter.execTxDynamic(async (exec) => {
-		affected = (await exec('SELECT 1; SELECT 2', [])).rowsAffected
+	// Return the count as the transaction result: a closure variable starts undefined, so
+	// it would not catch a transaction that failed before the callback even ran.
+	const r = await adapter.execTxDynamic(async (exec) => {
+		return (await exec('SELECT 1; SELECT 2', [])).rowsAffected
 	})
-	assert.equal(affected, undefined)
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, undefined)
 })
 
 // review6 1.2 (companion): a batch that also ran DML reports total minus the SELECT rows,
@@ -225,11 +237,11 @@ test('execTxDynamic tx rowsAffected reports 0 for a DML that touched no rows', a
 	})
 
 	const adapter = new MssqlAdapter(conn)
-	let affected: number | undefined
-	await adapter.execTxDynamic(async (exec) => {
-		affected = (await exec('UPDATE t SET x = 1; SELECT 1', [])).rowsAffected
+	const r = await adapter.execTxDynamic(async (exec) => {
+		return (await exec('UPDATE t SET x = 1; SELECT 1', [])).rowsAffected
 	})
-	assert.equal(affected, 0)
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, 0)
 })
 
 // review13 2.2: under SET NOCOUNT ON a SELECT emits no rowsaffected, so the following
@@ -262,11 +274,11 @@ test('execTxDynamic tx rowsAffected survives a NOCOUNT-suppressed SELECT', async
 	})
 
 	const adapter = new MssqlAdapter(conn)
-	let affected: number | undefined
-	await adapter.execTxDynamic(async (exec) => {
-		affected = (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
+	const r = await adapter.execTxDynamic(async (exec) => {
+		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
 	})
-	assert.equal(affected, 3)
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, 3)
 })
 
 // review4 §3.2: execTxDynamic<T> returns the callback's resolved value as the result, so
@@ -360,10 +372,15 @@ test('execTxDynamic rejects via fallback when done never follows the stream erro
 		return handle
 	})
 
+	// The watchdog is armed at send and re-armed on 'error'; firing it before the error
+	// event is emitted would test a silent-from-start statement, not "done never follows
+	// the error". Signal the mock's error emit and only fire the watchdog after it.
+	let errorEmitted!: () => void
+	const errorP = new Promise<void>((resolve) => { errorEmitted = resolve })
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
 		// The statement fails and the driver never emits 'done' (it never releases the
 		// connection), leaving the transaction borrowed forever without the fallback.
-		setImmediate(() => { this.emit('error', new Error('boom')) })
+		setImmediate(() => { this.emit('error', new Error('boom')); errorEmitted() })
 		return new Promise(() => {}) // never settles
 	})
 
@@ -377,6 +394,7 @@ test('execTxDynamic rejects via fallback when done never follows the stream erro
 		await new Promise((resolve) => setImmediate(resolve))
 	}
 	assert.ok(fallbackFn, 'the fallback timer must be armed at statement send')
+	await errorP // wait until the error was emitted (and the watchdog re-armed on it)
 	fallbackFn() // fire the fallback
 	const r = await p
 
@@ -413,8 +431,10 @@ test('execTxDynamic watchdog window follows the transaction deadline, not a fixe
 	})
 
 	const adapter = new MssqlAdapter(conn)
-	// Intentionally not awaited: the transaction hangs on a statement that never 'done's.
-	void adapter.execTxDynamic(async (exec) => { await exec('SELECT 1', []) }, 5000)
+	// The transaction hangs on a statement that never 'done's, so keep the promise and
+	// abort it after the delay check to settle it before restoring the mocks.
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => { await exec('SELECT 1', []) }, 5000, controller.signal)
 
 	// The deadline timer (armed by withTxTimeout) and then the watchdog both go through
 	// setTimeout; wait until the watchdog is armed.
@@ -427,6 +447,11 @@ test('execTxDynamic watchdog window follows the transaction deadline, not a fixe
 	// timer (the watchdog) specifically — a bare includes() would pass on the deadline
 	// alone even if the watchdog window were wrong.
 	assert.equal(delays[1], 5000, 'the watchdog window must be the transaction deadline (5000ms)')
+
+	// Settle the hanging transaction and await it before restoring the mocks.
+	controller.abort(new Error('cancel'))
+	const r = await p
+	assert.equal(r.ok, false)
 
 	setT.mock.restore()
 })
@@ -447,19 +472,27 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 
-	let setTimeoutCalls = 0
+	// Track every arm and clear as distinct handles: re-arming on each liveness event
+	// must replace (clear) the previous timer, and 'done' must clear the last one so no
+	// timer outlives the exec.
+	const armed: unknown[] = []
+	const cleared: unknown[] = []
 	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
-		setTimeoutCalls += 1
-		return { fn }
+		const handle = { fn }
+		armed.push(handle)
+		return handle
 	})
+	const clearT = t.mock.method(globalThis, 'clearTimeout', (h: unknown) => { cleared.push(h) })
 
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
 		return new Promise((resolve) => {
 			setImmediate(() => {
-				// A statement-level failure, then the batch keeps streaming and 'done' arrives.
+				// A statement-level failure, then the batch keeps streaming (recordset, row,
+				// rowsaffected) and 'done' arrives: each liveness event re-arms the watchdog.
 				this.emit('error', new Error('constraint violated'))
 				this.emit('recordset', {})
 				this.emit('row', { v: 1 })
+				this.emit('rowsaffected', 1) // the SELECT's own count — dropped by the tracker
 				this.emit('done', {})
 				resolve({})
 			})
@@ -476,9 +509,14 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'query')
 	assert.equal(destroyed, 0, 'the watchdog must not fire while the batch keeps emitting liveness events')
-	assert.ok(setTimeoutCalls >= 3, `the watchdog must re-arm on each liveness event; got ${setTimeoutCalls} arms`)
+	// Arm at send + re-arm on error, recordset, row and rowsaffected = 5 arms. Each
+	// re-arm clears the previous handle, and 'done' clears the last: cleared must mirror
+	// armed exactly (no active timer remains).
+	assert.equal(armed.length, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armed.length}`)
+	assert.deepEqual(cleared, armed, 'each re-arm must clear the previous timer and done must clear the last')
 
 	setT.mock.restore()
+	clearT.mock.restore()
 })
 
 // review16 2.2: after the watchdog tears the socket down, the rollback in the catch must
@@ -503,8 +541,12 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 		return { fn }
 	})
 
+	// Firing the watchdog before the error is emitted would test a silent-from-start
+	// statement, not "done never follows the error" — wait for the error emit first.
+	let errorEmitted!: () => void
+	const errorP = new Promise<void>((resolve) => { errorEmitted = resolve })
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
-		setImmediate(() => { this.emit('error', new Error('boom')) })
+		setImmediate(() => { this.emit('error', new Error('boom')); errorEmitted() })
 		return new Promise(() => {}) // never emits 'done' — the watchdog fires
 	})
 
@@ -516,6 +558,7 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 		await new Promise((resolve) => setImmediate(resolve))
 	}
 	assert.ok(watchdogFn, 'the watchdog must be armed at statement send')
+	await errorP // wait until the error was emitted (and the watchdog re-armed on it)
 	watchdogFn() // fire the watchdog
 
 	const r = await p
@@ -523,6 +566,61 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 	if (!r.ok) assert.equal(r.error.kind, 'query')
 	assert.equal(destroyed, 1, 'the watchdog must rip the socket')
 	assert.equal(rollbacks, 0, 'rollback must be skipped on a socket the watchdog already tore down')
+
+	setT.mock.restore()
+})
+
+// review16 2.3: when the callback swallows the watchdog error and returns normally, the
+// transaction must still surface the original watchdog error (not commit on a dead
+// socket), and a subsequent exec() inside the callback must reject with that error
+// without touching the driver again.
+test('execTxDynamic surfaces the watchdog error when the callback swallows it', async (t) => {
+	let destroyed = 0
+	let commits = 0
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = {
+			socket: { destroy: () => { destroyed += 1 } },
+		}
+		return Promise.resolve()
+	})
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.resolve() })
+
+	let watchdogFn!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
+		watchdogFn = fn
+		return { fn }
+	})
+
+	let queryCalls = 0
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+		queryCalls += 1
+		return new Promise(() => {}) // never emits 'done' — the watchdog fires
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async (exec) => {
+		try { await exec('SELECT 1', []) } catch {}
+		// A second exec after the watchdog tore the socket down must reject with the
+		// same error without running a statement on the dead connection.
+		try { await exec('SELECT 2', []) } catch {}
+		return 'recovered'
+	})
+
+	for (let i = 0; i < 100 && !watchdogFn; i++) {
+		await new Promise((resolve) => setImmediate(resolve))
+	}
+	assert.ok(watchdogFn, 'the watchdog must be armed at statement send')
+	watchdogFn() // fire the watchdog: the first exec rejects, the callback swallows it
+
+	const r = await p
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'query')
+	assert.equal(destroyed, 1, 'the watchdog must rip the socket')
+	assert.equal(commits, 0, 'the transaction must not commit after the watchdog tore the socket down')
+	assert.equal(queryCalls, 1, 'the second exec must reject before reaching the driver')
 
 	setT.mock.restore()
 })
