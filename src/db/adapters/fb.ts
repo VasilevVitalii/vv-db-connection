@@ -7,7 +7,7 @@ import type Transaction from 'node-firebird/lib/wire/transaction'
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskBlockComments, skipMaskedComment, lineCommentEnd } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, skipMaskedComment, lineCommentEnd, SQL_ATOM_FB } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
@@ -99,6 +99,30 @@ function fbSchema(output: FbColMeta[]): TDbCol[] {
 }
 
 
+// Firebird's alternative string literal q'...' (the same syntax Oracle uses): q'{...}',
+// q'[...]', q'(...)' or q'<...>' close on the matching bracket, and q'X...X' closes on the
+// same single delimiter X. The closer of a paired form is the bracket immediately followed
+// by the quote, so the bracket alone may appear inside the text (q'{a}b' is "a}b").
+// Returns the index just past the closing quote, or -1 when no q-quote starts at i.
+function qQuoteEnd(sql: string, i: number): number {
+	const q = sql[i]
+	if ((q !== 'q' && q !== 'Q') || sql[i + 1] !== "'" || /[\w$]/.test(sql[i - 1] ?? '')) return -1
+	const open = sql[i + 2]
+	if (open === undefined) return -1
+	let close: string
+	if (open === '[') close = ']'
+	else if (open === '{') close = '}'
+	else if (open === '(') close = ')'
+	else if (open === '<') close = '>'
+	else close = open // single delimiter: the same character closes, followed by the quote
+	let j = i + 3
+	while (j < sql.length) {
+		if (sql[j] === close && sql[j + 1] === "'") return j + 2
+		j++
+	}
+	return sql.length // unterminated: swallow the rest so nothing after it is misparsed
+}
+
 // Skips one SQL atom starting at index i - a string literal, quoted identifier, line
 // comment or block comment - and returns the index just past it, or -1 when no atom starts
 // at i. Firebird (and SQL Server) nest block comments, so a flat `/*...*/` stop at the
@@ -106,6 +130,8 @@ function fbSchema(output: FbColMeta[]): TDbCol[] {
 // branch here balances /* against */ instead.
 function skipSqlAtom(sql: string, i: number): number {
 	const c = sql[i]
+	const q = qQuoteEnd(sql, i)
+	if (q >= 0) return q
 	if (c === "'") {
 		i++
 		while (i < sql.length) {
@@ -216,7 +242,7 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 		if (found.direction !== undefined && found.direction !== 'in') throw new Error(`fb: ${found.direction} parameters are not supported`)
 		values.push(found.value)
 		return '?'
-	}, bodyAt < 0 ? undefined : bodyAt))
+	}, bodyAt < 0 ? undefined : bodyAt, SQL_ATOM_FB))
 	return { sql, values }
 }
 
@@ -472,6 +498,12 @@ export class FbAdapter implements IDbAdapterInternal {
 			})
 			tx = transaction
 			const statement = await transaction.newStatementAsync(sql)
+			let released = false
+			const releaseOnce = async (): Promise<void> => {
+				if (released) return
+				released = true
+				await statement.releaseAsync()
+			}
 			try {
 				const output = statement.output ?? []
 				const hasOutput = output.length > 0
@@ -481,9 +513,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				if (signal?.aborted) throw abortError(signal.reason)
 				const ret = (await statement.executeAsync(transaction, values, { asObject: true })) as { data?: unknown[] } | undefined
 				if (hasOutput) {
-					// EXECUTE PROCEDURE with RETURNS delivers its single row on execute;
-					// a cursor (SELECT/WITH) streams the rows one fetch at a time.
-					if (statement.type === Const.isc_info_sql_stmt_exec_procedure && ret?.data && ret.data.length > 0) {
+					// A statement that returns rows directly on execute - EXECUTE PROCEDURE
+					// with RETURNS, or INSERT ... RETURNING - delivers them in the execute
+					// reply; only a cursor (SELECT/WITH) streams one fetch at a time. Reading
+					// ret.data only for exec_procedure dropped the INSERT ... RETURNING row and
+					// then fetched a cursor that was never opened.
+					if (ret?.data && ret.data.length > 0) {
 						await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, ret, (err?: unknown) => (err ? reject(err) : resolve())))
 						for (const row of ret.data) callback({ kind: 'row', row: row as Record<string, unknown> })
 					} else {
@@ -513,9 +548,9 @@ export class FbAdapter implements IDbAdapterInternal {
 						callback({ kind: 'rowsAffected', count: counts.insertCount + counts.updateCount + counts.deleteCount })
 					}
 				}
-				await statement.releaseAsync()
+				await releaseOnce()
 			} catch (err) {
-				try { await statement.releaseAsync() } catch { /* connection is gone; nothing left to release */ }
+				try { await releaseOnce() } catch { /* connection is gone; nothing left to release */ }
 				throw err
 			}
 			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
@@ -529,6 +564,9 @@ export class FbAdapter implements IDbAdapterInternal {
 			// enough (the awaited operations above may have completed successfully).
 			if (signal?.aborted) throw abortError(signal.reason)
 			callback({ kind: 'committing' })
+			// The committing handler may itself abort synchronously (dropping the socket via
+			// onAbort); re-check before issuing COMMIT on a connection that is already gone.
+			if (signal?.aborted) throw abortError(signal.reason)
 			try {
 				await transaction.commitAsync()
 			} catch (err) {
@@ -572,6 +610,10 @@ export class FbAdapter implements IDbAdapterInternal {
 			// an aborted signal. Drop the socket here instead of leaking it.
 			if (signal.aborted) {
 				unwatch()
+				// The finally below never runs on this early return: the listener was
+				// registered after the event fired, so { once: true } will never remove it.
+				// Drop it explicitly and rip the socket.
+				signal.removeEventListener('abort', teardown)
 				teardown()
 				return { ok: false, error: abortError(signal.reason) }
 			}
@@ -653,10 +695,13 @@ export class FbAdapter implements IDbAdapterInternal {
 						transaction.commit((err: Error | null) => { if (err) reject(err); else resolve() })
 					})
 				} catch (err) {
-					// connLost already dropped the socket: rollback would hang on the dead
-					// socket (the driver never answers it), the same class as mssql tornDown.
-					if (!signal.aborted && !connLost) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
-					return { ok: false, error: toDbError(err, 'tx') }
+					// A COMMIT that was already sent has an unknown outcome: the server may
+					// have applied the changes and only the reply was lost. Rolling back on the
+					// same connection could hang (the server is in an unknown state) and is
+					// just as ambiguous as the commit itself - report the same non-retryable
+					// COMMIT_ABORTED as the streaming path; the finally below drops the socket.
+					const detail = err instanceof Error ? err.message : String(err)
+					return { ok: false, error: { message: `fb: COMMIT outcome unknown (${detail})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				return { ok: true, result }
 			} catch (err) {

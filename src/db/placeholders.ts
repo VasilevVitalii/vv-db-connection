@@ -38,12 +38,12 @@ const PG_ESCAPE_STRING = /(?<![\p{L}\p{N}_$])[Ee]'(?:[^'\\]|\\[\s\S]|'')*'/u
 const PG_DOLLAR_QUOTE = /(?<![\p{L}\p{N}_$])\$(?<tag>[\p{L}_][\p{L}\p{N}_]*)?\$[\s\S]*?\$\k<tag>\$/u
 export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QUOTE.source}|${SQL_ATOM.source}`, 'u')
 
-// Oracle's alternative quoting: q'[text]' for any bracket, or q'XtextX' for any other
-// single-byte delimiter X (the closer is the matching bracket, or X again). The whole
-// thing is one string literal - an apostrophe inside it does not end it, and a :name
-// inside it is plain text, not a placeholder. The leading q/Q is matched without regard
-// to case (Oracle accepts q', Q', nq', NQ', ... - an optional leading n/N marks a
-// national-character literal).
+// Oracle's and Firebird's alternative quoting: q'[text]' for any bracket, or q'XtextX'
+// for any other single-byte delimiter X (the closer is the matching bracket, or X again).
+// The whole thing is one string literal - an apostrophe inside it does not end it, and a
+// :name inside it is plain text, not a placeholder. The leading q/Q is matched without
+// regard to case (Oracle accepts q', Q', nq', NQ', ... - an optional leading n/N marks a
+// national-character literal; Firebird has no n/N prefix but shares the q/Q syntax).
 // A paired delimiter closes only at the FULL closing sequence (matching bracket + '), so
 // the bracket itself may appear inside the text - q'{a}b :x}' is text "a}b :x". The
 // tempered dot stops at the first "<bracket>'" instead of the first bare bracket, which a
@@ -51,9 +51,12 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 // otherwise fall through to the generic branch and be misparsed). The bracket forms are
 // listed first so a delimiter like [ never falls through to the generic branch, and the
 // generic delimiter is a named group (?<q>.) so its backreference \k<q> cannot be knocked
-// loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA).
-const ORA_Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
-export const SQL_ATOM_ORA = new RegExp(`${ORA_Q_QUOTE.source}|${SQL_ATOM.source}`)
+// loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA / SQL_ATOM_FB).
+const Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
+export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE.source}|${SQL_ATOM.source}`)
+// Firebird shares the alternative-quoting syntax with Oracle (minus the n/N prefix), so
+// the atom is the same; a distinct name keeps the firebird adapter honest about using it.
+export const SQL_ATOM_FB = new RegExp(`${Q_QUOTE.source}|${SQL_ATOM.source}`)
 
 // pg identifiers (and dollar-quote tags) may contain non-ASCII letters/digits; JS `\w` is
 // ASCII-only, so an identifier-char test must also accept any Unicode letter/digit. `$` is
