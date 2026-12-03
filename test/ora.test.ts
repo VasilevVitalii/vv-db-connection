@@ -105,19 +105,29 @@ test('ora: an INOUT parameter keeps its input and returns the updated value', { 
 // trigger must actually fire.
 test('ora: CREATE TRIGGER with :new/:old correlation names runs', { skip }, async () => {
 	const db = new DbConnection(conn!)
+	// Unique table and trigger names per run: a leftover object from an aborted run can
+	// neither fail the CREATE (already exists) nor - for CREATE OR REPLACE TRIGGER -
+	// overwrite a foreign trigger; only objects this test actually created are dropped.
+	const suffix = Date.now().toString(36)
+	const table = `vv_ra_trg_${suffix}`
+	const trig = `vv_trg_${suffix}`
+	let createdTable = false
+	let createdTrig = false
 	try {
-		const created = await db.exec('CREATE TABLE vv_ra_trg (id NUMBER, name VARCHAR2(20))', [])
+		const created = await db.exec(`CREATE TABLE ${table} (id NUMBER, name VARCHAR2(20))`, [])
+		createdTable = created.ok
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		const trig = await db.exec('CREATE OR REPLACE TRIGGER vv_ra_trg BEFORE INSERT ON vv_ra_trg FOR EACH ROW BEGIN :new.name := UPPER(:new.name); END;', [])
-		assert.equal(trig.ok, true, trig.ok ? '' : trig.error.message)
-		const ins = await db.exec('INSERT INTO vv_ra_trg (id, name) VALUES (1, :name)', [{ name: 'name', value: 'lower' }])
+		const trigRes = await db.exec(`CREATE OR REPLACE TRIGGER ${trig} BEFORE INSERT ON ${table} FOR EACH ROW BEGIN :new.name := UPPER(:new.name); END;`, [])
+		createdTrig = trigRes.ok
+		assert.equal(trigRes.ok, true, trigRes.ok ? '' : trigRes.error.message)
+		const ins = await db.exec(`INSERT INTO ${table} (id, name) VALUES (1, :name)`, [{ name: 'name', value: 'lower' }])
 		assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
-		const sel = await db.exec('SELECT name FROM vv_ra_trg WHERE id = 1', [])
+		const sel = await db.exec(`SELECT name FROM ${table} WHERE id = 1`, [])
 		assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 		if (sel.ok) assert.equal(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0], 'LOWER')
 	} finally {
-		await db.exec('DROP TABLE vv_ra_trg', [])
-		await db.exec('DROP TRIGGER vv_ra_trg', [])
+		if (createdTrig) await db.exec(`DROP TRIGGER ${trig}`, [])
+		if (createdTable) await db.exec(`DROP TABLE ${table}`, [])
 		await db.close()
 	}
 })
@@ -153,6 +163,35 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	await run
 
 	assert.equal(closed, 1, 'the connection must be returned to the pool')
+})
+
+// review finding #8: the wait for break() itself must be bounded. A break() that never
+// lands used to hang release before the bounded waits for the stream/DML, so a stuck
+// statement could never be released and repeated cancels exhausted the pool. The wait is
+// now bounded, and a timed-out break() drops the session instead of pooling a busy one.
+test('ora: a hung break() drops the connection instead of hanging release', async (t) => {
+	let dropped = 0
+	let closed = 0
+	const fakeConn = {
+		break: () => new Promise<void>(() => {}), // never settles
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropped += 1 } else { closed += 1 }
+			return Promise.resolve()
+		},
+		execute: () => new Promise(() => {}), // a stuck DML: never settles
+		queryStream: () => { throw new Error('not a row query') },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const run = adapter.execStream('UPDATE t SET x = 1', [], () => {}, controller.signal)
+	await new Promise((resolve) => setImmediate(resolve)) // let execute() start (stuck)
+	controller.abort()
+	await run // the finally bounds the break() wait (~1s) then drops the session
+
+	assert.equal(dropped, 1, 'a break() that never lands must drop the session')
+	assert.equal(closed, 0, 'a busy session must not be returned to the pool')
 })
 
 // The same NJS-032 race on the transaction path: a mid-transaction abort tears the
@@ -282,7 +321,7 @@ test('ora: a rejected createPool is retried on the next call', async (t) => {
 		attempts += 1
 		if (attempts === 1) return Promise.reject(new Error('network down'))
 		return Promise.resolve({
-			getConnection: async () => ({ close: () => Promise.resolve(), execute: async () => ({ rowsAffected: 0, implicitResults: undefined, outBinds: undefined }) }),
+			getConnection: async () => ({ close: () => Promise.resolve(), commit: () => Promise.resolve(), execute: async () => ({ rowsAffected: 0, implicitResults: undefined, outBinds: undefined }) }),
 			close: async () => {},
 		})
 	})
@@ -511,6 +550,7 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
 		execute: async (_sql: string, _binds: unknown, opts: { resultSet?: boolean }) => {
 			executeOpts = opts
 			return {
@@ -541,6 +581,83 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 	assert.equal(closed, 2, 'every implicit ResultSet must be closed')
 })
 
+
+// review finding #6: the DML/PL-SQL path used to auto-commit inside execute(), so a read
+// that hung or failed after the commit left the caller with a retriable query/timeout
+// error while the changes were already durable - a retry applied them twice. The block now
+// runs without autoCommit and commits explicitly only after every result set is read.
+test('ora: DML commits only after its result sets are read', async (t) => {
+	let committed = 0
+	let rowsRead = false
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({
+			rowsAffected: undefined,
+			implicitResults: [
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => { rowsRead = true; return [{ A: 1 }] }, close: async () => {} },
+			],
+		}),
+		commit: () => { committed += 1; return Promise.resolve() },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+
+	assert.equal(rowsRead, true, 'the implicit rows must be read before the commit')
+	assert.equal(committed, 1, 'the block must be committed exactly once, after the read')
+	assert.equal(events[events.length - 1].kind, 'finish')
+	assert.equal(events[events.length - 1].error, undefined, 'a clean read+commit must finish without an error')
+})
+
+test('ora: a failed result read leaves the block uncommitted (retry-safe)', async (t) => {
+	let committed = 0
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({
+			rowsAffected: undefined,
+			implicitResults: [
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => { throw new Error('read failed') }, close: async () => {} },
+			],
+		}),
+		commit: () => { committed += 1; return Promise.resolve() },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+
+	assert.equal(committed, 0, 'a failed read must not commit - a retry is safe')
+	const finish = events[events.length - 1]
+	assert.equal(finish.kind, 'finish')
+	assert.equal(finish.error.kind, 'query', 'the read failure must surface as a retriable query error')
+})
+
+test('ora: a failed commit reports a tx error, not a retriable query error', async (t) => {
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: undefined }),
+		commit: () => Promise.reject(new Error('commit lost the network')),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e))
+
+	const finish = events[events.length - 1]
+	assert.equal(finish.kind, 'finish')
+	assert.equal(finish.error.kind, 'tx', 'a commit failure must be non-retriable (tx), not query')
+})
+
 // review8 §3: outParams fired after the implicit result sets, so exec() attached them to
 // the last implicit set instead of the block's own result, and the block's rowsAffected
 // was dropped. The block's own result must be emitted before the sets.
@@ -549,6 +666,7 @@ test('ora: outParams come before implicit result sets and keep the block rowsAff
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
 		execute: async () => ({
 			rowsAffected: 2,
 			implicitResults: [
@@ -687,6 +805,7 @@ test('ora: an abort while fetching implicit rows still closes the unread resultS
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
 		execute: async () => ({
 			resultSet: { close: async () => { resultSetClosed += 1 } },
 			rowsAffected: 0,
@@ -721,6 +840,7 @@ test('ora: a throw from the finish callback on a direct adapter still resolves',
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
 		execute: async () => ({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: undefined }),
 	}
 	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
@@ -815,6 +935,7 @@ test('ora: an abort while fetching implicit rows waits for the fetch before clos
 			return Promise.resolve()
 		},
 		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
 		execute: async () => ({
 			resultSet: undefined,
 			rowsAffected: 0,

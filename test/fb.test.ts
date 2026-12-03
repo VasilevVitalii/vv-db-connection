@@ -36,37 +36,46 @@ test('fb: an out param is rejected', async () => {
 // JS Number and silently rounds.
 test('fb: Buffer round-trips through a BLOB column', { skip }, async () => {
 	const db = new DbConnection(conn as TConnFb)
+	// A unique name per run so a leftover table from an aborted run can neither fail the
+	// CREATE (already exists) nor be dropped out from under another test; only a table
+	// this test actually created is dropped.
+	const table = `vv_ra_blob_${Date.now().toString(36)}`
+	let createdTable = false
 	try {
-		const created = await db.exec('CREATE TABLE vv_ra_blob (id INTEGER, data BLOB SUB_TYPE TEXT)', [])
+		const created = await db.exec(`CREATE TABLE ${table} (id INTEGER, data BLOB SUB_TYPE TEXT)`, [])
+		createdTable = created.ok
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		const ins = await db.exec('INSERT INTO vv_ra_blob (id, data) VALUES (1, :d)', [{ name: 'd', value: Buffer.from('hello blob') }])
+		const ins = await db.exec(`INSERT INTO ${table} (id, data) VALUES (1, :d)`, [{ name: 'd', value: Buffer.from('hello blob') }])
 		assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
-		const sel = await db.exec('SELECT data FROM vv_ra_blob WHERE id = 1', [])
+		const sel = await db.exec(`SELECT data FROM ${table} WHERE id = 1`, [])
 		assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 		if (!sel.ok) return
 		const row = sel.result[0]!.rows[0] as Record<string, unknown>
 		assert.equal(Object.values(row)[0], 'hello blob')
 	} finally {
-		await db.exec('DROP TABLE vv_ra_blob', [])
+		if (createdTable) await db.exec(`DROP TABLE ${table}`, [])
 		await db.close()
 	}
 })
 
 test('fb: bigint round-trips exactly with numericMode string', { skip }, async () => {
 	const db = new DbConnection({ ...(conn as TConnFb), numericMode: 'string' } as TConnFb)
+	const table = `vv_ra_big_${Date.now().toString(36)}`
+	let createdTable = false
 	try {
-		const created = await db.exec('CREATE TABLE vv_ra_big (id INTEGER, n BIGINT)', [])
+		const created = await db.exec(`CREATE TABLE ${table} (id INTEGER, n BIGINT)`, [])
+		createdTable = created.ok
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		const big = 9007199254740993n // 2^53 + 1, not exactly representable as a Number
-		const ins = await db.exec('INSERT INTO vv_ra_big (id, n) VALUES (1, :n)', [{ name: 'n', value: big }])
+		const ins = await db.exec(`INSERT INTO ${table} (id, n) VALUES (1, :n)`, [{ name: 'n', value: big }])
 		assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
-		const sel = await db.exec('SELECT n FROM vv_ra_big WHERE id = 1', [])
+		const sel = await db.exec(`SELECT n FROM ${table} WHERE id = 1`, [])
 		assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 		if (!sel.ok) return
 		const row = sel.result[0]!.rows[0] as Record<string, unknown>
 		assert.equal(Object.values(row)[0], '9007199254740993')
 	} finally {
-		await db.exec('DROP TABLE vv_ra_big', [])
+		if (createdTable) await db.exec(`DROP TABLE ${table}`, [])
 		await db.close()
 	}
 })

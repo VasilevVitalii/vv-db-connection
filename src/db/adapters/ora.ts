@@ -58,16 +58,18 @@ const ORA_CLOSE_WAIT_FALLBACK_MS = 1000
 
 // Await a promise that must settle before close() (an interrupted statement, a stream's
 // 'close', a DML/PL-SQL fetch), bounded by ORA_CLOSE_WAIT_FALLBACK_MS so a truly stuck
-// promise cannot hang connection release. The timer is cleared in a finally, on both
-// exits: a fast settle must not leave a 1s timer holding the event loop (short-lived
-// scripts and tests would exit ~1s late), and a rejecting promise must not leave it
-// either - the caller's own outcome (and its finally) would otherwise be pre-empted by a
-// dangling timer or by the rejection escaping from a cleanup block.
-async function boundedWait(p: Promise<unknown>): Promise<void> {
+// promise cannot hang connection release. Resolves true when the promise settled within
+// the bound, false when it timed out - callers use the false result to drop (rather than
+// pool) a connection whose break()/statement never landed. The timer is cleared in a
+// finally, on both exits: a fast settle must not leave a 1s timer holding the event loop
+// (short-lived scripts and tests would exit ~1s late), and a rejecting promise must not
+// leave it either - the caller's own outcome (and its finally) would otherwise be
+// pre-empted by a dangling timer or by the rejection escaping from a cleanup block.
+async function boundedWait(p: Promise<unknown>): Promise<boolean> {
 	let timer: ReturnType<typeof setTimeout> | undefined
-	const fallback = new Promise<void>((res) => { timer = setTimeout(res, ORA_CLOSE_WAIT_FALLBACK_MS) })
+	const fallback = new Promise<boolean>((res) => { timer = setTimeout(() => res(false), ORA_CLOSE_WAIT_FALLBACK_MS) })
 	try {
-		await Promise.race([p, fallback])
+		return await Promise.race([p.then(() => true), fallback])
 	} finally {
 		if (timer !== undefined) clearTimeout(timer)
 	}
@@ -345,14 +347,17 @@ export class OraAdapter implements IDbAdapter {
 				signal?.addEventListener('abort', onAbort)
 
 				// queryStream only runs a query that returns rows; DML and PL/SQL have to go
-				// through execute(), which commits right away - execStream is not a transaction.
+				// through execute(). execStream is not a transaction, but the block's work is
+				// committed explicitly (NOT autoCommit) only after its rows are read - see below.
 				if (!rowQuery) {
 					// resultSet:true makes res.implicitResults an array of ResultSets - one per
 					// DBMS_SQL.RETURN_RESULT - each carrying its own metadata; a plain DML is
 					// unaffected and still reports rowsAffected. The handler is remembered as
 					// dmlDone so the finally below can wait for its in-flight fetch before
-					// close() (see the finally comment).
-					dmlDone = conn.execute<Record<string, unknown>>(sql, binds, { autoCommit: true, outFormat: oracledb.OUT_FORMAT_OBJECT, resultSet: true })
+					// close() (see the finally comment). autoCommit is OFF: the block's changes
+					// are committed only after every result set is read, so a read that hangs
+					// or fails leaves nothing applied and a retry is safe (review finding #6).
+					dmlDone = conn.execute<Record<string, unknown>>(sql, binds, { autoCommit: false, outFormat: oracledb.OUT_FORMAT_OBJECT, resultSet: true })
 						.then(async (res) => {
 							try {
 								// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
@@ -395,6 +400,17 @@ export class OraAdapter implements IDbAdapter {
 									// result carrying the affected count and out-parameters.
 									emitOwn()
 								}
+								// All rows are read and emitted: make the block's work durable
+								// now. A commit failure is ambiguous (the server may already have
+								// applied it), so it is reported as a non-retriable tx error, not
+								// a retriable query error. On an abort the teardown already
+								// reported the outcome, so nothing more is emitted here.
+								try {
+									await conn.commit()
+								} catch (err) {
+									if (!done) finish(toDbError(err, 'tx'))
+									return
+								}
 								finish()
 							} finally {
 								// The primary cursor is closed on every path - success, abort
@@ -436,7 +452,15 @@ export class OraAdapter implements IDbAdapter {
 		} finally {
 			// Wait for the interrupt before closing, so close() does not race the in-flight
 			// statement and get NJS-032 (which would drop the connection out of the pool).
-			if (interrupt) { try { await interrupt } catch {} }
+			// The wait is bounded: a break() that never lands means the statement may still
+			// be running server-side, so the connection is dropped below rather than pooled
+			// (repeated cancels of a stuck statement would otherwise exhaust poolMax).
+			let interruptTimedOut = false
+			if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
+			if (interruptTimedOut) {
+				try { await conn.close({ drop: true }) } catch {}
+				return
+			}
 			// On abort/error the stream's 'close' fires after destroy/error; wait for it (bounded
 			// so a stuck stream cannot hang release) before close(), or the driver answers
 			// NJS-032 and the connection is dropped instead of pooled.
@@ -488,7 +512,14 @@ export class OraAdapter implements IDbAdapter {
 			// settling first (review17 2.3).
 			const inFlightExecs = new Set<Promise<unknown>>()
 			const release = async (): Promise<void> => {
-				if (interrupt) { try { await interrupt } catch {} }
+				let interruptTimedOut = false
+				if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
+				if (interruptTimedOut) {
+					// break() never landed: the statement may still run server-side, so drop
+					// the session rather than return a busy connection to the pool.
+					try { await conn.close({ drop: true }) } catch {}
+					return
+				}
 				if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
 				// close() blocks until the server-side cancel of the interrupted statement
 				// has fully landed, so the connection returns to the pool clean (a broken
