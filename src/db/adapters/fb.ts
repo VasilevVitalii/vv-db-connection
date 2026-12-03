@@ -641,6 +641,10 @@ export class FbAdapter implements IDbAdapterInternal {
 				tx = await new Promise<Firebird.Transaction>((resolve, reject) => {
 					db.transaction(Firebird.ISOLATION_READ_COMMITTED, (err, t) => { if (err) reject(err); else resolve(t) })
 				})
+				// transaction() may have resolved after the deadline fired mid-attach: teardown
+				// already dropped the socket. Re-check so the callback does not run side effects
+				// after the caller already holds 'aborted'.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				const transaction = tx
 				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {

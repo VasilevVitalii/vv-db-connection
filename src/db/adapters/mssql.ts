@@ -252,8 +252,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 
 			let done = false
 
+			// Hands the terminal event to the consumer and resolves the stream: the shared
+			// tail of settle() and onAbort(). A throw from the consumer's finish handler must
+			// not skip resolve() (the stream contract is one finish + one resolve) nor reach
+			// the driver.
+			const publish = (err?: TDbError): void => {
+				try { callback({ kind: 'finish', error: err }) } catch { /* the consumer's finish handler threw */ }
+				resolve()
+			}
 			const onAbort = (): void => {
 				if (done) return
+				// Fix the abort as the single terminal outcome BEFORE tearing the connection
+				// down: conn.close() can synchronously emit 'error'/'done', whose handlers
+				// funnel through settle() and would otherwise report this aborted call as a
+				// query error (or even success) instead of 'aborted'.
+				done = true
+				signal?.removeEventListener('abort', onAbort)
 				// Tear the borrowed connection down hard. cancel() only sends an ATTN and
 				// waits for a server response that may never come, which strands the tarn
 				// slot forever (contract: "tear down without waiting"). Destroying the socket
@@ -263,20 +277,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					if (conn) conn.close()
 					else request.cancel()
 				} catch {}
-				// A mid-query abort must still end the call with a finish, exactly as the
-				// early-abort branch does - the contract is one finish per call.
-				settle(abortError(signal?.reason))
+				publish(abortError(signal?.reason))
 			}
-			// Ends the request: hands the error (if any) to the callback and resolves the
-			// stream. The abort handler and the done/error events all funnel through here.
+			// Ends the request: the abort handler and the done/error events all funnel
+			// through here.
 			const settle = (err?: TDbError): void => {
 				if (done) return
 				done = true
 				signal?.removeEventListener('abort', onAbort)
-				// A throw from the consumer's finish handler must not skip resolve()
-				// (the stream contract is one finish + one resolve) nor reach the driver.
-				try { callback({ kind: 'finish', error: err }) } catch { /* the consumer's finish handler threw */ }
-				resolve()
+				publish(err)
 			}
 			signal?.addEventListener('abort', onAbort)
 
@@ -366,14 +375,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				} catch {}
 				void pool.close().catch(() => {})
 			}
-			signal.addEventListener('abort', teardown, { once: true })
-			// connect() may have resolved after the deadline already fired: the listener
-			// above was added too late to ever run, and the finally below skips close() on
-			// an aborted signal. Tear the connection down here instead of leaking it.
+			// A caller that aborted while connect() was in flight fired the event before this
+			// listener could be registered; adding it now would pin it to an already-aborted
+			// signal forever ({ once: true } never fires). Check first and short-circuit.
 			if (signal.aborted) {
 				teardown()
 				return { ok: false, error: abortError(signal.reason) }
 			}
+			signal.addEventListener('abort', teardown, { once: true })
 			try {
 				tx = new sql.Transaction(pool)
 				await tx.begin()
@@ -569,8 +578,20 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// release below can no longer be misattributed to a hanging COMMIT.
 					commitConfirmed()
 				} catch (err) {
-					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
-					return { ok: false, error: toDbError(err, 'tx') }
+					// Distinguish a server-acknowledged COMMIT refusal from a lost connection:
+					// mssql reports a server error as a RequestError with a numeric `number`,
+					// while a transport failure (socket closed, connection reset) carries no
+					// server number. A refusal is unambiguous (nothing was applied) - roll back
+					// and return the server's own error. A lost connection means the COMMIT may
+					// or may not have applied - return COMMIT_ABORTED without ROLLBACK, since a
+					// ROLLBACK over a dead socket proves nothing.
+					const num = (err as { number?: unknown }).number
+					if (typeof num === 'number') {
+						if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
+						return { ok: false, error: toDbError(err, 'tx') }
+					}
+					const msg = err instanceof Error ? err.message : String(err)
+					return { ok: false, error: { message: `mssql: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				// COMMIT acknowledged: deliver success now and release the pool in the
 				// background so a hang in pool.close() can neither report COMMIT_TIMEOUT nor

@@ -3,7 +3,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbRes, TAdapterSt
 import type { TConnOra } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, SQL_ATOM_ORA } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, assertOraPool } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, assertOraPool, awaitWithSignal } from '../helpers'
 
 type OraMetadata = { name: string; dbTypeName: string; byteSize?: number; scale?: number; precision?: number }
 type OraBindValue = oracledb.BindParameter | string | number | bigint | Date | Buffer | null | undefined
@@ -380,9 +380,23 @@ export class OraAdapter implements IDbAdapterInternal {
 		}
 		const rowQuery = isRowQuery(sql)
 		let conn: oracledb.Connection
+		// A caller that aborted before the pool connect must not occupy a slot at all.
+		if (signal?.aborted) {
+			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+			return
+		}
+		// Race the slot wait against the signal: a connection that arrives after the
+		// deadline is returned to the pool (close()) without running SQL, mirroring the
+		// pg adapter's late-connect handling.
+		const connectP = (async () => (await this.pool()).getConnection())()
 		try {
-			conn = await (await this.pool()).getConnection()
+			conn = await awaitWithSignal(connectP, signal)
 		} catch (err) {
+			if (signal?.aborted) {
+				void connectP.then((c) => c.close()).catch(() => {})
+				try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+				return
+			}
 			try { callback({ kind: 'finish', error: toDbError(err, 'connect') }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
@@ -690,20 +704,18 @@ export class OraAdapter implements IDbAdapterInternal {
 				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
 				void release()
 			}
-			signal.addEventListener('abort', teardown, { once: true })
-			// getConnection() may have resolved after the deadline already fired: the
-			// listener above was added too late to ever run, and the finally below skips
-			// close() on an aborted signal. Release the idle connection here, awaiting the
-			// close so the pool slot is returned before the timeout is reported.
+			// A caller that aborted while getConnection() was in flight fired the event
+			// before this listener could be registered; adding it now would pin it to an
+			// already-aborted signal forever ({ once: true } never fires). Check first and
+			// release the idle connection without registering the listener.
 			if (signal.aborted) {
-				// getConnection() resolved after the deadline fired (the listener above
-				// was added too late to run). Nothing is executing on this connection yet,
-				// so there is nothing to break - just return it to the pool. break() on an
-				// idle connection would leave the session cancelled and its next statement
-				// answering ORA-01013.
+				// Nothing is executing on this connection yet, so there is nothing to
+				// break - just return it to the pool. break() on an idle connection would
+				// leave the session cancelled and its next statement answering ORA-01013.
 				await release()
 				return { ok: false, error: abortError(signal.reason) }
 			}
+			signal.addEventListener('abort', teardown, { once: true })
 			// True once the commit is acknowledged and the connection's release has been
 			// handed to the background (see the success path below); the finally must not
 			// close() it a second time. Declared OUTSIDE the try: a let inside the try block
@@ -765,8 +777,21 @@ export class OraAdapter implements IDbAdapterInternal {
 					}
 					p.then(clearInFlight, clearInFlight)
 					return p
+			}
+			// ROLLBACK is a statement on the connection too: mark it in flight so an abort
+			// that lands during the rollback interrupts it with break() rather than racing
+			// release()'s close() (NJS-032) or leaving a cancelled session in the pool.
+			const rollback = async (): Promise<void> => {
+				if (signal.aborted) return
+				operationsInFlight += 1
+				try {
+					await conn.rollback()
+				} catch {}
+				finally {
+					operationsInFlight -= 1
 				}
-				let result!: T
+			}
+			let result!: T
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
@@ -774,7 +799,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					// On an abort the teardown already owns the connection (break + close in
 					// flight); rolling back here would race its close() and, if the slot has
 					// already been handed to the next caller, corrupt that caller's statement.
-					if (!signal.aborted) { try { await conn.rollback() } catch {} }
+					await rollback()
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
@@ -788,7 +813,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					const outcomes = await Promise.allSettled([...inFlightExecs])
 					const failed = outcomes.find((o) => o.status === 'rejected')
 					if (failed !== undefined) {
-						if (!signal.aborted) { try { await conn.rollback() } catch {} }
+						await rollback()
 						const reason = (failed as PromiseRejectedResult).reason
 						return { ok: false, error: isDbError(reason) ? reason : toDbError(reason, 'query') }
 					}
@@ -833,7 +858,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					// Same race as the cb path above: on an abort the teardown already owns
 					// the connection (break + close in flight), so rolling back here would
 					// race its close(). Only roll back a real commit failure.
-					if (!signal.aborted) { try { await conn.rollback() } catch {} }
+					await rollback()
 					return { ok: false, error: toDbError(err, 'tx') }
 				}
 				// COMMIT acknowledged: deliver success now and release the connection in the

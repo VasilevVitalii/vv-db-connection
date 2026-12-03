@@ -307,6 +307,10 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	await run
 
 	assert.equal(broken, 0, 'break() must not poison an idle connection')
+	// The late connection is returned to the pool asynchronously (fire-and-forget close
+	// scheduled when the raced getConnection settles): poll instead of asserting right
+	// after execStream resolves.
+	for (let i = 0; i < 100 && closed === 0; i++) await new Promise((r) => setImmediate(r))
 	assert.equal(closed, 1, 'the idle connection must be closed back to the pool')
 	assert.equal(events[events.length - 1], 'finish')
 })

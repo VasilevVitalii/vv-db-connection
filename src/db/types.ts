@@ -52,7 +52,7 @@ export type TDbRes = {
 // against this array, so a kind added here is recognised there automatically instead of
 // the two hand-duplicated lists drifting apart (an unknown kind used to fall through to
 // 'user' silently).
-export const DB_ERROR_KINDS = ['connect', 'query', 'tx', 'user', 'timeout', 'aborted'] as const
+export const DB_ERROR_KINDS = Object.freeze(['connect', 'query', 'tx', 'user', 'timeout', 'aborted'] as const)
 export type TDbErrorKind = (typeof DB_ERROR_KINDS)[number]
 export type TDbError = {
 	message: string
