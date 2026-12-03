@@ -2,7 +2,7 @@ import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
 import type { IDbAdapter, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
-import { toDbError, assertTimeoutMs, abortError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
+import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
 import { DbMeta } from '../meta'
 
 // How long a streaming query may stay silent by default: until the first data after it
@@ -465,6 +465,10 @@ export class DbConnection {
 			const abort = new AbortController()
 			let timer: ReturnType<typeof setTimeout> | undefined
 			let giveUp!: () => void
+			// Whether the adapter has signalled it is inside COMMIT (its `committing` event): an
+			// abort or silence deadline from then on has an ambiguous outcome and must not be
+			// reported as a plain ABORTED / TIMEOUT a retry loop would re-run.
+			let committing = false
 			const gaveUp = new Promise<void>((resolve) => { giveUp = resolve })
 			// How the call ended, for _markUsed: a timeout, connect failure or abort leaves the
 			// connection in an unknown state (it may be exactly the half-open socket the ping is
@@ -483,6 +487,12 @@ export class DbConnection {
 			// the error to the callback and releases the race, all at once.
 			const finishEarly = (error: TDbError): void => {
 				if (settled) return
+				// An abort that lands while the adapter is inside COMMIT has an ambiguous outcome
+				// (the server may already have applied the changes): report COMMIT_ABORTED, not a
+				// plain ABORTED the caller might retry.
+				if (committing && error.kind === 'aborted') {
+					error = commitAbortedError(options?.signal?.reason)
+				}
 				settled = true
 				clearTimeout(timer)
 				endErrorKind = error.kind
@@ -530,6 +540,14 @@ export class DbConnection {
 			// used to run on every idle re-arm); arm() only refreshes the timer.
 			const firstError = timeoutError('first', firstTimeout)
 			const idleError = timeoutError('idle', idleTimeout)
+			// A silence deadline that fires while the adapter is inside COMMIT: the server may
+			// already have applied the changes, so it is a non-retryable COMMIT_TIMEOUT, not a
+			// plain idle TIMEOUT.
+			const commitTimeoutError: TDbError = {
+				message: `COMMIT outcome unknown: no confirmation from the database within ${humanMs(idleTimeout)}`,
+				kind: 'tx',
+				code: 'COMMIT_TIMEOUT',
+			}
 			arm(firstTimeout, firstError)
 
 			// Forward the external signal to the internal controller, which is what the adapter
@@ -554,6 +572,14 @@ export class DbConnection {
 						// the adapter must not strand the caller by resolving late (or never) in
 						// its own teardown after the finish was already delivered.
 						giveUp()
+					} else if (event.kind === 'committing') {
+						// Internal adapter->facade marker (not forwarded to the consumer): the adapter is
+						// about to send COMMIT. From here an abort or deadline has an ambiguous outcome,
+						// so re-arm the silence timer to report COMMIT_TIMEOUT and let finishEarly remap an
+						// external abort to COMMIT_ABORTED.
+						committing = true
+						arm(idleTimeout, commitTimeoutError)
+						return
 					} else {
 						arm(idleTimeout, idleError)
 					}

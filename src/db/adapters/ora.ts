@@ -400,11 +400,18 @@ export class OraAdapter implements IDbAdapter {
 									// result carrying the affected count and out-parameters.
 									emitOwn()
 								}
-								// All rows are read and emitted: make the block's work durable
-								// now. A commit failure is ambiguous (the server may already have
-								// applied it), so it is reported as a non-retriable tx error, not
-								// a retriable query error. On an abort the teardown already
+								// All rows are read and emitted: make the block's work durable now.
+								// A commit failure is ambiguous (the server may already have applied it),
+								// so it is reported as a non-retriable tx error, not a retriable query error.
+								// An abort fired from a consumer callback (schema/row/rowsAffected) must not
+								// commit the block: the caller already abandoned the call and the teardown
 								// reported the outcome, so nothing more is emitted here.
+								if (done) return
+								// Tell the facade the COMMIT is about to be sent: an abort or a silence deadline
+								// from here on has an ambiguous outcome (the server may already apply the block),
+								// so the facade reports COMMIT_ABORTED / COMMIT_TIMEOUT instead of a plain ABORTED
+								// or TIMEOUT that a caller might retry.
+								callback({ kind: 'committing' })
 								try {
 									await conn.commit()
 								} catch (err) {

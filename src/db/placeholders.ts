@@ -237,3 +237,16 @@ export function maskBlockComments(
 export function maskPgBlockComments(sql: string): { masked: string; restore: (s: string) => string } {
 	return maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
 }
+
+// fb's buildQuery runs execBlockBodyAt on a string whose block comments were masked by
+// maskBlockComments, so its AS/EXECUTE/BLOCK scan must be able to step over the
+// `<sep><index><sep>` tokens. Returns the index just past a token at `i`, or -1 when the
+// position does not start one. Kept here so the token shape lives in one place.
+export function skipMaskedComment(sql: string, i: number): number {
+	const isSep = (c: number): boolean => c < 0x20 || c === 0xe000
+	if (!isSep(sql.charCodeAt(i))) return -1
+	let j = i + 1
+	while (j < sql.length && sql.charCodeAt(j) >= 0x30 && sql.charCodeAt(j) <= 0x39) j++
+	if (j > i + 1 && isSep(sql.charCodeAt(j))) return j + 1
+	return -1
+}

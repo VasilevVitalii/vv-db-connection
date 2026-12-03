@@ -99,17 +99,35 @@ export const oraCatalog: CatalogAdapter = {
 	async describeTable(db, o) {
 		// Resolve the name to ONE object first: with no schema the search spans all owners, and
 		// the old code took the type/comment from the first match while reading columns and PK
-		// from every match - describing a table that does not exist.
-		const head = await queryRows(
+		// from every match - describing a table that does not exist. Try the exact passed
+		// name components first (quoted identifiers keep their case), and fall back to a
+		// case-insensitive search only when the exact match is empty - otherwise two objects
+		// differing only in case would both hit the ambiguity check and "pass an explicit
+		// schema" would not help.
+		const headExact = await queryRows(
 			db,
 			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 			 FROM all_objects o
 			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
+			 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')`,
 			[p('schema', o.schema ?? null), p('table_name', o.table)],
 			o,
 		)
-		if (!head.ok) return head
+		if (!headExact.ok) return headExact
+		let head = headExact
+		if (head.result.length === 0) {
+			const ciRows = await queryRows(
+				db,
+				`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
+				 FROM all_objects o
+				 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
+				 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
+				[p('schema', o.schema ?? null), p('table_name', o.table)],
+				o,
+			)
+			if (!ciRows.ok) return ciRows
+			head = ciRows
+		}
 		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
 		// проглотил бы опечатку в имени.
 		if (head.result.length === 0) {

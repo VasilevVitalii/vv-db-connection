@@ -214,11 +214,9 @@ export class PgAdapter implements IDbAdapter {
 			done = true
 			this._teardownClient(client)
 		}
-		signal?.addEventListener('abort', onAbort)
-		// connect() may have resolved after the deadline already fired: the listener
-		// above was added too late to ever run, and the try/finally below would otherwise
-		// hand a healthy client back while its query still runs on the server. Tear the
-		// client down and drop it here, exactly as execTxDynamic's early-abort branch does.
+		// connect() may have resolved after the deadline already fired. Register the abort
+		// listener only once the signal is known to be live: on an early abort, adding it
+		// would leave a listener on the long-lived signal (pinning the client and its closure).
 		if (signal?.aborted) {
 			onAbort()
 			client.removeListener('error', onError)
@@ -226,6 +224,7 @@ export class PgAdapter implements IDbAdapter {
 			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
+		signal?.addEventListener('abort', onAbort)
 		try {
 			const { text, values } = q
 			// Multi-statement works only on the simple query protocol (no parameters) and
@@ -240,12 +239,16 @@ export class PgAdapter implements IDbAdapter {
 					const sets = (Array.isArray(result) ? result : [result]) as QueryResult[]
 					for (const rs of sets) {
 						callback({ kind: 'schema', schema: toSchema(rs.fields ?? []) })
+						if (done) break
 						for (const row of rs.rows) {
 							callback({ kind: 'row', row })
+							if (done) break
 						}
+						if (done) break
 						// Report rows changed by a DML (whitelist, so FETCH/COPY/CTAS stay out).
 						if (isDmlCommand(rs.command) && typeof rs.rowCount === 'number') {
 							callback({ kind: 'rowsAffected', count: rs.rowCount })
+							if (done) break
 						}
 					}
 				}
@@ -260,6 +263,7 @@ export class PgAdapter implements IDbAdapter {
 						if (!schemaEmitted) {
 							schemaEmitted = true
 							callback({ kind: 'schema', schema: toSchema(result?.fields ?? []) })
+							if (done) return
 						}
 						callback({ kind: 'row', row })
 					})
@@ -270,7 +274,7 @@ export class PgAdapter implements IDbAdapter {
 								callback({ kind: 'schema', schema: toSchema(result.fields ?? []) })
 							}
 							// Report rows changed by a DML (whitelist, so FETCH/COPY/CTAS stay out).
-							if (result.command !== undefined && isDmlCommand(result.command) && typeof result.rowCount === 'number') {
+							if (!done && result.command !== undefined && isDmlCommand(result.command) && typeof result.rowCount === 'number') {
 								callback({ kind: 'rowsAffected', count: result.rowCount })
 							}
 						}

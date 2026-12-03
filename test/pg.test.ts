@@ -305,6 +305,75 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 	assert.equal(destroyed, 1, 'the socket is torn down on abort')
 })
 
+// scan-0002 #6: a consumer abort from inside the schema callback is synchronous - the
+// `done` flag flips before the handler returns, so the row that follows must not be
+// delivered. This covers both the streamed and the buffered paths.
+test('pg: a consumer abort from the streamed schema callback stops the row that follows', async (t) => {
+	let stream: Query | undefined
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) { stream = arg; return arg }
+			return Promise.resolve({ rows: [], rowCount: null, command: 'SELECT' })
+		},
+		connection: { stream: { destroy(): void {} } },
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const events: { kind: string }[] = []
+	const abort = new AbortController()
+	const run = adapter.execStream('SELECT :p AS n', [{ name: 'p', value: 1 }], (e) => {
+		events.push(e)
+		if (e.kind === 'schema') abort.abort(new Error('consumer cancelled'))
+	}, abort.signal)
+
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.ok(stream, 'a parameterized query must take the stream path')
+
+	// The stream path emits schema lazily on the first row; aborting from that schema
+	// handler must stop the row itself and every row after it.
+	stream!.emit('row', { n: 1 }, { fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }] })
+	stream!.emit('row', { n: 2 }, { fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }] })
+	stream!.emit('error', new Error('socket torn down'))
+	await run
+
+	assert.equal(events.filter((e) => e.kind === 'row').length, 0, 'no row may follow a schema whose handler aborted')
+	assert.equal(events[0]!.kind, 'schema')
+	assert.equal(events[events.length - 1]!.kind, 'finish')
+})
+
+test('pg: a consumer abort from the buffered schema callback stops the buffered rows', async (t) => {
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		query: (): unknown => Promise.resolve({
+			fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }],
+			rows: [{ n: 1 }, { n: 2 }],
+			rowCount: null,
+			command: 'SELECT',
+		}),
+		connection: { stream: { destroy(): void {} } },
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const events: { kind: string }[] = []
+	const abort = new AbortController()
+	const run = adapter.execStream('SELECT 1', [], (e) => {
+		events.push(e)
+		if (e.kind === 'schema') abort.abort(new Error('consumer cancelled'))
+	}, abort.signal)
+	await run
+
+	assert.equal(events.filter((e) => e.kind === 'row').length, 0, 'no buffered row may follow a schema whose handler aborted')
+	assert.equal(events[0]!.kind, 'schema')
+	assert.equal(events[events.length - 1]!.kind, 'finish')
+})
+
 // A torn-down socket emits 'error' asynchronously, after the adapter removed its own
 // listener. pg's pool only listens on idle clients, so the dropped client must keep a
 // no-op listener of its own - otherwise that late event is unhandled and throws.

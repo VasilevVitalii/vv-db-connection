@@ -68,7 +68,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 FROM sys.tables t
 			 JOIN sys.schemas s ON s.schema_id = t.schema_id
 			 LEFT JOIN sys.extended_properties ep
-			   ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+			   ON ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
 			 WHERE 1=1 ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],
 			o,
@@ -88,7 +88,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 FROM sys.views v
 			 JOIN sys.schemas s ON s.schema_id = v.schema_id
 			 LEFT JOIN sys.extended_properties ep
-			   ON ep.major_id = v.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+			   ON ep.major_id = v.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
 			 WHERE 1=1 ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],
 			o,
@@ -110,7 +110,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 FROM sys.objects o
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.extended_properties ep
-				   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+				   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -127,7 +127,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
 				 LEFT JOIN sys.extended_properties ep
-				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description'
+				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
 				 ORDER BY c.column_id`,
 				[p('table', o.table), p('schema', schema)],

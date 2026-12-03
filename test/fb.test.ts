@@ -419,3 +419,13 @@ test('fb: buildQuery leaves a non-EXECUTE BLOCK statement unbounded', () => {
 		{ sql: 'SELECT * FROM t WHERE a = ? AND b = ?', values: [1, 2] },
 	)
 })
+
+// scan-0002 #3: the flat placeholder scan stopped a block comment at the first */, which
+// exposed the tail of a nested comment (and any :name inside it) as a bind. buildQuery
+// must leave such a :name untouched.
+test('fb: buildQuery leaves a :name inside a nested block comment untouched', () => {
+	assert.deepEqual(
+		buildQuery('SELECT :a /* outer /* inner */ :ghost */ FROM t', [{ name: 'a', value: 1 }]),
+		{ sql: 'SELECT ? /* outer /* inner */ :ghost */ FROM t', values: [1] },
+	)
+})

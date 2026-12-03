@@ -63,6 +63,23 @@ test('an external signal aborts the transaction with kind aborted', async () => 
 	}
 })
 
+// scan-0002 #2: an abort that lands in the microtask gap between registering the listener
+// and invoking the body must not run the body - it would open a connection for a call that
+// already settled as ABORTED.
+test('an abort in the microtask gap before the body does not run the body', async () => {
+	const controller = new AbortController()
+	let bodyRan = false
+	const rPromise = withTxTimeout(undefined, async () => {
+		bodyRan = true
+		return { ok: true as const, result: 1 }
+	}, controller.signal)
+	controller.abort() // synchronous: after the listener is registered, before the body microtask
+	const r = await rPromise
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'aborted')
+	assert.equal(bodyRan, false, 'the body must not run for a call aborted in the microtask gap')
+})
+
 // review8 §2.15: without a deadline or an external signal the body must still settle as a
 // TResult - a throwing body reports kind 'tx' (an adapter bug, not a query to retry),
 // never rejects the caller (symmetric with the deadline path).

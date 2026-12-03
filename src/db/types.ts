@@ -95,6 +95,10 @@ export type TDbStreamEvent =
 	| { kind: 'row'; row: Record<string, unknown> }
 	| { kind: 'rowsAffected'; count: number }
 	| { kind: 'outParams'; params: Record<string, unknown> }
+	// Internal adapter->facade marker: the adapter is about to send COMMIT, so an abort
+	// or deadline from then on has an ambiguous outcome (see db/index.ts finishEarly).
+	// It is consumed by the facade and never forwarded to the consumer's callback.
+	| { kind: 'committing' }
 	| { kind: 'finish'; error?: TDbError }
 
 export type TDbTxResult = {

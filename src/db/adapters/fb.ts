@@ -7,7 +7,7 @@ import type Transaction from 'node-firebird/lib/wire/transaction'
 import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, SQL_ATOM } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, skipMaskedComment } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
@@ -142,6 +142,9 @@ function skipSqlAtom(sql: string, i: number): number {
 		}
 		return j
 	}
+	// A masked block comment token from buildQuery's maskBlockComments pre-pass.
+	const masked = skipMaskedComment(sql, i)
+	if (masked >= 0) return masked
 	return -1
 }
 
@@ -202,14 +205,19 @@ function hasExecuteBlockHeader(query: string): boolean {
 // Exported for its unit test - it must never be handed a live attach to be checked.
 export function buildQuery(query: string, params: TDbParam[]): { sql: string; values: unknown[] } {
 	const values: unknown[] = []
-	const bodyAt = execBlockBodyAt(query)
-	const sql = mapPlaceholders(query, (name) => {
+	// The flat SQL_ATOM inside mapPlaceholders stops a block comment at the first */,
+	// which would expose the tail of a nested comment (and any :name inside it) as a
+	// bind. Mask block comments first (depth-aware, nesting included), recompute the AS
+	// boundary on the same masked string so the stop-offset stays aligned, then restore.
+	const { masked, restore } = maskBlockComments(query)
+	const bodyAt = execBlockBodyAt(masked)
+	const sql = restore(mapPlaceholders(masked, (name) => {
 		const found = params.find((p) => p.name === name)
 		if (!found) throw new Error(`fb: param not found: ${name}`)
 		if (found.direction !== undefined && found.direction !== 'in') throw new Error(`fb: ${found.direction} parameters are not supported`)
 		values.push(found.value)
 		return '?'
-	}, bodyAt < 0 ? undefined : bodyAt)
+	}, bodyAt < 0 ? undefined : bodyAt))
 	return { sql, values }
 }
 
@@ -488,13 +496,27 @@ export class FbAdapter implements IDbAdapter {
 					}
 				}
 				await statement.releaseAsync()
-				await transaction.commitAsync()
 			} catch (err) {
 				try { await statement.releaseAsync() } catch { /* connection is gone; nothing left to release */ }
 				throw err
 			}
+			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
+			// has an unknown outcome (the reply could be lost after the server applied the
+			// changes), so it must not re-release the statement, must not roll back, and is
+			// reported as a non-retryable tx error rather than a retryable query error.
+			try {
+				await transaction.commitAsync()
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err)
+				throw { message: `fb: COMMIT outcome unknown (${detail})`, kind: 'tx', code: 'COMMIT_ABORTED' }
+			}
 		} catch (err) {
-			if (tx) { try { await tx.rollbackAsync() } catch { /* connection is gone */ } }
+			const asDb = err as TDbError | null | undefined
+			// Roll back only statement/attach failures - a commit failure already carries
+			// its own non-retryable error, and a rollback after a lost COMMIT is just as
+			// ambiguous as the commit itself.
+			if (tx && asDb?.kind !== 'tx') { try { await tx.rollbackAsync() } catch { /* connection is gone */ } }
+			if (asDb?.kind === 'tx') throw asDb
 			throw toDbError(err, 'query')
 		}
 	}

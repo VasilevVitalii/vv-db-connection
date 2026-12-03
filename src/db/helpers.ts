@@ -179,9 +179,15 @@ export function withTxTimeout<T>(
 		// body is called inside .then() so a synchronous throw from a non-async body goes
 		// through settle() (cleanup: timer + abort listener), not out of the Promise executor.
 		Promise.resolve()
-			.then(() => body(controller.signal, armCommitDeadline))
+			.then(() => {
+				// An external abort that lands in the microtask gap between registering the
+				// listener above and this body has already settled the call (ABORTED); the body
+				// must not open a connection for a call that is already dead.
+				if (settled) return
+				return body(controller.signal, armCommitDeadline)
+			})
 			.then(
-				(r) => settle(r),
+				(r) => { if (r !== undefined) settle(r) },
 				// The body itself rejected - an adapter bug (the body contract is to resolve
 				// TResult), not a deadline and not a query to retry. Report 'tx' so it is not
 				// mistaken for a retryable query error and the underlying cause stays visible.
@@ -215,7 +221,7 @@ function abortedError(reason: unknown): TDbError {
 // An external abort that landed AFTER the COMMIT was sent: the transaction may already be
 // committed, so the outcome is ambiguous (exactly like COMMIT_TIMEOUT). kind stays
 // 'aborted' for compatibility; the distinct code is what a retry loop must key on.
-function commitAbortedError(reason: unknown): TDbError {
+export function commitAbortedError(reason: unknown): TDbError {
 	const base = abortedError(reason)
 	return {
 		...base,
@@ -260,16 +266,23 @@ export class StreamAbort extends Error {
 // branches, so an external abort is never mislabelled 'timeout' and an Error reason is
 // never stringified into "Error: <message>".
 export function abortError(reason: unknown): TDbError {
-	if (reason instanceof TxTimeout) {
-		return { message: 'TIMEOUT', kind: 'timeout', code: 'TIMEOUT' }
+	try {
+		if (reason instanceof TxTimeout) {
+			return { message: 'TIMEOUT', kind: 'timeout', code: 'TIMEOUT' }
+		}
+		if (reason instanceof CommitTimeout) {
+			return { message: 'COMMIT outcome unknown', kind: 'tx', code: 'COMMIT_TIMEOUT' }
+		}
+		if (reason instanceof StreamAbort) {
+			return reason.error
+		}
+		return abortedError(reason)
+	} catch {
+		// A hostile reason (e.g. a Proxy whose getPrototypeOf trap throws) must not turn
+		// the abort handler itself into a throw; fall back to the generic mapping, which
+		// is itself non-throwing.
+		return abortedError(reason)
 	}
-	if (reason instanceof CommitTimeout) {
-		return { message: 'COMMIT outcome unknown', kind: 'tx', code: 'COMMIT_TIMEOUT' }
-	}
-	if (reason instanceof StreamAbort) {
-		return reason.error
-	}
-	return abortedError(reason)
 }
 
 // Awaits a promise but settles at once when the signal aborts, so a cancellation during a

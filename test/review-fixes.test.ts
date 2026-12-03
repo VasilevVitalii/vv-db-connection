@@ -14,6 +14,7 @@ import { PgAdapter, toSchema } from '../src/db/adapters/pg'
 import { pgCatalog } from '../src/meta/pg'
 import { mssqlCatalog } from '../src/meta/mssql'
 import { oraCatalog } from '../src/meta/ora'
+import { fbCatalog } from '../src/meta/fb'
 import type { DbConnection as DbConnectionType } from '../src/db'
 import type { TConnFb, TConnMssql, TConnOra, TConnPg, TConnectionParam } from '../src/db/connection'
 import type { IDbAdapter, TDbError, TDbStreamEvent, TResult } from '../src/db/types'
@@ -180,6 +181,7 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async () => ({
 			resultSet: {
@@ -198,10 +200,11 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
 	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string }))
 
-	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'finish'])
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'committing', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')
 	assert.deepEqual(events[2]!.row, { V: 2 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
+	assert.equal((events[4] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
 })
 
 // --- 10. pg typmod decoding for bit/varbit and a negative numeric scale -------------------
@@ -363,4 +366,44 @@ test('meta: ora describeTable refuses an ambiguous object instead of mixing owne
 	const r = await oraCatalog.describeTable(ora.db, { schema: null, table: 'T' })
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
+})
+
+// --- scan-0002 #9: exact schema.table wins before the UPPER fallback ----------------------
+
+test('meta: ora describeTable picks the exact schema.table before the UPPER fallback', async () => {
+	const ora = captureDb((statement) => {
+		if (statement.includes('o.object_name = :table_name')) {
+			return [{ SCHEMA_NAME: 'APP', OBJECT_NAME: 'Foo', OBJECT_TYPE: 'TABLE', OBJ_COMMENT: null }]
+		}
+		return []
+	})
+	const r = await oraCatalog.describeTable(ora.db, { schema: 'APP', table: 'Foo' })
+	assert.equal(r.ok, true)
+	if (r.ok) {
+		assert.equal(r.result.schema, 'APP')
+		assert.equal(r.result.name, 'Foo')
+		assert.equal(r.result.objectType, 'table')
+	}
+	// The case-insensitive fallback query must never be issued once the exact match hit.
+	assert.ok(!ora.statements.some((s) => s.includes('UPPER(o.object_name)')), 'UPPER fallback must not run after an exact match')
+})
+
+// --- scan-0002 #7: fb table filter resolves the exact name before UPPER -------------------
+
+test('meta: fb listIndexes resolves the table name by exact match before the UPPER fallback', async () => {
+	const fb = captureDb((statement) => {
+		if (statement.includes('WHERE r.RDB$RELATION_NAME = :table')) {
+			return [{ RELATION_NAME: 'Foo' }]
+		}
+		if (statement.includes('WHERE idx.RDB$RELATION_NAME = :table')) {
+			return [{ name: 'idx_foo', unique_flag: 0, index_type: 0, column_name: 'id' }]
+		}
+		return []
+	})
+	const r = await fbCatalog.listIndexes(fb.db, { schema: null, table: 'Foo' })
+	assert.equal(r.ok, true)
+	if (r.ok) assert.equal(r.result.length, 1)
+	// The index query must use the resolved exact name, never a case-insensitive match.
+	assert.ok(fb.statements.some((s) => s.includes('WHERE idx.RDB$RELATION_NAME = :table')), 'the index query must filter by the resolved exact name')
+	assert.ok(!fb.statements.some((s) => s.includes('UPPER(idx.RDB$RELATION_NAME)')), 'no UPPER() may remain in the index query')
 })

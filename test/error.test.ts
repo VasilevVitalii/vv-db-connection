@@ -157,3 +157,13 @@ test('abortError does not throw when String(reason) throws (toString throws)', (
 	assert.equal(r.kind, 'aborted')
 	assert.equal(r.code, 'ABORTED')
 })
+
+// scan-0002 #1: `instanceof` against a reason with a throwing getPrototypeOf trap (a hostile
+// Proxy) must not turn the abort handler itself into a throw - abortError falls back to a
+// non-throwing abortedError and reports the generic aborted error.
+test('abortError does not throw when the reason has a throwing getPrototypeOf trap', () => {
+	const hostile = new Proxy({}, { getPrototypeOf: () => { throw new Error('proxy boom') } })
+	const r = abortError(hostile)
+	assert.equal(r.kind, 'aborted')
+	assert.equal(r.code, 'ABORTED')
+})

@@ -658,6 +658,96 @@ test('ora: a failed commit reports a tx error, not a retriable query error', asy
 	assert.equal(finish.error.kind, 'tx', 'a commit failure must be non-retriable (tx), not query')
 })
 
+
+test('ora: an abort from a consumer callback must not commit the block', async (t) => {
+	let committed = 0
+	const controller = new AbortController()
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({
+			rowsAffected: undefined,
+			implicitResults: [
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => [{ A: 1 }], close: async () => {} },
+			],
+		}),
+		commit: () => { committed += 1; return Promise.resolve() },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await adapter.execStream('BEGIN NULL; END;', [], (e) => {
+		events.push(e)
+		if (e.kind === 'row') controller.abort()
+	}, controller.signal)
+
+	assert.equal(committed, 0, 'an abort from the consumer must not commit the block')
+	const finish = events[events.length - 1]
+	assert.equal(finish.kind, 'finish')
+	assert.equal(finish.error.kind, 'aborted', 'the abort must be reported, not the commit outcome')
+})
+
+
+// scan-0002 #5(b): an external abort that lands while the adapter is inside COMMIT has an
+// ambiguous outcome - the server may already have applied the changes. The facade remaps
+// it to COMMIT_ABORTED (not a plain ABORTED) so a retry loop keys on the code.
+test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', async (t) => {
+	let committed = false
+	let releaseCommit!: () => void
+	const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve })
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: undefined }),
+		commit: () => { committed = true; return commitGate },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	t.mock.method(DbConnection.prototype as any, '_ensureLiveness', async () => {})
+
+	const db = new DbConnection({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const events: any[] = []
+	const p = db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { signal: controller.signal })
+	// Wait until the adapter has sent its committing marker (commit() has been called).
+	while (!committed) await new Promise((r) => setTimeout(r, 1))
+	controller.abort()
+	await p
+	releaseCommit() // let the adapter's hung commit settle so its run promise resolves
+
+	const finish = events[events.length - 1]
+	assert.equal(finish.kind, 'finish')
+	assert.equal(finish.error.code, 'COMMIT_ABORTED', 'an abort during COMMIT must be ambiguous, not a plain abort')
+	assert.equal(finish.error.kind, 'aborted', 'kind stays aborted for compatibility; the code is what a retry loop keys on')
+})
+
+// scan-0002 #5(b): the silence deadline firing while the adapter is inside COMMIT is also
+// ambiguous - it becomes a non-retriable COMMIT_TIMEOUT, not a plain idle TIMEOUT.
+test('ora facade: a silence deadline during COMMIT reports COMMIT_TIMEOUT', async (t) => {
+	let committed = false
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		execute: async () => ({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: undefined }),
+		commit: () => { committed = true; return new Promise<void>(() => {}) },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	t.mock.method(DbConnection.prototype as any, '_ensureLiveness', async () => {})
+
+	const db = new DbConnection({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const events: any[] = []
+	await db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { idleTimeoutMs: 20 })
+
+	assert.equal(committed, true, 'the commit must have started before the deadline')
+	const finish = events[events.length - 1]
+	assert.equal(finish.kind, 'finish')
+	assert.equal(finish.error.code, 'COMMIT_TIMEOUT', 'a deadline during COMMIT must be ambiguous')
+	assert.equal(finish.error.kind, 'tx', 'a commit timeout is non-retriable (tx)')
+})
+
 // review8 §3: outParams fired after the implicit result sets, so exec() attached them to
 // the last implicit set instead of the block's own result, and the block's rowsAffected
 // was dropped. The block's own result must be emitted before the sets.

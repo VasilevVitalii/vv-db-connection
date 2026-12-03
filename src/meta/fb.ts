@@ -1,10 +1,12 @@
-import type { TDbParam } from '../db/types'
+import type { TDbParam, TResult, TDbError } from '../db/types'
+import type { DbConnection } from '../db'
 import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
 	ForeignKey,
 	IndexInfo,
+	MetaOpts,
 	ReferentialAction,
 	RoutineRef,
 	SequenceRef,
@@ -44,6 +46,36 @@ function toText(v: unknown): string | null {
 	if (typeof v === 'string') return v
 	if (v instanceof Uint8Array) return Buffer.from(v).toString('utf8')
 	return String(v)
+}
+
+// Разрешает имя таблицы до одной записи каталога: сначала точное совпадение (quoted
+// identifiers сохраняют регистр), затем без учёта регистра — только если оно однозначно.
+// Методы с фильтром `table` запрашивают метаданные по найденному имени, чтобы UPPER()
+// не сливал объекты, различающиеся только регистром (как уже делает describeTable).
+async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string): Promise<TResult<string, TDbError>> {
+	const exact = await queryRows(
+		db,
+		`SELECT r.RDB$RELATION_NAME AS relation_name FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
+		[p('table', table)],
+		o,
+	)
+	if (!exact.ok) return exact
+	if (exact.result.length > 0) return { ok: true, result: FSN(exact.result[0]!, 'relation_name')! }
+
+	const ciRows = await queryRows(
+		db,
+		`SELECT r.RDB$RELATION_NAME AS relation_name FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
+		[p('table', table)],
+		o,
+	)
+	if (!ciRows.ok) return ciRows
+	if (ciRows.result.length === 0) {
+		return { ok: false, error: { message: `no such object: ${table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+	}
+	if (ciRows.result.length > 1) {
+		return { ok: false, error: { message: `ambiguous object: ${table} matches ${ciRows.result.length} relations; pass the exact (possibly quoted) name`, kind: 'query', code: 'AMBIGUOUS_OBJECT' } }
+	}
+	return { ok: true, result: FSN(ciRows.result[0]!, 'relation_name')! }
 }
 
 function fbDataType(fieldType: number | null, subType: number | null): string {
@@ -285,9 +317,15 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async listForeignKeys(db, o) {
+		let resolved: string | undefined
+		if (o.table !== undefined) {
+			const r = await resolveRelationName(db, o, o.table)
+			if (!r.ok) return r
+			resolved = r.result
+		}
 		const tableClause =
-			o.table !== undefined ? 'AND (UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) OR UPPER(ref.RDB$RELATION_NAME) = UPPER(:table))' : ''
-		const params: TDbParam[] = o.table !== undefined ? [p('table', o.table)] : []
+			resolved !== undefined ? 'AND (rc.RDB$RELATION_NAME = :table OR ref.RDB$RELATION_NAME = :table)' : ''
+		const params: TDbParam[] = resolved !== undefined ? [p('table', resolved)] : []
 
 		const [meta, cols, refs] = await Promise.all([
 			queryRows(
@@ -378,6 +416,8 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async listIndexes(db, o) {
+		const name = await resolveRelationName(db, o, o.table)
+		if (!name.ok) return name
 		const [rows, pkIdx] = await Promise.all([
 			queryRows(
 				db,
@@ -386,17 +426,17 @@ export const fbCatalog: CatalogAdapter = {
 				        iseg.RDB$FIELD_NAME AS column_name
 				 FROM RDB$INDICES idx
 				 LEFT JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = idx.RDB$INDEX_NAME
-				 WHERE UPPER(idx.RDB$RELATION_NAME) = UPPER(:table)
+				 WHERE idx.RDB$RELATION_NAME = :table
 				 ORDER BY idx.RDB$INDEX_NAME, iseg.RDB$FIELD_POSITION`,
-				[p('table', o.table)],
+				[p('table', name.result)],
 				o,
 			),
 			queryRows(
 				db,
 				`SELECT rc.RDB$INDEX_NAME AS index_name
 				 FROM RDB$RELATION_CONSTRAINTS rc
-				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'`,
-				[p('table', o.table)],
+				 WHERE rc.RDB$RELATION_NAME = :table AND rc.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY'`,
+				[p('table', name.result)],
 				o,
 			),
 		])
@@ -423,6 +463,8 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async listConstraints(db, o) {
+		const resolved = await resolveRelationName(db, o, o.table)
+		if (!resolved.ok) return resolved
 		const out: ConstraintInfo[] = []
 		const want = o.type
 
@@ -433,9 +475,9 @@ export const fbCatalog: CatalogAdapter = {
 				        iseg.RDB$FIELD_NAME AS column_name
 				 FROM RDB$RELATION_CONSTRAINTS rc
 				 JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
-				 WHERE UPPER(rc.RDB$RELATION_NAME) = UPPER(:table) AND rc.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY','UNIQUE')
+				 WHERE rc.RDB$RELATION_NAME = :table AND rc.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY','UNIQUE')
 				 ORDER BY rc.RDB$CONSTRAINT_NAME, iseg.RDB$FIELD_POSITION`,
-				[p('table', o.table)],
+				[p('table', resolved.result)],
 				o,
 			)
 			if (!rows.ok) return rows
@@ -464,8 +506,8 @@ export const fbCatalog: CatalogAdapter = {
 				`SELECT cc.RDB$CONSTRAINT_NAME AS name, tr.RDB$TRIGGER_SOURCE AS expression
 				 FROM RDB$CHECK_CONSTRAINTS cc
 				 JOIN RDB$TRIGGERS tr ON tr.RDB$TRIGGER_NAME = cc.RDB$TRIGGER_NAME
-				 WHERE UPPER(tr.RDB$RELATION_NAME) = UPPER(:table) AND tr.RDB$TRIGGER_TYPE = 1`,
-				[p('table', o.table)],
+				 WHERE tr.RDB$RELATION_NAME = :table AND tr.RDB$TRIGGER_TYPE = 1`,
+				[p('table', resolved.result)],
 				o,
 			)
 			if (!rows.ok) return rows
@@ -514,7 +556,13 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async listTriggers(db, o) {
-		const tableClause = o.table !== undefined ? 'AND UPPER(t.RDB$RELATION_NAME) = UPPER(:table)' : ''
+		let resolved: string | undefined
+		if (o.table !== undefined) {
+			const r = await resolveRelationName(db, o, o.table)
+			if (!r.ok) return r
+			resolved = r.result
+		}
+		const tableClause = resolved !== undefined ? 'AND t.RDB$RELATION_NAME = :table' : ''
 		const rows = await queryRows(
 			db,
 			`SELECT t.RDB$TRIGGER_NAME AS name, t.RDB$RELATION_NAME AS table_name,
@@ -522,7 +570,7 @@ export const fbCatalog: CatalogAdapter = {
 			 FROM RDB$TRIGGERS t
 			 WHERE t.RDB$RELATION_NAME IS NOT NULL
 			   AND (t.RDB$SYSTEM_FLAG IS NULL OR t.RDB$SYSTEM_FLAG = 0) ${tableClause}`,
-			o.table !== undefined ? [p('table', o.table)] : [],
+			resolved !== undefined ? [p('table', resolved)] : [],
 			o,
 		)
 		if (!rows.ok) return rows
