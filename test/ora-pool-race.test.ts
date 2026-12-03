@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import oracledb from 'oracledb'
 import { OraAdapter } from '../src/db/adapters/ora'
 import type { TConnOra } from '../src/db/connection'
-import type { TAdapterStreamEvent } from '../src/db/types'
+import type { TDbStreamEvent } from '../src/db/types'
 
 // Regression guards for review2 2.1: the pool was created with `this._pool = await
 // createPool(...)`, so two concurrent calls both saw an empty _pool and built two pools,
@@ -38,7 +38,7 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 
 	const adapter = new OraAdapter(conn)
 	const errors: string[] = []
-	const track = (e: TAdapterStreamEvent) => { if (e.kind === 'finish' && e.error) errors.push(e.error.message) }
+	const track = (e: TDbStreamEvent) => { if (e.kind === 'finish' && e.error) errors.push(e.error.message) }
 	const p1 = adapter.execStream('UPDATE t SET x = 1', [], track)
 	const p2 = adapter.execStream('UPDATE t SET x = 2', [], track)
 	release()

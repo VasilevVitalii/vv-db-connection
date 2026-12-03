@@ -1,6 +1,6 @@
 import sql from 'mssql'
 import type { ISqlType } from 'mssql'
-import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
@@ -187,7 +187,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 	versionQuery(): string { return 'SELECT @@VERSION AS ver' }
 	pingQuery(): string { return 'SELECT 1 AS p' }
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		// Validate params and rewrite the query before connecting: buildMssqlQuery and
 		// mssqlInput throw on a missing/out/inout/unknown-type param. Doing it here means
 		// the failure never holds a pool slot, and no abort listener is left dangling on a
@@ -403,6 +403,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				}
 				const transaction = tx
 				let closed = false
+				// Every exec() promise is tracked so a fire-and-forget call (exec() without
+				// awaiting) is detected at COMMIT time and fails the transaction instead of
+				// committing over a statement whose outcome the caller never observed.
+				const inFlightExecs = new Set<Promise<unknown>>()
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// Contract (types.ts TDbTxExec): once the signal is aborted the
 					// connection is being torn down, so exec() rejects rather than run
@@ -542,18 +546,36 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						armWatchdog()
 					})
 				}
+				// Pass a tracking wrapper (not exec itself) so a fire-and-forget call is
+				// caught at COMMIT time: the promise is added to inFlightExecs and removed
+				// when it settles.
+				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
+					const p = exec(query, params)
+					inFlightExecs.add(p)
+					p.then(() => { inFlightExecs.delete(p) }, () => { inFlightExecs.delete(p) })
+					return p
+				}
 				// The callback's resolved value is the transaction's result: it is only
 				// assigned on success (the catch below always returns), so the `!` is the
 				// "assigned before every fall-through" assertion, not a suppressed init bug.
 				let result!: T
 				try {
-					result = await cb(exec, signal)
+					result = await cb(trackedExec, signal)
 				} catch (err) {
 					closed = true
 					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
+				// Forbid fire-and-forget: the callback returned while an exec() was still in
+				// flight. Committing over it would fixate work the caller never observed. Wait
+				// for the abandoned statement (bounded by the transaction deadline / external
+				// abort), roll back, and fail without COMMIT.
+				if (inFlightExecs.size > 0) {
+					await Promise.allSettled([...inFlightExecs])
+					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
+					return { ok: false, error: { message: 'mssql: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
+				}
 				try {
 					// If the watchdog fired while cb was running (and cb swallowed the error and
 					// returned normally), the connection is torn down: surface that error instead

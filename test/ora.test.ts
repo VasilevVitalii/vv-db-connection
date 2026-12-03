@@ -730,7 +730,7 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', async (t) => {
 	const controller = new AbortController()
 	const events: any[] = []
 	const p = db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { signal: controller.signal })
-	// Wait until the adapter has sent its committing marker (commit() has been called).
+	// Wait until the adapter has signalled commit (its onCommitting hook ran, so commit() has been called).
 	while (!committed) await new Promise((r) => setTimeout(r, 1))
 	controller.abort()
 	await p
@@ -1163,11 +1163,11 @@ test('ora: an abort still breaks() while a later statement is in flight (counter
 	assert.equal(broken, 1, 'break() must still interrupt the second, still-running statement')
 })
 
-// review17 2.3: close() waited only for the LATEST in-flight execute (a single
-// inFlightExec slot), so with two overlapping executes the earlier one — still running
-// when the later one settled — was invisible to close(), which then answered NJS-032 and
-// dropped the connection. A Set of mirrors makes close() wait for ALL of them.
-test('ora: execTxDynamic close() waits for an unawaited earlier exec, not just the latest (Set)', async (t) => {
+// review17 2.3 + scan-0007 #29: a callback that fire-and-forgets an exec() leaves a
+// statement in flight when it returns. close() must not race it into NJS-032 (the Set
+// makes close() wait for ALL of them), and the tx must not COMMIT over a statement the
+// caller never observed — it fails with UNFINISHED_EXEC and rolls back instead.
+test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (Set)', async (t) => {
 	const deferred: Array<{ resolve: (v: unknown) => void; reject: (e: Error) => void }> = []
 	let pending = 0 // execute() calls not yet settled
 	let closed = 0
@@ -1213,7 +1213,10 @@ test('ora: execTxDynamic close() waits for an unawaited earlier exec, not just t
 	const r = await run
 	await new Promise((resolve) => setImmediate(resolve))
 
-	assert.equal(r.ok, true)
+	// The abandoned exec was awaited (allSettled) and the tx rolled back rather than
+	// committed: UNFINISHED_EXEC, and the connection returns to the pool unharmed.
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.code, 'UNFINISHED_EXEC')
 	assert.equal(closed, 1, 'close must return the connection to the pool, not drop it')
 	assert.equal(dropped, 0)
 })

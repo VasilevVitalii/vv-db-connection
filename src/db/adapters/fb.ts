@@ -4,7 +4,7 @@ import Connection from 'node-firebird/lib/wire/connection'
 import Const from 'node-firebird/lib/wire/const'
 import { parseRecordCounts } from 'node-firebird/lib/wire/xsqlvar'
 import type Transaction from 'node-firebird/lib/wire/transaction'
-import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, skipMaskedComment, lineCommentEnd, SQL_ATOM_FB } from '../placeholders'
@@ -407,7 +407,7 @@ export class FbAdapter implements IDbAdapterInternal {
 		})
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		let sql: string
 		let values: unknown[]
 		try {
@@ -466,9 +466,8 @@ export class FbAdapter implements IDbAdapterInternal {
 					// API directly.
 					void this._execStream(attached, sql, values, signal, (event) => {
 						if (done) return
-						if (event.kind === 'committing') committing = true
 						callback(event)
-					}).then(
+					}, () => { committing = true }).then(
 						() => { dropConnection(attached); finish() },
 						(err) => { dropConnection(attached); finish(err) },
 					)
@@ -488,7 +487,7 @@ export class FbAdapter implements IDbAdapterInternal {
 	 * isc_info_sql_records. EXECUTE PROCEDURE with a RETURNS clause delivers its
 	 * single row on execute (no cursor).
 	 */
-	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TAdapterStreamEvent) => void): Promise<void> {
+	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TDbStreamEvent) => void, onCommitting?: () => void): Promise<void> {
 		const conn = (db as unknown as { connection: Connection }).connection
 		let tx: Transaction | undefined
 		try {
@@ -576,13 +575,13 @@ export class FbAdapter implements IDbAdapterInternal {
 			// has an unknown outcome (the reply could be lost after the server applied the
 			// changes), so it must not re-release the statement, must not roll back, and is
 			// reported as a non-retryable tx error rather than a retryable query error.
-			// Tell the facade COMMIT is about to be sent: an abort or a silence deadline
-			// from here on has an ambiguous outcome, so the facade reports COMMIT_ABORTED /
-			// COMMIT_TIMEOUT instead of a plain ABORTED/TIMEOUT a caller might retry.
-			// An abort must stop the COMMIT from being sent - a dropped socket alone is not
-			// enough (the awaited operations above may have completed successfully).
+			// Tell the facade (via its onCommitting hook) that COMMIT is about to be sent: an
+			// abort or a silence deadline from here on has an ambiguous outcome, so the facade
+			// reports COMMIT_ABORTED / COMMIT_TIMEOUT instead of a plain ABORTED/TIMEOUT a
+			// caller might retry. An abort must stop the COMMIT from being sent - a dropped
+			// socket alone is not enough (the awaited operations above may have completed).
 			if (signal?.aborted) throw abortError(signal.reason)
-			callback({ kind: 'committing' })
+			onCommitting?.()
 			// The committing handler may itself abort synchronously (dropping the socket via
 			// onAbort); re-check before issuing COMMIT on a connection that is already gone.
 			if (signal?.aborted) throw abortError(signal.reason)
@@ -647,6 +646,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				const transaction = tx
 				let closed = false
+				// Every exec() promise is tracked so a fire-and-forget call (exec() without
+				// awaiting) is detected at COMMIT time and fails the transaction instead of
+				// committing over a statement whose outcome the caller never observed. The
+				// delete handlers keep the rejection observed (no unhandledRejection) and the
+				// set to pending promises only.
+				const inFlightExecs = new Set<Promise<unknown>>()
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					if (closed) throw toDbError(new Error('fb: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
@@ -681,9 +686,18 @@ export class FbAdapter implements IDbAdapterInternal {
 						throw toDbError(err, 'query')
 					}
 				}
+				// Pass a tracking wrapper (not exec itself) so a fire-and-forget call is
+				// caught at COMMIT time: the promise is added to inFlightExecs and removed
+				// when it settles.
+				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
+					const p = exec(query, params)
+					inFlightExecs.add(p)
+					p.then(() => { inFlightExecs.delete(p) }, () => { inFlightExecs.delete(p) })
+					return p
+				}
 				let result!: T
 				try {
-					result = await cb(exec, signal)
+					result = await cb(trackedExec, signal)
 				} catch (err) {
 					closed = true
 					// connLost already dropped the socket: rollback would hang on the dead
@@ -692,6 +706,16 @@ export class FbAdapter implements IDbAdapterInternal {
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
+				// Forbid fire-and-forget: the callback returned while an exec() was still in
+				// flight. Committing over it would fixate work the caller never observed and
+				// race the still-running statement. Wait for the abandoned statement (bounded
+				// by the transaction deadline / external abort), roll back, and fail without
+				// COMMIT.
+				if (inFlightExecs.size > 0) {
+					await Promise.allSettled([...inFlightExecs])
+					if (!signal.aborted && !connLost) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
+					return { ok: false, error: { message: 'fb: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
+				}
 				if (connLost) {
 					// The connection died before COMMIT; there is nothing to roll back and
 					// the commit cannot be sent. Report the loss instead of sending COMMIT

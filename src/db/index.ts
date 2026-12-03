@@ -485,7 +485,7 @@ export class DbConnection {
 			const abort = new AbortController()
 			let timer: ReturnType<typeof setTimeout> | undefined
 			let giveUp!: () => void
-			// Whether the adapter has signalled it is inside COMMIT (its `committing` event): an
+			// Whether the adapter has signalled it is inside COMMIT (its onCommitting hook): an
 			// abort or silence deadline from then on has an ambiguous outcome and must not be
 			// reported as a plain ABORTED / TIMEOUT a retry loop would re-run.
 			let committing = false
@@ -580,6 +580,18 @@ export class DbConnection {
 			// From here the connection is demonstrably busy: concurrent callers see _active > 0
 			// and skip the ping while a real query is running.
 			try {
+				// The adapter signals it is about to send COMMIT through this separate hook (not
+				// through the stream callback, so the consumer's event type stays TDbStreamEvent).
+				// From here an abort or deadline has an ambiguous outcome, so re-arm the silence
+				// timer to report COMMIT_TIMEOUT and let finishEarly remap an external abort to
+				// COMMIT_ABORTED. Only the FIRST signal arms: a repeated one must not reset the
+				// COMMIT deadline and give a misbehaving adapter unlimited time.
+				const onCommitting = (): void => {
+					if (!committing) {
+						committing = true
+						arm(idleTimeout, commitTimeoutError)
+					}
+				}
 				const run = adapter.execStream(query, params, (event) => {
 					if (settled) return
 					if (event.kind === 'finish') {
@@ -590,17 +602,6 @@ export class DbConnection {
 						// the adapter must not strand the caller by resolving late (or never) in
 						// its own teardown after the finish was already delivered.
 						giveUp()
-					} else if (event.kind === 'committing') {
-						// Internal adapter->facade marker (not forwarded to the consumer): the adapter is
-						// about to send COMMIT. From here an abort or deadline has an ambiguous outcome,
-						// so re-arm the silence timer to report COMMIT_TIMEOUT and let finishEarly remap an
-						// external abort to COMMIT_ABORTED. Only the FIRST marker arms: a repeated marker
-						// must not reset the COMMIT deadline and give a misbehaving adapter unlimited time.
-						if (!committing) {
-							committing = true
-							arm(idleTimeout, commitTimeoutError)
-						}
-						return
 					} else {
 						// Once inside COMMIT the adapter must not emit further data; if it does,
 						// that data must not downgrade the COMMIT deadline back to a plain timeout.
@@ -612,7 +613,7 @@ export class DbConnection {
 					// EventEmitter and become an uncaughtException or corrupt the driver, so it
 					// is caught and turned into the error of the final finish.
 					invokeConsumer(callback, event, (err) => finishEarly(toDbError(err, 'query')))
-				}, abort.signal)
+				}, abort.signal, onCommitting)
 				runStarted = true
 				// The adapter promise is raced against the timeout; when the timeout wins it is no
 				// longer awaited, so a rejection it produces later must not become a
@@ -813,9 +814,20 @@ export class DbConnection {
 		// The signal may have aborted right after the load resolved: do not open a
 		// transaction the caller has already given up on.
 		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
-		const startEpoch = this._suspectEpoch
+		// Reserve the slot, then share the same liveness admission as execStream: a tx started
+		// while a streaming query's ping is in flight must wait for it, because the ping probes
+		// the pool's NEXT socket - a tx racing it would grab exactly the half-open socket the
+		// ping is about to condemn.
 		this._active++
+		let startEpoch = this._suspectEpoch
 		try {
+			await this._ensureLiveness(adapter, signal)
+			// The epoch the tx's own outcome is compared against, read AFTER the ping (which may
+			// raise suspicion) so the tx's success cannot erase that suspicion.
+			startEpoch = this._suspectEpoch
+			// A cancel that arrived while the call waited on the shared ping must not open a
+			// transaction the caller already gave up on.
+			if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 			const res = await adapter.execTxDynamic(cb, timeoutMs, signal)
 			this._markUsed(res.ok ? undefined : res.error, startEpoch)
 			return res

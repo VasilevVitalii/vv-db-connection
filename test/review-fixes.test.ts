@@ -200,11 +200,11 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
 	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string }))
 
-	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'committing', 'finish'])
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')
 	assert.deepEqual(events[2]!.row, { V: 2 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
-	assert.equal((events[4] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
+	assert.equal((events[3] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
 })
 
 // --- 10. pg typmod decoding for bit/varbit and a negative numeric scale -------------------

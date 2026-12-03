@@ -1,5 +1,5 @@
 import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult } from 'pg'
-import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
@@ -211,7 +211,7 @@ export class PgAdapter implements IDbAdapterInternal {
 		try { internals.connection?.stream?.destroy() } catch {}
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
 		// Validate params and rewrite the query before borrowing a pool slot: buildQuery
 		// throws on a missing param, and a throw after connect() would occupy the slot
 		// (and route the error through a client that was never needed). Same order as
@@ -509,20 +509,14 @@ export class PgAdapter implements IDbAdapterInternal {
 				// The callback finished normally: close exec before COMMIT so a saved
 				// reference cannot run a statement after the transaction is committed.
 				closed = true
-				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves
-				// a statement in flight here. Committing would queue behind it - the commit
-				// deadline would start before COMMIT is actually sent, misreporting the outcome,
-				// and a failed fire-and-forget exec would be swallowed. Wait for every abandoned
-				// exec (bounded by the transaction deadline) and, if one failed, roll back and
-				// surface its error instead of committing over it.
+				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves a
+				// statement in flight here. Forbid it: committing over it would queue behind it and
+				// fixate work whose outcome the caller never observed. Wait for every abandoned exec
+				// (bounded by the transaction deadline), roll back, and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
-					const outcomes = await Promise.allSettled([...inFlightExecs])
-					const failed = outcomes.find((o) => o.status === 'rejected')
-					if (failed !== undefined) {
-						await rollback()
-						const reason = (failed as PromiseRejectedResult).reason
-						return { ok: false, error: isDbError(reason) ? reason : toDbError(reason, 'query') }
-					}
+					await Promise.allSettled([...inFlightExecs])
+					await rollback()
+					return { ok: false, error: { message: 'pg: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
 				try {
 					// The deadline may already have fired while cb was still running: if

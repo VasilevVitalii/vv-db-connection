@@ -1,5 +1,5 @@
 import oracledb from 'oracledb'
-import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbRes, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnOra } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, SQL_ATOM_ORA } from '../placeholders'
@@ -40,7 +40,10 @@ export function oraBind(p: TDbParam): OraBindValue {
 	if (!Object.prototype.hasOwnProperty.call(ORA_IN_TYPES, p.type)) throw new Error(`ora: unknown param type: ${p.type}`)
 	const t = ORA_IN_TYPES[p.type]
 	// An OUT bind carries no input value; INOUT keeps the caller's value as its in value.
-	return { dir, type: t, val: dir === oracledb.BIND_OUT ? undefined : p.value } as OraBindValue
+	// OUT/INOUT allocates the driver's default output buffer (200 bytes for strings/RAW) -
+	// maxSize overrides it, so a larger result must opt in or it truncates server-side.
+	const maxSize = p.direction === 'out' || p.direction === 'inout' ? p.maxSize : undefined
+	return { dir, type: t, val: dir === oracledb.BIND_OUT ? undefined : p.value, ...(maxSize !== undefined ? { maxSize } : {}) } as OraBindValue
 }
 
 function toSchema(meta: OraMetadata[]): TDbCol[] {
@@ -365,7 +368,7 @@ export class OraAdapter implements IDbAdapterInternal {
 		}
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal, onCommitting?: () => void): Promise<void> {
 		// Rewrite and validate the query before touching the pool: a "param not found" (or
 		// any other build error) must never hold a pool slot, matching fb validating before
 		// its attach. Like pg and fb, a build failure ends the call with a finish event
@@ -533,7 +536,7 @@ export class OraAdapter implements IDbAdapterInternal {
 								// from here on has an ambiguous outcome (the server may already apply the block),
 								// so the facade reports COMMIT_ABORTED / COMMIT_TIMEOUT instead of a plain ABORTED
 								// or TIMEOUT that a caller might retry.
-								callback({ kind: 'committing' })
+								onCommitting?.()
 								// The committing handler may itself abort synchronously (finish() published
 								// the outcome and onAbort may have broken the session); do not issue COMMIT
 								// on a cancelled call.
@@ -804,19 +807,14 @@ export class OraAdapter implements IDbAdapterInternal {
 				}
 				closed = true
 				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves a
-				// statement in flight here. Wait for it and inspect its OUTCOME: committing over a
-				// failed statement would fixate partial work and still report success. If it failed,
-				// roll back and surface the exec's own error; if it succeeded, the COMMIT below is
-				// safe. (The connection drain is bounded; this wait is not — a stuck abandoned
-				// statement is recovered by the commit deadline / external abort.)
+				// statement in flight here. Forbid it: committing over a statement whose outcome the
+				// caller never observed would fixate partial work and report success for changes the
+				// caller does not know about. Wait for the abandoned statement (bounded by the
+				// transaction deadline / external abort), roll back, and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
-					const outcomes = await Promise.allSettled([...inFlightExecs])
-					const failed = outcomes.find((o) => o.status === 'rejected')
-					if (failed !== undefined) {
-						await rollback()
-						const reason = (failed as PromiseRejectedResult).reason
-						return { ok: false, error: isDbError(reason) ? reason : toDbError(reason, 'query') }
-					}
+					await Promise.allSettled([...inFlightExecs])
+					await rollback()
+					return { ok: false, error: { message: 'ora: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
 				try {
 					// The deadline may already have fired while cb was still running: if

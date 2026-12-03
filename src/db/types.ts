@@ -10,10 +10,12 @@ export type TDbParam =
 	| { name: string; direction?: 'in'; value?: unknown; type?: string }
 	// A pure out parameter sends no input value; type is required so the driver has a type
 	// to allocate the output buffer with. value must be omitted (never on an OUT bind).
-	| { name: string; direction: 'out'; type: string; value?: never }
+	| { name: string; direction: 'out'; type: string; value?: never; maxSize?: number }
 	// inout sends the value as input and receives the result in TDbRes.outParams; both the
-	// input value and the type (for the output buffer) are required.
-	| { name: string; direction: 'inout'; type: string; value: unknown }
+	// input value and the type (for the output buffer) are required. maxSize (OUT/INOUT only)
+	// sizes the driver's output buffer for strings/RAW - the default is small (200 bytes), so
+	// a larger result must opt in.
+	| { name: string; direction: 'inout'; type: string; value: unknown; maxSize?: number }
 
 export type TDbCol = {
 	name: string
@@ -94,14 +96,6 @@ export type TDbStreamEvent =
 	| { kind: 'outParams'; params: Record<string, unknown> }
 	| { kind: 'finish'; error?: TDbError }
 
-// Adapter→facade stream event: TDbStreamEvent plus the internal 'committing' marker an
-// adapter emits right before it sends COMMIT. From that point an abort or a silence
-// deadline has an ambiguous outcome, so the facade remaps it to COMMIT_ABORTED /
-// COMMIT_TIMEOUT instead of a retryable code (see db/index.ts finishEarly). It is
-// consumed by the facade and never forwarded to the consumer's callback, so it is
-// deliberately NOT part of the public TDbStreamEvent.
-export type TAdapterStreamEvent = TDbStreamEvent | { kind: 'committing' }
-
 export type TDbTxResult = {
 	rows: Record<string, unknown>[]
 	// DML only, like TDbRes.rowsAffected: a SELECT leaves this unset — its row
@@ -157,10 +151,12 @@ export interface IDbAdapter {
 	close(): Promise<void>
 }
 
-// The adapter contract the facade consumes internally: IDbAdapter with its stream callback
-// widened to TAdapterStreamEvent, so the facade can see the internal 'committing' marker and
-// remap an abort/deadline during COMMIT. It is deliberately a separate type - consumers of
-// the public IDbAdapter never see the marker.
+// The adapter contract the facade consumes internally: IDbAdapter with an extra onCommitting
+// hook on execStream. The adapter calls onCommitting() right before it sends COMMIT, so the
+// facade can remap an abort/deadline during that phase to COMMIT_ABORTED / COMMIT_TIMEOUT.
+// It is deliberately a separate type - consumers of the public IDbAdapter never see the hook,
+// and the stream callback type stays exactly TDbStreamEvent (no internal marker leaks into the
+// public event contract).
 export type IDbAdapterInternal = Omit<IDbAdapter, 'execStream'> & {
-	execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void>
+	execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal, onCommitting?: () => void): Promise<void>
 }
