@@ -61,7 +61,8 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 		 FROM all_objects o
 		 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-		 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')`,
+		 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)`,
 		[p('schema', o.schema ?? null), p('table_name', o.table)],
 		o,
 	)
@@ -73,7 +74,8 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 			 FROM all_objects o
 			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')`,
+			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)`,
 			[p('schema', o.schema ?? null), p('table_name', o.table)],
 			o,
 		)
@@ -107,6 +109,42 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 	return { ok: true, result: head.result[0]! }
 }
 
+// Resolves a schema-only filter to ONE canonical owner name: the exact passed name first
+// (quoted identifiers keep their case), a case-insensitive fallback only when the exact
+// match is empty AND unambiguous. Callers then compare the owner with `=` (no UPPER()),
+// so `APP` and `"App"` no longer merge when an exact name was passed. `null` means the
+// schema does not exist — list methods answer with an empty result, matching mssql/pg.
+async function resolveOraSchema(db: DbConnection, o: MetaOpts, schema: string): Promise<TResult<string | null, TDbError>> {
+	const exact = await queryRows(
+		db,
+		`SELECT username AS name FROM all_users WHERE username = :schema AND oracle_maintained = 'N'`,
+		[p('schema', schema)],
+		o,
+	)
+	if (!exact.ok) return exact
+	if (exact.result.length > 0) return { ok: true, result: S(exact.result[0]!, 'name') }
+	const ciRows = await queryRows(
+		db,
+		`SELECT username AS name FROM all_users WHERE UPPER(username) = UPPER(:schema) AND oracle_maintained = 'N'`,
+		[p('schema', schema)],
+		o,
+	)
+	if (!ciRows.ok) return ciRows
+	const names = new Set(ciRows.result.map((r) => S(r, 'name')!))
+	if (names.size === 0) return { ok: true, result: null }
+	if (names.size > 1) {
+		return {
+			ok: false,
+			error: {
+				message: `ambiguous schema: ${schema} matches ${names.size} users (${[...names].join(', ')}); pass the exact name`,
+				kind: 'query',
+				code: 'AMBIGUOUS_OBJECT',
+			},
+		}
+	}
+	return { ok: true, result: [...names][0]! }
+}
+
 export const oraCatalog: CatalogAdapter = {
 	async listSchemas(db, o) {
 		const rows = await queryRows(
@@ -120,7 +158,15 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listTables(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND UPPER(t.owner) = UPPER(:schema)' : ''
+		let schemaClause = ''
+		const params: TDbParam[] = []
+		if (o.schema !== undefined) {
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			schemaClause = 'AND t.owner = :schema'
+			params.push(p('schema', owner.result))
+		}
 		const rows = await queryRows(
 			db,
 			`SELECT t.owner AS schema_name, t.table_name AS name, c.comments AS obj_comment
@@ -130,7 +176,7 @@ export const oraCatalog: CatalogAdapter = {
 			 WHERE 1=1 ${schemaClause}
 			   AND t.dropped = 'NO'
 			   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = t.owner AND m.mview_name = t.table_name)`,
-			o.schema !== undefined ? [p('schema', o.schema)] : [],
+			params,
 			o,
 		)
 		if (!rows.ok) return rows
@@ -140,7 +186,15 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listViews(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND UPPER(v.owner) = UPPER(:schema)' : ''
+		let schemaClause = ''
+		const params: TDbParam[] = []
+		if (o.schema !== undefined) {
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			schemaClause = 'AND v.owner = :schema'
+			params.push(p('schema', owner.result))
+		}
 		const rows = await queryRows(
 			db,
 			`SELECT v.owner AS schema_name, v.view_name AS name, c.comments AS obj_comment
@@ -148,7 +202,7 @@ export const oraCatalog: CatalogAdapter = {
 			 JOIN all_users u ON u.username = v.owner AND u.oracle_maintained = 'N'
 			 LEFT JOIN all_tab_comments c ON c.owner = v.owner AND c.table_name = v.view_name
 			 WHERE 1=1 ${schemaClause}`,
-			o.schema !== undefined ? [p('schema', o.schema)] : [],
+			params,
 			o,
 		)
 		if (!rows.ok) return rows
@@ -220,10 +274,11 @@ export const oraCatalog: CatalogAdapter = {
 		})
 
 		const desc: TableDescription = {
-			// Oracle без schema читает всех владельцев — дефолтной схемы нет, поэтому
-			// `null` возвращается честно (в отличие от mssql/pg с 'dbo'/'public').
-			schema: o.schema,
-			name: o.table,
+			// Возвращаем точную пару из каталога: запрос app.foo мог прочитать APP.FOO,
+			// и ответ должен нести фактическое написание, а не входное; поиск без схемы
+			// отдаёт уже известного владельца, а не null.
+			schema: owner,
+			name: objectName!,
 			objectType,
 			comment,
 			columns,
@@ -235,18 +290,24 @@ export const oraCatalog: CatalogAdapter = {
 	async listForeignKeys(db, o) {
 		const filters: string[] = []
 		const params: TDbParam[] = []
-		if (o.schema !== undefined && o.table !== undefined) {
-			// Пара сторон: иначе FK для A.X вернёт и FK между B.X и A.Y (кросс-схемное ложное срабатывание).
+		if (o.table !== undefined) {
+			// Точная пара (owner, table_name) на каждой стороне FK: resolveOraObject даёт
+			// один объект (exact → CI-однозначный), поэтому `"Foo"` не сливается с `FOO`,
+			// а поиск без схемы не смешивает одноимённые таблицы разных владельцев.
+			const obj = await resolveOraObject(db, { signal: o.signal, schema: o.schema ?? null, table: o.table })
+			if (!obj.ok) return obj
+			const owner = S(obj.result, 'schema_name')!
+			const tableName = S(obj.result, 'object_name')!
 			filters.push(
-				'((UPPER(con.owner) = UPPER(:schema) AND UPPER(con.table_name) = UPPER(:table_name)) OR (UPPER(rcon.owner) = UPPER(:schema) AND UPPER(rcon.table_name) = UPPER(:table_name)))',
+				'((con.owner = :owner AND con.table_name = :table_name) OR (rcon.owner = :owner AND rcon.table_name = :table_name))',
 			)
-			params.push(p('schema', o.schema), p('table_name', o.table))
+			params.push(p('owner', owner), p('table_name', tableName))
 		} else if (o.schema !== undefined) {
-			filters.push('(UPPER(con.owner) = UPPER(:schema) OR UPPER(rcon.owner) = UPPER(:schema))')
-			params.push(p('schema', o.schema))
-		} else if (o.table !== undefined) {
-			filters.push('(UPPER(con.table_name) = UPPER(:table_name) OR UPPER(rcon.table_name) = UPPER(:table_name))')
-			params.push(p('table_name', o.table))
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			filters.push('(con.owner = :owner OR rcon.owner = :owner)')
+			params.push(p('owner', owner.result))
 		}
 		const where = filters.length > 0 ? `AND ${filters.join(' AND ')}` : ''
 
@@ -326,9 +387,11 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
-				        ic.column_name AS column_name, ic.descend AS descend
+				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position
 				 FROM all_indexes i
 				 JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+				 LEFT JOIN all_ind_expressions ie
+				   ON ie.index_owner = i.owner AND ie.index_name = i.index_name AND ie.column_position = ic.column_position
 				 WHERE i.table_owner = :owner AND i.table_name = :table_name
 				 ORDER BY i.index_name, ic.column_position`,
 				[p('owner', owner), p('table_name', tableName)],
@@ -365,7 +428,9 @@ export const oraCatalog: CatalogAdapter = {
 				}
 				map.set(key, idx)
 			}
-			idx.columns.push({ name: S(r, 'column_name'), descending: S(r, 'descend')!.toUpperCase() === 'DESC' })
+			// Ключ функционального индекса — выражение (ALL_IND_EXPRESSIONS), а не колонка:
+			// имя системной колонки не выдаём за колонку таблицы.
+			idx.columns.push({ name: N(r, 'expr_position') != null ? null : S(r, 'column_name'), descending: S(r, 'descend')!.toUpperCase() === 'DESC' })
 		}
 		return { ok: true, result: [...map.values()] }
 	},
@@ -411,7 +476,7 @@ export const oraCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT con.constraint_name AS name, con.search_condition AS expression, con.generated AS generated
+				`SELECT con.constraint_name AS name, con.search_condition AS expression
 				 FROM all_constraints con
 				 WHERE con.owner = :owner AND con.table_name = :table_name AND con.constraint_type = 'C'
 				 ORDER BY con.constraint_name`,
@@ -420,10 +485,6 @@ export const oraCatalog: CatalogAdapter = {
 			)
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
-				// 'GENERATED NAME' marks Oracle having generated the constraint NAME, not
-				// that the constraint is a NOT NULL check. An unnamed user CHECK
-				// (col IS NOT NULL) gets a generated name too, so that pair is not a
-				// reliable signal of origin and dropping on it would hide real checks.
 				out.push({ name: S(r, 'name')!, type: 'check', columns: [], expression: S(r, 'expression') })
 			}
 		}
@@ -438,14 +499,22 @@ export const oraCatalog: CatalogAdapter = {
 				: o.kind === 'function'
 					? "AND o.object_type = 'FUNCTION'"
 					: "AND o.object_type IN ('PROCEDURE','FUNCTION')"
-		const schemaClause = o.schema !== undefined ? 'AND UPPER(o.owner) = UPPER(:schema)' : ''
+		let schemaClause = ''
+		const params: TDbParam[] = []
+		if (o.schema !== undefined) {
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			schemaClause = 'AND o.owner = :schema'
+			params.push(p('schema', owner.result))
+		}
 		const rows = await queryRows(
 			db,
 			`SELECT o.owner AS schema_name, o.object_name AS name, o.object_type AS object_type
 			 FROM all_objects o
 			 JOIN all_users u ON u.username = o.owner AND u.oracle_maintained = 'N'
 			 WHERE 1=1 ${kindClause} ${schemaClause}`,
-			o.schema !== undefined ? [p('schema', o.schema)] : [],
+			params,
 			o,
 		)
 		if (!rows.ok) return rows
@@ -462,18 +531,23 @@ export const oraCatalog: CatalogAdapter = {
 
 	async listTriggers(db, o) {
 		// A trigger lives in the schema of its owner, but belongs to the table it fires
-		// on. When filtering by a schema+table pair the schema is the TABLE's owner
-		// (t.table_owner); only a schema-only filter matches the trigger's own owner.
-		const schemaClause =
-			o.schema !== undefined
-				? o.table !== undefined
-					? 'AND UPPER(t.table_owner) = UPPER(:schema)'
-					: 'AND UPPER(t.owner) = UPPER(:schema)'
-				: ''
-		const tableClause = o.table !== undefined ? 'AND UPPER(t.table_name) = UPPER(:table_name)' : ''
+		// on. When filtering by a table the schema is the TABLE's owner (t.table_owner);
+		// only a schema-only filter matches the trigger's own owner (t.owner).
+		const filters: string[] = []
 		const params: TDbParam[] = []
-		if (o.schema !== undefined) params.push(p('schema', o.schema))
-		if (o.table !== undefined) params.push(p('table_name', o.table))
+		if (o.table !== undefined) {
+			const obj = await resolveOraObject(db, { signal: o.signal, schema: o.schema ?? null, table: o.table })
+			if (!obj.ok) return obj
+			filters.push('t.table_owner = :owner AND t.table_name = :table_name')
+			params.push(p('owner', S(obj.result, 'schema_name')!), p('table_name', S(obj.result, 'object_name')!))
+		} else if (o.schema !== undefined) {
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			filters.push('t.owner = :owner')
+			params.push(p('owner', owner.result))
+		}
+		const where = filters.length > 0 ? `AND ${filters.join(' AND ')}` : ''
 
 		const rows = await queryRows(
 			db,
@@ -481,7 +555,7 @@ export const oraCatalog: CatalogAdapter = {
 			        t.trigger_type AS trigger_type, t.status AS status, t.triggering_event AS triggering_event
 			 FROM all_triggers t
 			 JOIN all_users u ON u.username = t.owner AND u.oracle_maintained = 'N'
-			 WHERE 1=1 AND t.table_name IS NOT NULL ${schemaClause} ${tableClause}`,
+			 WHERE 1=1 AND t.table_name IS NOT NULL ${where}`,
 			params,
 			o,
 		)
@@ -490,11 +564,16 @@ export const oraCatalog: CatalogAdapter = {
 		const out: TriggerInfo[] = []
 		for (const r of rows.result) {
 			const tt = S(r, 'trigger_type')!.toUpperCase()
-			const timing = tt.startsWith('BEFORE')
-				? ('before' as const)
-				: tt.startsWith('INSTEAD')
-					? ('instead_of' as const)
-					: ('after' as const)
+			// COMPOUND-триггер не сводится к одной фазе (у него могут быть и BEFORE-, и
+			// AFTER-секции) — отдаём отдельное значение, а не подменяем его 'after'.
+			const timing =
+				tt === 'COMPOUND'
+					? ('compound' as const)
+					: tt.startsWith('BEFORE')
+						? ('before' as const)
+						: tt.startsWith('INSTEAD')
+							? ('instead_of' as const)
+							: ('after' as const)
 			const events = S(r, 'triggering_event')!
 				.split(' OR ')
 				.map((e) => e.trim().toLowerCase())
@@ -512,14 +591,22 @@ export const oraCatalog: CatalogAdapter = {
 	},
 
 	async listSequences(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND UPPER(s.sequence_owner) = UPPER(:schema)' : ''
+		let schemaClause = ''
+		const params: TDbParam[] = []
+		if (o.schema !== undefined) {
+			const owner = await resolveOraSchema(db, o, o.schema)
+			if (!owner.ok) return owner
+			if (owner.result === null) return { ok: true, result: [] }
+			schemaClause = 'AND s.sequence_owner = :schema'
+			params.push(p('schema', owner.result))
+		}
 		const rows = await queryRows(
 			db,
 			`SELECT s.sequence_owner AS schema_name, s.sequence_name AS name
 			 FROM all_sequences s
 			 JOIN all_users u ON u.username = s.sequence_owner AND u.oracle_maintained = 'N'
 			 WHERE 1=1 ${schemaClause}`,
-			o.schema !== undefined ? [p('schema', o.schema)] : [],
+			params,
 			o,
 		)
 		if (!rows.ok) return rows

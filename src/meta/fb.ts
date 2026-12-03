@@ -29,8 +29,14 @@ const FS = (r: Record<string, unknown>, k: string): string | null => {
 // null, чтобы вызывающий отбросил строку, вместо non-null assertion, который протащил бы
 // null в поле, типизированное как string (TableRef.name и т.п.).
 const FSN = (r: Record<string, unknown>, k: string): string | null => {
-	const v = FS(r, k)
-	return v === null || v === '' ? null : v
+	const v = ci(r, k)
+	if (v == null) return null
+	const t = toText(v)
+	if (t == null) return null
+	// Справа срезаем только пробелы заполнения CHAR: ведущие пробелы quoted identifier
+	// (" foo") значимы и не должны теряться при декодировании.
+	const s = t.replace(/ +$/, '')
+	return s === '' ? null : s
 }
 const N = (r: Record<string, unknown>, k: string): number | null => {
 	const v = ci(r, k)
@@ -60,7 +66,11 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 		o,
 	)
 	if (!exact.ok) return exact
-	if (exact.result.length > 0) return { ok: true, result: FSN(exact.result[0]!, 'relation_name')! }
+	if (exact.result.length > 0) {
+		const name = FSN(exact.result[0]!, 'relation_name')
+		if (name === null) return { ok: false, error: { message: `catalog row without relation name: ${table}`, kind: 'query', code: 'UNKNOWN' } }
+		return { ok: true, result: name }
+	}
 
 	const ciRows = await queryRows(
 		db,
@@ -75,7 +85,9 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 	if (ciRows.result.length > 1) {
 		return { ok: false, error: { message: `ambiguous object: ${table} matches ${ciRows.result.length} relations; pass the exact (possibly quoted) name`, kind: 'query', code: 'AMBIGUOUS_OBJECT' } }
 	}
-	return { ok: true, result: FSN(ciRows.result[0]!, 'relation_name')! }
+	const name = FSN(ciRows.result[0]!, 'relation_name')
+	if (name === null) return { ok: false, error: { message: `catalog row without relation name: ${table}`, kind: 'query', code: 'UNKNOWN' } }
+	return { ok: true, result: name }
 }
 
 function fbDataType(fieldType: number | null, subType: number | null): string {
@@ -128,7 +140,7 @@ function fbDataType(fieldType: number | null, subType: number | null): string {
  * в DDL (BEFORE UPDATE OR INSERT ≠ BEFORE INSERT OR UPDATE), поэтому таблица не
  * покрывает все комбинации — декодируем по формуле.
  *
- * Экспортируется для unit-тестов: значения 25 (BEFORE INSERT OR DELETE) и 11
+ * Экспортируется для unit-тестов: значения 11 (BEFORE INSERT OR UPDATE) и 17
  * (BEFORE UPDATE OR INSERT) различаются порядком событий, хотя состав совпадает.
  */
 export function fbTrigger(type: number): { timing: 'before' | 'after'; events: Array<'insert' | 'update' | 'delete'> } {
@@ -205,7 +217,7 @@ export const fbCatalog: CatalogAdapter = {
 		// не сливал объекты, различающиеся только регистром.
 		const exact = await queryRows(
 			db,
-			`SELECT r.RDB$RELATION_NAME AS relation_name, r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
+			`SELECT r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment
 			 FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
 			[p('table', o.table)],
 			o,
@@ -215,7 +227,7 @@ export const fbCatalog: CatalogAdapter = {
 		if (head.length === 0) {
 			const ciRows = await queryRows(
 				db,
-				`SELECT r.RDB$RELATION_NAME AS relation_name, r.RDB$VIEW_BLR AS view_blr, r.RDB$DESCRIPTION AS comment
+				`SELECT r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment
 				 FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
 				[p('table', o.table)],
 				o,
@@ -241,7 +253,10 @@ export const fbCatalog: CatalogAdapter = {
 			}
 		}
 
-		const relName = FSN(head[0]!, 'relation_name')!
+		const relName = FSN(head[0]!, 'relation_name')
+		if (relName === null) {
+			return { ok: false, error: { message: `catalog row without relation name: ${o.table}`, kind: 'query', code: 'UNKNOWN' } }
+		}
 		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
@@ -273,7 +288,7 @@ export const fbCatalog: CatalogAdapter = {
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		const objectType: 'table' | 'view' = FS(head[0]!, 'view_blr') !== null ? 'view' : 'table'
+		const objectType: 'table' | 'view' = N(head[0]!, 'is_view') === 1 ? 'view' : 'table'
 		const comment = FS(head[0]!, 'comment')
 		const pkNames: string[] = []
 		for (const r of pk.result) {
@@ -449,6 +464,7 @@ export const fbCatalog: CatalogAdapter = {
 			if (indexName !== null) pkIndexes.add(indexName)
 		}
 		const map = new Map<string, IndexInfo>()
+		const descending = new Map<string, boolean>()
 		for (const r of rows.result) {
 			const name = FSN(r, 'name')
 			if (name === null) continue
@@ -456,8 +472,10 @@ export const fbCatalog: CatalogAdapter = {
 			if (!idx) {
 				idx = { name, unique: N(r, 'unique_flag') === 1, primary: pkIndexes.has(name), columns: [] }
 				map.set(name, idx)
+				// Направление задаётся для всего индекса — читаем один раз при создании записи.
+				descending.set(name, N(r, 'index_type') === 1)
 			}
-			idx.columns.push({ name: FS(r, 'column_name'), descending: N(r, 'index_type') === 1 })
+			idx.columns.push({ name: FSN(r, 'column_name'), descending: descending.get(name) ?? false })
 		}
 		return { ok: true, result: [...map.values()] }
 	},

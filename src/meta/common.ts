@@ -16,7 +16,8 @@ export async function queryRows(
 }
 /** Родное имя типа: обрезка пробелов, нижний регистр и срез хвоста длины `(n)`/`(n,m)`. */
 export function baseTypeName(raw: string): string {
-	return raw.trim().toLowerCase().replace(/\([^)]*\)$/, '')
+	// Финальный trim: `VARCHAR (20)` после среза модификатора оставляет пробел перед ним.
+	return raw.trim().toLowerCase().replace(/\([^)]*\)$/, '').trim()
 }
 
 /** Единая классификация типов. */
@@ -45,7 +46,8 @@ function mssqlCategory(t: string): TypeCategory {
 	if (['decimal', 'numeric', 'money', 'smallmoney'].includes(t)) return 'decimal'
 	if (['float', 'real'].includes(t)) return 'float'
 	if (['char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext', 'xml'].includes(t)) return 'string'
-	if (['binary', 'varbinary', 'image'].includes(t)) return 'binary'
+	// rowversion и его синоним timestamp — восьмибайтовые двоичные значения, а не время.
+	if (['binary', 'varbinary', 'image', 'rowversion', 'timestamp'].includes(t)) return 'binary'
 	if (t === 'bit') return 'boolean'
 	if (t === 'date') return 'date'
 	if (t === 'time') return 'time'
@@ -56,7 +58,9 @@ function mssqlCategory(t: string): TypeCategory {
 function pgCategory(t: string): TypeCategory {
 	// Strip the array suffix and the type modifier. The modifier may carry a negative
 	// scale (numeric(10,-2)) and whitespace, both of which must not defeat the strip.
-	const base = t.replace(/\[\]$/, '').replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '')
+	// Collapsing whitespace afterwards turns `timestamp (3) with time zone` into
+	// `timestamp with time zone`, which the classifier below does recognise.
+	const base = t.replace(/\[\]$/, '').replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '').replace(/\s+/g, ' ').trim()
 	if (['smallint', 'integer', 'bigint'].includes(base)) return 'integer'
 	if (['numeric', 'money'].includes(base)) return 'decimal'
 	if (['real', 'double precision'].includes(base)) return 'float'
@@ -76,8 +80,8 @@ function oraCategory(t: string, scale?: number | null): TypeCategory {
 	if (['char', 'varchar2', 'nchar', 'nvarchar2', 'clob', 'nclob', 'long'].includes(t)) return 'string'
 	if (['raw', 'blob', 'bfile', 'long raw'].includes(t)) return 'binary'
 	if (t === 'boolean') return 'boolean'
-	// Oracle DATE содержит время
-	if (t === 'date' || t.startsWith('timestamp') || t.startsWith('interval')) return 'timestamp'
+	// Oracle DATE содержит время; INTERVAL описывает длительность, а не момент времени.
+	if (t === 'date' || t.startsWith('timestamp')) return 'timestamp'
 	return 'other'
 }
 

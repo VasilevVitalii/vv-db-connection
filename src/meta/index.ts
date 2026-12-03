@@ -32,7 +32,6 @@ export type {
 	RoutineRef,
 	TriggerInfo,
 	SequenceRef,
-	CatalogAdapter,
 } from './types'
 
 const catalogs: Record<TDbKind, CatalogAdapter> = {
@@ -48,9 +47,12 @@ const catalogs: Record<TDbKind, CatalogAdapter> = {
 // for such a connection - { ok: false, error: { kind: 'connect' } } - instead of throwing
 // a TypeError out of the catalog lookup.
 function unsupportedCatalog(kind: TDbKind): CatalogAdapter {
+	// JSON.stringify throws for bigint, and a non-string kind would be coerced to a
+	// property key by the lookup — both must answer TResult, never throw.
+	const label = typeof kind === 'string' ? JSON.stringify(kind) : '<non-string>'
 	const fail = <T>(): Promise<TResult<T, TDbError>> => Promise.resolve({
 		ok: false,
-		error: { message: `unsupported db kind: ${JSON.stringify(kind)}`, kind: 'connect' },
+		error: { message: `unsupported db kind: ${label}`, kind: 'connect' },
 	})
 	return {
 		listSchemas: fail,
@@ -66,11 +68,15 @@ function unsupportedCatalog(kind: TDbKind): CatalogAdapter {
 	}
 }
 
-export function getCatalog(kind: TDbKind): CatalogAdapter {
+// Модульный (не экспортируемый): каталоги — общие синглтоны, мутация любого из них
+// затронула бы все экземпляры DbMeta для этого kind, поэтому наружу они не отдаются.
+function getCatalog(kind: TDbKind): CatalogAdapter {
 	// Own-property check: a plain lookup like catalogs['constructor'] finds
 	// Object.prototype's member and would return it as if it were a catalog, so an unknown
 	// kind named after a prototype member threw a TypeError instead of answering TResult.
-	const catalog = Object.hasOwn(catalogs, kind)
+	// String guard: non-string kind would be coerced to a property key (throwing for
+	// bigint/objects).
+	const catalog = typeof kind === 'string' && Object.hasOwn(catalogs, kind)
 		? (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
 		: undefined
 	return catalog ?? unsupportedCatalog(kind)
@@ -85,6 +91,17 @@ const bySchemaName = <T extends { schema: string | null; name: string }>(a: T, b
 	const sb = b.schema ?? ''
 	if (sa !== sb) return sa < sb ? -1 : 1
 	return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+}
+// Одноимённые внешние ключи и триггеры на разных таблицах (и одноимённые процедуры и
+// функции) до сортировки стояли бы в произвольном порядке драйвера — tie-break по
+// таблице / по kind делает вывод детерминированным.
+const bySchemaNameTable = <T extends { schema: string | null; name: string; table: string }>(a: T, b: T): number => {
+	const base = bySchemaName(a, b)
+	return base !== 0 ? base : a.table < b.table ? -1 : a.table > b.table ? 1 : 0
+}
+const bySchemaNameKind = <T extends { schema: string | null; name: string; kind: string }>(a: T, b: T): number => {
+	const base = bySchemaName(a, b)
+	return base !== 0 ? base : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0
 }
 
 /**
@@ -116,14 +133,13 @@ export class DbMeta {
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
 	}
 
-	async describeTable(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<TableDescription, TDbError>> {
-		const r = await this._catalog.describeTable(this._db, { ...o, schema: o.schema ?? null })
-		return r
+	describeTable(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<TableDescription, TDbError>> {
+		return this._catalog.describeTable(this._db, { ...o, schema: o.schema ?? null })
 	}
 
 	async listForeignKeys(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<ForeignKey[], TDbError>> {
 		const r = await this._catalog.listForeignKeys(this._db, o)
-		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTable) } : r
 	}
 
 	async listIndexes(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<IndexInfo[], TDbError>> {
@@ -142,12 +158,12 @@ export class DbMeta {
 		o: MetaOpts & { schema?: string; kind?: 'procedure' | 'function' } = {},
 	): Promise<TResult<RoutineRef[], TDbError>> {
 		const r = await this._catalog.listRoutines(this._db, o)
-		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameKind) } : r
 	}
 
 	async listTriggers(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<TriggerInfo[], TDbError>> {
 		const r = await this._catalog.listTriggers(this._db, o)
-		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTable) } : r
 	}
 
 	async listSequences(o: MetaOpts & { schema?: string } = {}): Promise<TResult<SequenceRef[], TDbError>> {

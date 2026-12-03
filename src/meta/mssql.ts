@@ -24,7 +24,7 @@ const N = (r: Record<string, unknown>, k: string): number | null => (r[k] == nul
 // различает любые значения.
 const gkey = (...parts: Array<string | null>): string => JSON.stringify(parts)
 
-const NON_SYSTEM = `(s.name NOT IN ('sys','INFORMATION_SCHEMA') AND s.name NOT LIKE 'db[_]%')`
+const NON_SYSTEM = `(s.name NOT IN ('sys','INFORMATION_SCHEMA'))`
 
 /** Длина строкового/бинарного столбца: null для LOB/max; для n*-типов — символы. */
 function mssqlLength(dataType: string, maxLength: number | null): number | null {
@@ -118,14 +118,17 @@ export const mssqlCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.name AS name, ty.name AS data_type,
+				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
-				        c.is_nullable AS is_nullable, dc.definition AS default_value,
+				        c.is_nullable AS is_nullable, COALESCE(dc.definition, sm.definition) AS default_value,
 				        CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+				 JOIN sys.types bt ON bt.user_type_id = ty.system_type_id
 				 JOIN sys.objects o ON o.object_id = c.object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+				 LEFT JOIN sys.sql_modules sm ON sm.object_id = c.default_object_id
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
@@ -141,7 +144,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 				 JOIN sys.objects o ON o.object_id = ic.object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
-				 WHERE i.is_primary_key = 1 AND o.name = :table AND s.name = :schema
+				 WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0 AND o.name = :table AND s.name = :schema
 				 ORDER BY ic.key_ordinal`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -157,21 +160,24 @@ export const mssqlCatalog: CatalogAdapter = {
 			return { ok: false, error: { message: `no such object: ${schema}.${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
 		}
 
-		const objType = head.result.length > 0 ? S(head.result[0]!, 'object_type') : null
-		const objectType: 'table' | 'view' = objType === 'V' ? 'view' : 'table'
-		const comment = head.result.length > 0 ? S(head.result[0]!, 'comment') : null
+		const headRow = head.result[0]!
+		const objectType: 'table' | 'view' = S(headRow, 'object_type') === 'V' ? 'view' : 'table'
+		const comment = S(headRow, 'comment')
 		const pkNames = pk.result.map((r) => String(r.name))
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
 			const dataType = baseTypeName(String(r.data_type))
-			const cat = typeCategory('mssql', dataType)
+			// Категория и размеры — от базового системного типа: alias над nvarchar(50)
+			// иначе потерял бы строковую категорию и длину (имя пользовательского типа).
+			const baseType = baseTypeName(S(r, 'base_type_name') ?? String(r.data_type))
+			const cat = typeCategory('mssql', baseType)
 			const isStrBin = cat === 'string' || cat === 'binary'
 			return {
 				position: N(r, 'position') ?? 0,
 				name: String(r.name),
 				dataType,
 				typeCategory: cat,
-				length: isStrBin ? mssqlLength(dataType, N(r, 'max_length')) : null,
+				length: isStrBin ? mssqlLength(baseType, N(r, 'max_length')) : null,
 				precision: cat === 'decimal' ? N(r, 'precision') : null,
 				scale: cat === 'decimal' ? N(r, 'scale') : null,
 				nullable: B(r, 'is_nullable'),
@@ -290,7 +296,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
-			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND ic.is_included_column = 0
+			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND (i.type IN (5, 6) OR ic.is_included_column = 0)
 			 ORDER BY i.name, ic.key_ordinal`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -324,7 +330,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 				 JOIN sys.objects o ON o.object_id = kc.parent_object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
-				 WHERE o.name = :table AND s.name = :schema AND kc.type IN ('PK','UQ')
+				 WHERE o.name = :table AND s.name = :schema AND kc.type IN ('PK','UQ') AND ic.key_ordinal > 0
 				 ORDER BY kc.name, ic.key_ordinal`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -375,10 +381,10 @@ export const mssqlCatalog: CatalogAdapter = {
 	async listRoutines(db, o) {
 		const kindClause =
 			o.kind === 'procedure'
-				? "AND o.type = 'P'"
+				? "AND o.type IN ('P','PC')"
 				: o.kind === 'function'
-					? "AND o.type IN ('FN','IF','TF')"
-					: "AND o.type IN ('P','FN','IF','TF')"
+					? "AND o.type IN ('FN','IF','TF','FS','FT')"
+					: "AND o.type IN ('P','PC','FN','IF','TF','FS','FT')"
 		const schemaClause = o.schema !== undefined ? 'AND s.name = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
@@ -396,7 +402,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			out.push({
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
-				kind: type === 'P' ? 'procedure' : 'function',
+				kind: type === 'P' || type === 'PC' ? 'procedure' : 'function',
 			})
 		}
 		return { ok: true, result: out }

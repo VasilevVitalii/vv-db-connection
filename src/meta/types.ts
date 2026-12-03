@@ -90,8 +90,8 @@ export interface TriggerInfo {
 	schema: string | null
 	name: string
 	table: string
-	timing: 'before' | 'after' | 'instead_of'
-	events: Array<'insert' | 'update' | 'delete'>
+	timing: 'before' | 'after' | 'instead_of' | 'compound'
+	events: Array<'insert' | 'update' | 'delete' | 'truncate'>
 	enabled: boolean
 }
 
@@ -104,9 +104,9 @@ export interface SequenceRef {
  * Контракт адаптера каталога.
  *
  * `schema: string | null` в describeTable/listIndexes/listConstraints: mssql/pg при
- * `null` подставляют дефолтную схему ('dbo'/'public') и возвращают фактическое
- * значение; Oracle/Firebird под `null` читают всех владельцев (дефолтной схемы у
- * Oracle нет, у Firebird схем нет) и честно возвращают `null`.
+ * `null` подставляют дефолтную схему ('dbo'/'public'); Oracle под `null` читает всех
+ * владельцев (дефолтной схемы нет) и возвращает владельца, найденного в каталоге;
+ * Firebird под `null` читает все объекты (схем нет) и возвращает `null`.
  *
  * Каждый метод возвращает TResult — ошибка не бросается, а приходит как
  * `{ ok: false, error: TDbError }`, консистентно с exec/version/ping.

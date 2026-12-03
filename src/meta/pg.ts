@@ -43,7 +43,9 @@ function refAction(code: string | null): ReferentialAction {
 /** Имя типа: ARRAY/USER-DEFINED → читаемое имя из format_type (иначе `_int4` вместо `integer[]`). */
 function pgDataType(dataType: string, udtName: string | null, fmtType: string | null): string {
 	const t = dataType.toLowerCase()
-	if (t === 'array' || t === 'user-defined') return (fmtType ?? udtName ?? dataType).toLowerCase()
+	// Сохраняем написание из каталога: quoted identifier "Status"[] не должен терять
+	// регистр — нормализацию для классификации typeCategory делает отдельно.
+	if (t === 'array' || t === 'user-defined') return fmtType ?? udtName ?? dataType
 	return t
 }
 
@@ -95,7 +97,7 @@ export const pgCatalog: CatalogAdapter = {
 
 	async describeTable(db, o) {
 		const schema = o.schema ?? 'public'
-		const [head, cols, pk, comments] = await Promise.all([
+		const [head, cols, pk] = await Promise.all([
 			queryRows(
 				db,
 				// Only what this API describes: an unconstrained pg_class lookup reported a
@@ -131,9 +133,10 @@ export const pgCatalog: CatalogAdapter = {
 				        END AS data_type,
 				        t.typname AS udt_name,
 				        format_type(a.atttypid, a.atttypmod) AS fmt_type,
-				        information_schema._pg_char_max_length(a.atttypid, a.atttypmod) AS char_len,
-				        information_schema._pg_numeric_precision(a.atttypid, a.atttypmod) AS num_precision,
-				        information_schema._pg_numeric_scale(a.atttypid, a.atttypmod) AS num_scale,
+				        format_type(bt.oid, NULL) AS base_fmt,
+				        information_schema._pg_char_max_length(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS char_len,
+				        information_schema._pg_numeric_precision(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS num_precision,
+				        information_schema._pg_numeric_scale(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS num_scale,
 				        CASE WHEN a.attnotnull OR EXISTS (
 				          WITH RECURSIVE dom AS (
 				            SELECT d.typnotnull, d.typbasetype, d.typtype
@@ -147,12 +150,26 @@ export const pgCatalog: CatalogAdapter = {
 				          )
 				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
 				        ) THEN 'NO' ELSE 'YES' END AS is_nullable,
-				        pg_get_expr(d.adbin, d.adrelid) AS default_value
+				        CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) ELSE NULL END AS default_value,
+				        col_description(a.attrelid, a.attnum) AS comment
 				 FROM pg_attribute a
 				 JOIN pg_class c ON c.oid = a.attrelid
 				 JOIN pg_namespace n ON n.oid = c.relnamespace
 				 JOIN pg_type t ON t.oid = a.atttypid
 				 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+				 LEFT JOIN LATERAL (
+				   WITH RECURSIVE bt AS (
+				     SELECT oid, typbasetype, typtype, typname
+				     FROM pg_type
+				     WHERE oid = a.atttypid
+				     UNION ALL
+				     SELECT p.oid, p.typbasetype, p.typtype, p.typname
+				     FROM pg_type p
+				     JOIN bt ON p.oid = bt.typbasetype
+				     WHERE bt.typtype = 'd'
+				   )
+				   SELECT oid, typname FROM bt WHERE typtype <> 'd' LIMIT 1
+				 ) bt ON true
 				 WHERE c.relname = :table AND n.nspname = :schema AND a.attnum > 0 AND NOT a.attisdropped
 				 ORDER BY a.attnum`,
 				[p('table', o.table), p('schema', schema)],
@@ -171,21 +188,10 @@ export const pgCatalog: CatalogAdapter = {
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),
-			queryRows(
-				db,
-				`SELECT a.attname AS name, col_description(a.attrelid, a.attnum) AS comment
-				 FROM pg_attribute a
-				 JOIN pg_class c ON c.oid = a.attrelid
-				 JOIN pg_namespace n ON n.oid = c.relnamespace
-				 WHERE c.relname = :table AND n.nspname = :schema AND a.attnum > 0 AND NOT a.attisdropped`,
-				[p('table', o.table), p('schema', schema)],
-				o,
-			),
 		])
 		if (!head.ok) return head
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
-		if (!comments.ok) return comments
 
 		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
 		// проглотил бы опечатку в имени схемы/таблицы.
@@ -193,16 +199,17 @@ export const pgCatalog: CatalogAdapter = {
 			return { ok: false, error: { message: `no such object: ${schema}.${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
 		}
 
-		const relkind = head.result.length > 0 ? String(head.result[0]!.relkind) : 'r'
+		const headRow = head.result[0]!
+		const relkind = String(headRow.relkind)
 		const objectType: 'table' | 'view' = relkind === 'v' || relkind === 'm' ? 'view' : 'table'
-		const comment = head.result.length > 0 ? S(head.result[0]!, 'comment') : null
+		const comment = S(headRow, 'comment')
 		const pkNames = pk.result.map((r) => String(r.name))
-		const commentMap = new Map<string, string | null>()
-		for (const r of comments.result) commentMap.set(String(r.name), S(r, 'comment'))
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
 			const dataType = pgDataType(String(r.data_type), S(r, 'udt_name'), S(r, 'fmt_type'))
-			const cat = typeCategory('pg', dataType)
+			// Категория и размеры — от базового типа (у домена и его имени своих нет);
+			// dataType при этом сохраняет объявленное имя (домен, quoted identifier).
+			const cat = typeCategory('pg', S(r, 'base_fmt') ?? dataType)
 			return {
 				position: N(r, 'position') ?? 0,
 				name: String(r.name),
@@ -214,7 +221,7 @@ export const pgCatalog: CatalogAdapter = {
 				nullable: String(r.is_nullable).toUpperCase() === 'YES',
 				defaultValue: S(r, 'default_value'),
 				isPrimaryKey: pkNames.includes(String(r.name)),
-				comment: commentMap.get(String(r.name)) ?? null,
+				comment: S(r, 'comment'),
 			}
 		})
 
@@ -329,7 +336,7 @@ export const pgCatalog: CatalogAdapter = {
 			 JOIN pg_namespace n ON n.oid = t.relnamespace
 			 CROSS JOIN LATERAL unnest(ix.indkey::int2[], ix.indoption::int2[]) WITH ORDINALITY AS u(attnum, opt, ord)
 			 LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
-			 WHERE t.relname = :table AND n.nspname = :schema AND u.ord <= ix.indnkeyatts
+			 WHERE t.relname = :table AND n.nspname = :schema AND ix.indisvalid AND u.ord <= ix.indnkeyatts
 			 ORDER BY i.relname, u.ord`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -429,8 +436,14 @@ export const pgCatalog: CatalogAdapter = {
 			o,
 		)
 		if (!rows.ok) return rows
+		const seen = new Set<string>()
 		const out: RoutineRef[] = []
 		for (const r of rows.result) {
+			// Перегрузки одного имени неразличимы в RoutineRef (без сигнатуры) — по одной
+			// записи на (схема, имя, вид), чтобы дубликаты не плодились.
+			const key = gkey(S(r, 'schema_name'), String(r.name), String(r.prokind))
+			if (seen.has(key)) continue
+			seen.add(key)
 			out.push({
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
@@ -464,10 +477,11 @@ export const pgCatalog: CatalogAdapter = {
 		for (const r of rows.result) {
 			const tg = Number(r.tgtype)
 			const timing = (tg & 2) !== 0 ? ('before' as const) : (tg & 64) !== 0 ? ('instead_of' as const) : ('after' as const)
-			const events: Array<'insert' | 'update' | 'delete'> = []
+			const events: Array<'insert' | 'update' | 'delete' | 'truncate'> = []
 			if ((tg & 4) !== 0) events.push('insert')
 			if ((tg & 16) !== 0) events.push('update')
 			if ((tg & 8) !== 0) events.push('delete')
+			if ((tg & 32) !== 0) events.push('truncate')
 			out.push({
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
