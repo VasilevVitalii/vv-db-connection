@@ -4,7 +4,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEven
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, awaitWithSignal } from '../helpers'
 
 // The done-watchdog window for a transaction exec with NO deadline (a bare
 // execTxDynamic). Aligns with the driver's own default requestTimeout (15s — see
@@ -36,9 +36,13 @@ function buildMssqlQuery(query: string, params: TDbParam[]): string {
 // becomes NVarChar - so a caller can pin the exact type here. Unknown names throw before
 // the query is sent rather than failing server-side.
 export function mssqlType(name: string): () => ISqlType {
-	const t = (sql.TYPES as unknown as Record<string, (() => ISqlType) | undefined>)[name]
-	if (t === undefined) throw new Error(`mssql: unknown param type: ${name}`)
-	return t
+	// sql.TYPES[name] also resolves inherited properties (e.g. 'toString' from
+	// Object.prototype), so require an OWN property whose value is a function - a real
+	// driver-declared type factory - rather than just `t !== undefined`.
+	const types = sql.TYPES as unknown as Record<string, unknown>
+	const t = types[name]
+	if (typeof t !== 'function' || !Object.prototype.hasOwnProperty.call(sql.TYPES, name)) throw new Error(`mssql: unknown param type: ${name}`)
+	return t as () => ISqlType
 }
 
 // Validates a param without needing a request, so execStream can reject bad params
@@ -50,6 +54,20 @@ function assertMssqlParam(p: TDbParam): void {
 	// binding an undefined value and inserting NULL.
 	if (p.direction !== undefined && p.direction !== 'in') throw new Error(`mssql: ${p.direction} parameters are not supported`)
 	if (p.type !== undefined) mssqlType(p.type)
+}
+
+// Rejects a duplicate parameter name before any param is registered on the request.
+// T-SQL identifiers are case-insensitive, so the check is case-insensitive too. The
+// driver's own input() would throw mid-registration; rejecting up front keeps a bad
+// batch from holding a pool slot (streaming) or from being sent mid-stream (transaction),
+// and both paths share the one validator.
+function assertNoDuplicateParams(params: TDbParam[]): void {
+	const seen = new Set<string>()
+	for (const p of params) {
+		const lower = p.name.toLowerCase()
+		if (seen.has(lower)) throw new Error(`mssql: duplicate param name: ${p.name}`)
+		seen.add(lower)
+	}
 }
 
 export function mssqlInput(request: sql.Request, p: TDbParam): void {
@@ -182,22 +200,31 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// never strands a borrowed slot. assertMssqlParam checks direction/type;
 			// request.input() additionally throws on a duplicate name (T-SQL identifiers are
 			// case-insensitive), so reject those here too.
-			const seen = new Set<string>()
-			for (const p of params) {
-				assertMssqlParam(p)
-				const lower = p.name.toLowerCase()
-				if (seen.has(lower)) throw new Error(`mssql: duplicate param name: ${p.name}`)
-				seen.add(lower)
-			}
+			for (const p of params) assertMssqlParam(p)
+			assertNoDuplicateParams(params)
 		} catch (err) {
 			try { callback({ kind: 'finish', error: toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
 
+		// An already-aborted caller must not even start connecting: report 'aborted' at
+		// once instead of holding (and possibly failing) a connect that nobody wants.
+		if (signal?.aborted) {
+			try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+			return
+		}
 		let pool: sql.ConnectionPool
 		try {
-			pool = await this.pool()
+			// awaitWithSignal lets a caller aborting mid-connect return at once without
+			// closing the shared pool (other execStream calls keep using it).
+			pool = await awaitWithSignal(this.pool(), signal)
 		} catch (err) {
+			// The abort wins over a connect failure: if the caller cancelled while
+			// connect() was still in flight, report 'aborted', not 'connect'.
+			if (signal?.aborted) {
+				try { callback({ kind: 'finish', error: abortError(signal.reason) }) } catch { /* the consumer's finish handler threw */ }
+				return
+			}
 			try { callback({ kind: 'finish', error: toDbError(err, 'connect') }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
@@ -292,7 +319,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// 'error', and an ignored rejection would strand the call (no finish). The
 			// settle is guarded by `done`, so a later 'error'/'done' cannot double-fire.
 			// Mocks using the callback-only shape return undefined - guard the chain.
-			request.query(q)?.catch((err: unknown) => settle(toDbError(err, 'query')))
+			try {
+				request.query(q)?.catch((err: unknown) => settle(toDbError(err, 'query')))
+			} catch (err) {
+				// query() can throw synchronously (not just return a rejecting promise); the
+				// catch chain above would miss that, skipping settle() and leaving the abort
+				// listener dangling with no finish.
+				settle(toDbError(err, 'query'))
+			}
 		})
 	}
 
@@ -303,10 +337,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// its own pool here rather than the shared one used by execStream.
 			let pool: sql.ConnectionPool
 			let tx: sql.Transaction | undefined
-			// Set when the exec watchdog tears the socket down ('done' never arrived): the
-			// rollback in the catches below must then be skipped, or it would run on a dead
-			// socket and — with no deadline to bound it — hang.
-			let tornDown = false
+			// The exec watchdog error, set when it tears the socket down ('done' never
+			// arrived). It carries the watchdog error so a later exec() and the COMMIT below
+			// can surface it instead of running on a dead connection; the rollbacks in the
+			// catches below must also be skipped (they would run on a dead socket and — with no
+			// deadline to bound them — hang).
+			let tornDown: TDbError | undefined
 			// True once the commit is acknowledged and the pool's release has been handed to
 			// the background (see the success path below); the finally must not close() it a
 			// second time. Declared OUTSIDE the try so it is in scope in the finally.
@@ -341,6 +377,11 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			try {
 				tx = new sql.Transaction(pool)
 				await tx.begin()
+				// begin() may resolve after the deadline fired mid-acquire: teardown already
+				// ripped the socket (and handed pool.close() to the background). Re-check before
+				// running the callback so it does not execute side effects after the caller
+				// already holds 'aborted'.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				const transaction = tx
 				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
@@ -349,11 +390,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// a statement on it (deterministic, not just via the socket teardown).
 					if (closed) throw toDbError(new Error('mssql: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
+					// The watchdog already tore the socket down: a later exec must surface that
+					// error instead of running a statement on a dead connection.
+					if (tornDown) throw tornDown
 					const req = new sql.Request(transaction)
 					req.stream = true
 					let q: string
 					try {
 						q = buildMssqlQuery(query, params)
+						assertNoDuplicateParams(params)
 						for (const p of params) mssqlInput(req, p)
 					} catch (err) {
 						// buildMssqlQuery/mssqlInput throw synchronously on a missing/out/
@@ -445,9 +490,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 								if (settled) return
 								settled = true
 								signal.removeEventListener('abort', onAbort)
-								tornDown = true
+								tornDown = toDbError(error.err ?? new Error(`mssql: no activity from the driver within ${windowMs}ms`), 'query')
 								teardown()
-								reject(toDbError(error.err ?? new Error(`mssql: no activity from the driver within ${windowMs}ms`), 'query'))
+								reject(tornDown)
 							}, windowMs)
 						}
 						req.on('recordset', armWatchdog)
@@ -459,7 +504,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// (before 'done' frees the connection); rejecting here would run the
 						// rollback below on a connection the failed request still holds. Record
 						// it and let the 'done' listener reject once the connection is free.
+						try {
 						req.query(q).catch((err) => { error.err = err; armWatchdog() })
+					} catch (err) {
+						// A synchronous throw from query() must not escape the executor and
+						// skip removing onAbort: record it and arm the watchdog so the 'done'
+						// listener still settles (or the watchdog cuts a request that never
+						// emits 'done').
+						error.err = err instanceof Error ? err : new Error(String(err))
+						armWatchdog()
+					}
 						// Arm the watchdog for the statement's whole lifetime, not just after the
 						// first event: a statement silent from the very first moment (a dead
 						// socket right after send, a WAITFOR with nothing to stream) must be cut
@@ -480,6 +534,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				}
 				closed = true
 				try {
+					// If the watchdog fired while cb was running (and cb swallowed the error and
+					// returned normally), the connection is torn down: surface that error instead
+					// of committing on a dead socket.
+					if (tornDown) return { ok: false, error: tornDown }
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
 					// 'timeout'/'aborted' and a commit now would double-apply on retry.
@@ -510,12 +568,18 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				void pool.close().catch(() => {})
 				return { ok: true, result }
 			} catch (err) {
-				// begin() failing is the only thing that reaches here now.
-				if (tx && !signal.aborted) { try { await tx.rollback() } catch {} }
+				// begin() failing is the only thing that reaches here now. If the abort fired
+				// mid-acquire and begin() rejected on the torn-down socket, the abort wins.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+				if (tx) { try { await tx.rollback() } catch {} }
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				signal.removeEventListener('abort', teardown)
-				if (!signal.aborted && !released) {
+				// teardown() (abort or watchdog) already handed pool.close() to the background;
+				// do not close a second time, and do not wait for a graceful close that may never
+				// finish on a connection the driver never releases (the watchdog path has no
+				// abort to gate on, so without tornDown this would hang a bare execTxDynamic).
+				if (!signal.aborted && !released && !tornDown) {
 					try { await pool.close() } catch {}
 				}
 			}
