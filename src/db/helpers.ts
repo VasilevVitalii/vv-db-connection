@@ -16,7 +16,10 @@ export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
 		return {
 			message: typeof e?.message === 'string' ? e.message : String(err),
 			kind,
-			...(code != null ? { code: String(code) } : {}),
+			// The driver's real identifier wins; with no code AND no string stack (a driver
+			// that threw a bare string/object) emit a synthetic code so isDbError still
+			// recognizes the result instead of re-labelling a query error as 'user'.
+			...(code != null ? { code: String(code) } : (typeof stack === 'string' ? {} : { code: 'UNKNOWN' })),
 			...(typeof stack === 'string' ? { stack } : {}),
 		}
 	} catch {
@@ -234,8 +237,13 @@ export function withTxTimeout<T>(
 function abortedError(reason: unknown): TDbError {
 	try {
 		const stack = reason instanceof Error ? reason.stack : undefined
+		// reason.message is only trusted when it is a string: JS code can overwrite an
+		// Error's message slot with a number/object, and isDbError() would then reject the
+		// whole TDbError. Read it once and fall back to the reason's string form.
+		const rawMessage = reason instanceof Error ? reason.message : undefined
+		const message = typeof rawMessage === 'string' ? rawMessage : String(reason ?? 'aborted')
 		return {
-			message: reason instanceof Error ? reason.message : String(reason ?? 'aborted'),
+			message,
 			kind: 'aborted',
 			// A synthetic abort carries an identifier even when the reason was not an Error
 			// (no stack to fall back on), so isDbError() still recognizes it as a structured

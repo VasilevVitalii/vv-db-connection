@@ -169,6 +169,18 @@ test('pg: a /* inside a dollar-quoted string is not a comment', () => {
 	assert.equal(pgRewrite('SELECT $body$ a/*b*/ :x $body$ , :a'), 'SELECT $body$ a/*b*/ :x $body$ , @a')
 })
 
+// review-fix: the escape branch must consume a backslash immediately before a line break,
+// otherwise the regex ends the E string early and rewrites a :name on the next line.
+test('pg: a backslash before a line break in an E string does not end it', () => {
+	assert.equal(pgRewrite("SELECT E'foo\\\n:not_a_param' , :a"), "SELECT E'foo\\\n:not_a_param' , @a")
+})
+
+// review-fix: a dollar-quote tag follows unquoted-identifier rules, so a non-ASCII tag
+// like $тег$ is valid; the :name inside it is plain text and only the real param binds.
+test('pg: a dollar-quoted string with a non-ASCII tag is still one string', () => {
+	assert.equal(pgRewrite('SELECT $тег$ :not_a_param $тег$ , :a'), 'SELECT $тег$ :not_a_param $тег$ , @a')
+})
+
 // review12 §4: the old masker tagged every comment with a fixed NUL token (`\0<i>\0`), so
 // a literal copy of that token in the input was rewritten into a comment on restore. The
 // separator is now picked from control characters absent from the input, so a literal NUL

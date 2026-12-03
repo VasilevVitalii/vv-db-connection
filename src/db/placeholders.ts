@@ -24,15 +24,19 @@ export const SQL_ATOM_MSSQL = new RegExp(`\\[(?:[^\\]]|\\]\\])*\\]|${SQL_ATOM.so
 
 // SQL_ATOM plus pg's escape strings (E'' or e''), the one place where a backslash does
 // escape the next character: E'C:\' holds a single backslash, not the end of the string.
-// The leading E/e must stand alone - a typed literal like date'...' or time'...' ends in
-// 'e' too, so without the lookbehind its leading token would be mistaken for an E-string.
-const PG_ESCAPE_STRING = /(?<![\w$])[Ee]'(?:[^'\\]|\\.|'')*'/
+// The escape branch is `\\[\s\S]` (not `\\.`) so a backslash immediately before a line
+// break - an escaped newline - is consumed too. The leading E/e must stand alone - a typed
+// literal like date'...' or time'...' ends in 'e' too, so without the lookbehind its
+// leading token would be mistaken for an E-string. The lookbehind excludes Unicode letters
+// and digits too, since pg identifiers allow non-ASCII letters that ASCII `\w` misses.
+const PG_ESCAPE_STRING = /(?<![\p{L}\p{N}_$])[Ee]'(?:[^'\\]|\\[\s\S]|'')*'/u
 // pg's dollar-quoted strings ($tag$...$tag$, or the empty tag $$...$$): the tag is
-// back-referenced so the closer must match the opener. This is pg-only - in mssql,
-// oracle and firebird a $ is an ordinary character, so $tag$...$tag$ is code and a
-// :name inside it is still a placeholder.
-const PG_DOLLAR_QUOTE = /(?<![\w$])\$(?<tag>[A-Za-z_]\w*)?\$[\s\S]*?\$\k<tag>\$/
-export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QUOTE.source}|${SQL_ATOM.source}`)
+// back-referenced so the closer must match the opener, and - like an unquoted identifier -
+// may contain non-ASCII letters and digits. This is pg-only - in mssql, oracle and firebird
+// a $ is an ordinary character, so $tag$...$tag$ is code and a :name inside it is still a
+// placeholder.
+const PG_DOLLAR_QUOTE = /(?<![\p{L}\p{N}_$])\$(?<tag>[\p{L}_][\p{L}\p{N}_]*)?\$[\s\S]*?\$\k<tag>\$/u
+export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QUOTE.source}|${SQL_ATOM.source}`, 'u')
 
 // Oracle's alternative quoting: q'[text]' for any bracket, or q'XtextX' for any other
 // single-byte delimiter X (the closer is the matching bracket, or X again). The whole
@@ -50,6 +54,15 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 // loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA).
 const ORA_Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
 export const SQL_ATOM_ORA = new RegExp(`${ORA_Q_QUOTE.source}|${SQL_ATOM.source}`)
+
+// pg identifiers (and dollar-quote tags) may contain non-ASCII letters/digits; JS `\w` is
+// ASCII-only, so an identifier-char test must also accept any Unicode letter/digit. `$` is
+// included the same way the atoms' lookbehind excludes it.
+function isIdentifierChar(c: string | undefined): boolean {
+	if (c === undefined) return false
+	if (/[\w$]/.test(c)) return true
+	return /[\p{L}\p{N}]/u.test(c)
+}
 
 // Index just past the end of a line comment that begins with `--` at sql[i]. The comment
 // runs to the end of the line; PostgreSQL ends it at the first LF or CR, so a CR-only
@@ -76,14 +89,14 @@ export function lineCommentEnd(sql: string, i: number): number {
 // The scan regex is `atom` plus the placeholder alternative; rebuilding it on every call
 // recompiles on each exec (and in a transaction, on every statement). Cache by atom - the
 // atom set is closed (SQL_ATOM, SQL_ATOM_PG, SQL_ATOM_ORA, SQL_ATOM_MSSQL), so the cache
-// stays tiny. String.replace resets a global regex's lastIndex, so reuse is safe across
-// calls - but the regex is shared: fn must NOT re-enter mapPlaceholders with the same
-// atom (a call inside fn would reset lastIndex mid-scan and corrupt the outer match).
+// stays tiny. String.replace gathers every match of a global regex before it invokes the
+// first callback, so fn may re-enter mapPlaceholders freely: once a callback runs, the
+// outer scan's lastIndex is no longer consulted.
 const scanCache = new Map<RegExp, RegExp>()
 function scanFor(atom: RegExp): RegExp {
 	let scan = scanCache.get(atom)
 	if (scan === undefined) {
-		scan = new RegExp(`${atom.source}|(?<!:):(?<ph>[A-Za-z_]\\w*)`, 'g')
+		scan = new RegExp(`${atom.source}|(?<!:):(?<ph>[A-Za-z_]\\w*)`, atom.flags.includes('u') ? 'gu' : 'g')
 		scanCache.set(atom, scan)
 	}
 	return scan
@@ -135,7 +148,7 @@ export function maskBlockComments(
 	let i = 0
 	while (i < sql.length) {
 		const c = sql[i]
-		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !/[\w$]/.test(sql[i - 1] ?? '')) {
+		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !isIdentifierChar(sql[i - 1])) {
 			// pg escape string (E''): a backslash escapes the next character, so \' is
 			// not the end of the string. Skipped verbatim so a /* inside it stays text.
 			out += c + "'"; i += 2
@@ -190,10 +203,11 @@ export function maskBlockComments(
 			}
 			continue
 		}
-		if (opts.dollarQuotes && c === '$' && !/[\w$]/.test(sql[i - 1] ?? '')) {
+		if (opts.dollarQuotes && c === '$' && !isIdentifierChar(sql[i - 1])) {
 			// pg dollar-quoted string: $tag$...$tag$ or the empty $$...$$. The closer
-			// must repeat the tag, so a /* inside it is plain text, not a comment.
-			const dq = /^\$(?<tag>[A-Za-z_]\w*)?\$/.exec(sql.slice(i))
+			// must repeat the tag, so a /* inside it is plain text, not a comment. The tag
+			// follows identifier rules, so non-ASCII letters are allowed.
+			const dq = /^\$(?<tag>[\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(i))
 			if (dq) {
 				const close = `$${dq.groups!.tag ?? ''}$`
 				const end = sql.indexOf(close, i + dq[0].length)
@@ -234,11 +248,17 @@ export function maskBlockComments(
 	return {
 		masked: out,
 		restore: (s: string): string => {
-			let r = s
+			// Restore every comment in one pass: split on the unique sep (each `<sep><idx><sep>`
+			// token lands at an odd slot) and swap its integer index for the comment text.
 			// split/join, not replace: a comment may contain `$` (e.g. `$tag$`, `$1`), which
-			// replace() would treat as a special pattern.
-			for (let k = comments.length - 1; k >= 0; k--) r = r.split(`${sep}${k}${sep}`).join(comments[k]!)
-			return r
+			// replace() would treat as a special pattern. A single pass keeps restore O(n)
+			// instead of re-scanning the whole string once per comment (O(n·m)).
+			const parts = s.split(sep)
+			for (let k = 1; k < parts.length; k += 2) {
+				const idx = Number(parts[k])
+				if (Number.isInteger(idx) && idx >= 0 && idx < comments.length) parts[k] = comments[idx]!
+			}
+			return parts.join('')
 		},
 	}
 }
@@ -254,10 +274,16 @@ export function maskPgBlockComments(sql: string): { masked: string; restore: (s:
 // `<sep><index><sep>` tokens. Returns the index just past a token at `i`, or -1 when the
 // position does not start one. Kept here so the token shape lives in one place.
 export function skipMaskedComment(sql: string, i: number): number {
-	const isSep = (c: number): boolean => c < 0x20 || c === 0xe000
-	if (!isSep(sql.charCodeAt(i))) return -1
+	// The mask token is `<sep><index><sep>`; sep is one of the control characters
+	// maskBlockComments may pick - never tab, LF or CR (those are legal SQL, left in
+	// place), and the two separators of a token are always the same character. A bare
+	// `c < 0x20` would also swallow formatting whitespace, so the set is spelled out.
+	const isSep = (c: number): boolean =>
+		(c >= 0x00 && c <= 0x08) || c === 0x0b || c === 0x0c || (c >= 0x0e && c <= 0x1f) || c === 0xe000
+	const open = sql.charCodeAt(i)
+	if (!isSep(open)) return -1
 	let j = i + 1
 	while (j < sql.length && sql.charCodeAt(j) >= 0x30 && sql.charCodeAt(j) <= 0x39) j++
-	if (j > i + 1 && isSep(sql.charCodeAt(j))) return j + 1
+	if (j > i + 1 && sql.charCodeAt(j) === open) return j + 1
 	return -1
 }

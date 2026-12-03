@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/index'
-import { toDbError, abortError, StreamAbort } from '../src/db/helpers'
+import { toDbError, isDbError, abortError, StreamAbort } from '../src/db/helpers'
 import type { TConnMssql } from '../src/db/connection'
 import type { TDbError } from '../src/db/types'
 
@@ -53,15 +53,24 @@ test('toDbError keeps the Firebird gdscode', () => {
 	)
 })
 
-test('toDbError falls back to String(err) when there is no message', () => {
+test('toDbError falls back to String(err) and a synthetic code when there is no message', () => {
 	assert.deepEqual(
 		toDbError('plain string', 'connect'),
-		{ message: 'plain string', kind: 'connect' },
+		{ message: 'plain string', kind: 'connect', code: 'UNKNOWN' },
 	)
 	assert.deepEqual(
 		toDbError(undefined, 'connect'),
-		{ message: 'undefined', kind: 'connect' },
+		{ message: 'undefined', kind: 'connect', code: 'UNKNOWN' },
 	)
+})
+
+test('a code-less toDbError result is still recognized as a TDbError', () => {
+	// A driver that throws a bare string/object yields no code and no stack; the synthetic
+	// code keeps isDbError() from re-labelling the query error as a user throw when it
+	// bubbles through the transaction callback.
+	const r = toDbError('bare string', 'query')
+	assert.equal(isDbError(r), true)
+	assert.equal(r.kind, 'query')
 })
 
 test('exec with an already-aborted signal ends as aborted without touching the database', async () => {
