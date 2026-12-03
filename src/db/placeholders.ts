@@ -60,9 +60,17 @@ export const SQL_ATOM_FB = new RegExp(`${Q_QUOTE.source}|${SQL_ATOM.source}`)
 
 // pg identifiers (and dollar-quote tags) may contain non-ASCII letters/digits; JS `\w` is
 // ASCII-only, so an identifier-char test must also accept any Unicode letter/digit. `$` is
-// included the same way the atoms' lookbehind excludes it.
-function isIdentifierChar(c: string | undefined): boolean {
-	if (c === undefined) return false
+// included the same way the atoms' lookbehind excludes it. The test reads the character
+// ENDING at index i as a full code point, so a letter outside the BMP (a surrogate pair)
+// is tested whole - a lone high surrogate would fail `\p{L}` and make the masking pass
+// disagree with the substitution pass about where a pg identifier/tag ends.
+function isIdentifierChar(sql: string, i: number): boolean {
+	const lo = sql.charCodeAt(i - 1)
+	const c =
+		i >= 2 && lo >= 0xdc00 && lo <= 0xdfff && sql.charCodeAt(i - 2) >= 0xd800 && sql.charCodeAt(i - 2) <= 0xdbff
+			? sql.slice(i - 2, i)
+			: sql.charAt(i - 1)
+	if (c === '') return false
 	if (/[\w$]/.test(c)) return true
 	return /[\p{L}\p{N}]/u.test(c)
 }
@@ -72,11 +80,12 @@ function isIdentifierChar(c: string | undefined): boolean {
 // newline must also terminate it - otherwise the next line's :name would stay
 // unsubstituted. Returns sql.length when the comment runs to the end of the text.
 export function lineCommentEnd(sql: string, i: number): number {
-	const nl = sql.indexOf('\n', i)
-	const cr = sql.indexOf('\r', i)
-	if (nl >= 0 && cr >= 0) return Math.min(nl, cr)
-	if (nl >= 0) return nl
-	if (cr >= 0) return cr
+	// Single forward pass: LF and CR both end a line comment, so return whichever comes
+	// first. Two separate indexOf calls would each scan the whole tail (O(n) twice).
+	for (let j = i; j < sql.length; j++) {
+		const c = sql.charCodeAt(j)
+		if (c === 0x0a || c === 0x0d) return j
+	}
 	return sql.length
 }
 
@@ -133,11 +142,13 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 //
 // `opts` turns on the dialect-specific literals that must also be skipped so a /* inside
 // them is not read as a comment: escapeStrings/`dollarQuotes` for pg (E'' and $tag$),
-// brackets for SQL Server ([...] quoted identifiers). Firebird needs none of them.
+// brackets for SQL Server ([...] quoted identifiers), qQuotes for Firebird (q'...'
+// alternative quoting - an apostrophe inside it does not end a string, and a /* inside it
+// is text). Oracle needs none of these here (it does not nest block comments).
 export function maskBlockComments(
 	sql: string,
-	opts: { escapeStrings?: boolean; dollarQuotes?: boolean; brackets?: boolean } = {},
-): { masked: string; restore: (s: string) => string } {
+	opts: { escapeStrings?: boolean; dollarQuotes?: boolean; brackets?: boolean; qQuotes?: boolean } = {},
+): { masked: string; sep: string; restore: (s: string) => string } {
 	const comments: string[] = []
 	// The mask token is `<sep><index><sep>`. sep must never occur in the input, or
 	// restore() would split a literal copy of it and rewrite that text into a comment.
@@ -151,7 +162,7 @@ export function maskBlockComments(
 	let i = 0
 	while (i < sql.length) {
 		const c = sql[i]
-		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !isIdentifierChar(sql[i - 1])) {
+		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !isIdentifierChar(sql, i)) {
 			// pg escape string (E''): a backslash escapes the next character, so \' is
 			// not the end of the string. Skipped verbatim so a /* inside it stays text.
 			out += c + "'"; i += 2
@@ -166,7 +177,20 @@ export function maskBlockComments(
 			}
 			continue
 		}
-		if (c === "'") {
+		if (opts.qQuotes && (c === 'q' || c === 'Q') && sql[i + 1] === "'" && !isIdentifierChar(sql, i)) {
+			// Firebird q'...' alternative quoting: the closer is a matching bracket (q'[x]')
+			// or a repeated single-byte delimiter (q'XxX'), so an apostrophe inside it does
+			// not end the literal and a /* inside it is plain text. Reuse Q_QUOTE to find
+			// the exact end instead of a hand-rolled scan that could drift from the atom.
+			const m = new RegExp(`^${Q_QUOTE.source}`).exec(sql.slice(i))
+			if (m) {
+				out += m[0]
+				i += m[0].length
+				continue
+			}
+			// malformed/unterminated: fall through and copy the q literally.
+		}
+	if (c === "'") {
 			// String literal: '' doubles the quote, a backslash is an ordinary character
 			// in a standard string.
 			out += c; i++
@@ -206,7 +230,7 @@ export function maskBlockComments(
 			}
 			continue
 		}
-		if (opts.dollarQuotes && c === '$' && !isIdentifierChar(sql[i - 1])) {
+		if (opts.dollarQuotes && c === '$' && !isIdentifierChar(sql, i)) {
 			// pg dollar-quoted string: $tag$...$tag$ or the empty $$...$$. The closer
 			// must repeat the tag, so a /* inside it is plain text, not a comment. The tag
 			// follows identifier rules, so non-ASCII letters are allowed.
@@ -243,13 +267,19 @@ export function maskBlockComments(
 				i = j
 				continue
 			}
-			// Unterminated: fall through and copy the two characters literally.
+			// Unterminated: everything from the opener to the end of the input is comment text
+			// (a SQL error, not this parser's to fix). Copy the whole tail verbatim and stop -
+			// scanning on as code would read its inner (closed) /* ... */ as separate comments
+			// and mask them inside what is really one unterminated block comment.
+			out += sql.slice(i)
+			break
 		}
 		out += c
 		i++
 	}
 	return {
 		masked: out,
+		sep,
 		restore: (s: string): string => {
 			// Restore every comment in one pass: split on the unique sep (each `<sep><idx><sep>`
 			// token lands at an odd slot) and swap its integer index for the comment text.
@@ -276,15 +306,18 @@ export function maskPgBlockComments(sql: string): { masked: string; restore: (s:
 // maskBlockComments, so its AS/EXECUTE/BLOCK scan must be able to step over the
 // `<sep><index><sep>` tokens. Returns the index just past a token at `i`, or -1 when the
 // position does not start one. Kept here so the token shape lives in one place.
-export function skipMaskedComment(sql: string, i: number): number {
+export function skipMaskedComment(sql: string, i: number, sep?: string): number {
 	// The mask token is `<sep><index><sep>`; sep is one of the control characters
 	// maskBlockComments may pick - never tab, LF or CR (those are legal SQL, left in
 	// place), and the two separators of a token are always the same character. A bare
 	// `c < 0x20` would also swallow formatting whitespace, so the set is spelled out.
+	// A caller that passes the separator the masker actually picked matches only that
+	// character - any other control character in the input is a literal that merely
+	// resembles a mask token. Without sep, fall back to the whole control set.
 	const isSep = (c: number): boolean =>
 		(c >= 0x00 && c <= 0x08) || c === 0x0b || c === 0x0c || (c >= 0x0e && c <= 0x1f) || c === 0xe000
 	const open = sql.charCodeAt(i)
-	if (!isSep(open)) return -1
+	if (sep !== undefined ? open !== sep.charCodeAt(0) : !isSep(open)) return -1
 	let j = i + 1
 	while (j < sql.length && sql.charCodeAt(j) >= 0x30 && sql.charCodeAt(j) <= 0x39) j++
 	if (j > i + 1 && sql.charCodeAt(j) === open) return j + 1

@@ -513,14 +513,22 @@ export class PgAdapter implements IDbAdapterInternal {
 						return { ok: false, error: { message: 'pg: COMMIT was answered with ROLLBACK - the transaction was in a failed state and nothing was applied', kind: 'tx', code: 'COMMIT_ROLLED_BACK' } }
 					}
 				} catch (err) {
-					// COMMIT was sent but the connection died before the server answered: the
-					// server may already have committed, so this is an ambiguous outcome, NOT a
-					// confirmed failure. Distinguish it from COMMIT_ROLLED_BACK (where the server
-					// said nothing was applied): the code must tell a retry to be idempotent. If
-					// the deadline fired (signal aborted) the hard timer already owns the outcome
-					// (COMMIT_TIMEOUT); the return here is ignored.
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-					await rollback()
+					// A server-confirmed COMMIT failure: pg delivers a DatabaseError with a
+					// severity when the server itself answered "no" (e.g. a deferred-constraint
+					// violation). The transaction was NOT committed and is in a failed state, so
+					// roll back to clear it and surface the server's own error - not a
+					// connection-loss code that would imply an ambiguous outcome.
+					if ((err as { severity?: unknown }).severity !== undefined) {
+						await rollback()
+						return { ok: false, error: toDbError(err, 'tx') }
+					}
+					// No server answer: the connection died before COMMIT was acknowledged. The
+					// server may already have committed, so this is an ambiguous outcome, NOT a
+					// confirmed failure (distinguish it from COMMIT_ROLLED_BACK, where the server
+					// said nothing was applied). Drop the client without ROLLBACK - a ROLLBACK on
+					// a dead socket cannot clarify the outcome and only delays the error.
+					broken = true
 					const msg = err instanceof Error ? err.message : String(err)
 					return { ok: false, error: { message: `pg: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}

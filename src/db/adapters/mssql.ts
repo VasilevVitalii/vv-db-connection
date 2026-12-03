@@ -381,7 +381,17 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// ripped the socket (and handed pool.close() to the background). Re-check before
 				// running the callback so it does not execute side effects after the caller
 				// already holds 'aborted'.
-				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+				if (signal.aborted) {
+					// The connection was acquired only after teardown ran, so teardown could
+					// not see it, and its background pool.close() would wait forever on a busy
+					// (now acquired) connection. Tear this one down directly - the pool is
+					// closing anyway, so do not start a second pool.close().
+					try {
+						const conn = (tx as { _acquiredConnection?: { socket?: { destroy(): void } } })?._acquiredConnection
+						conn?.socket?.destroy()
+					} catch {}
+					return { ok: false, error: abortError(signal.reason) }
+				}
 				const transaction = tx
 				let closed = false
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
@@ -507,12 +517,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						try {
 						req.query(q).catch((err) => { error.err = err; armWatchdog() })
 					} catch (err) {
-						// A synchronous throw from query() must not escape the executor and
-						// skip removing onAbort: record it and arm the watchdog so the 'done'
-						// listener still settles (or the watchdog cuts a request that never
-						// emits 'done').
+						// A synchronous throw from query() means the request never started (a
+						// driver validation error before send): no 'done' will ever arrive, so
+						// settle now with the query error - remove onAbort, clear the watchdog,
+						// reject immediately - instead of arming a watchdog that would only
+						// delay the error and then rip the socket out from under an unstarted
+						// request.
 						error.err = err instanceof Error ? err : new Error(String(err))
-						armWatchdog()
+						settleDone()
 					}
 						// Arm the watchdog for the statement's whole lifetime, not just after the
 						// first event: a statement silent from the very first moment (a dead

@@ -333,9 +333,10 @@ export class DbConnection {
 	private _markUsed(error?: TDbError, startEpoch?: number): void {
 		const kind = error?.kind
 		// COMMIT_TIMEOUT (kind 'tx') means the COMMIT got no confirmation, so the connection
-		// is as suspect as after a timeout/abort. COMMIT_ROLLED_BACK (also 'tx') does not:
-		// the server answered, so the socket is alive.
-		if (kind === 'timeout' || kind === 'connect' || kind === 'aborted' || error?.code === 'COMMIT_TIMEOUT') {
+		// is as suspect as after a timeout/abort. COMMIT_ABORTED (also 'tx') is the same: an
+		// aborted/ambiguous COMMIT leaves the connection in an unknown state. COMMIT_ROLLED_BACK
+		// does not: the server answered, so the socket is alive.
+		if (kind === 'timeout' || kind === 'connect' || kind === 'aborted' || error?.code === 'COMMIT_TIMEOUT' || error?.code === 'COMMIT_ABORTED') {
 			this._raiseSuspicion()
 		} else if (kind === undefined && startEpoch === this._suspectEpoch) {
 			this._suspect = false
@@ -593,9 +594,12 @@ export class DbConnection {
 						// Internal adapter->facade marker (not forwarded to the consumer): the adapter is
 						// about to send COMMIT. From here an abort or deadline has an ambiguous outcome,
 						// so re-arm the silence timer to report COMMIT_TIMEOUT and let finishEarly remap an
-						// external abort to COMMIT_ABORTED.
-						committing = true
-						arm(idleTimeout, commitTimeoutError)
+						// external abort to COMMIT_ABORTED. Only the FIRST marker arms: a repeated marker
+						// must not reset the COMMIT deadline and give a misbehaving adapter unlimited time.
+						if (!committing) {
+							committing = true
+							arm(idleTimeout, commitTimeoutError)
+						}
 						return
 					} else {
 						// Once inside COMMIT the adapter must not emit further data; if it does,

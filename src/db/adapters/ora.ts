@@ -131,18 +131,23 @@ const ORA_ATOM_ALL = new RegExp(SQL_ATOM_ORA.source, 'g')
 export function oracleReferencingNames(header: string): string[] {
 	const names: string[] = []
 	let i = 0
-	// Locate REFERENCING, skipping quoted identifiers so one cannot fake the keyword.
+	// Find the REFERENCING keyword, scanning token by token: an unanchored
+	// /\bREFERENCING\b/ would match inside a quoted identifier that merely contains the
+	// word (a table "tbl REFERENCING NEW AS fake"), faking the clause and swallowing its
+	// contents as correlation names. Quoted identifiers are skipped whole.
+	let found = false
 	while (i < header.length) {
 		if (header[i] === '"') {
 			const end = header.indexOf('"', i + 1)
 			i = end < 0 ? header.length : end + 1
 			continue
 		}
-		const m = /\bREFERENCING\b/i.exec(header.slice(i))
-		if (!m) return names
-		i += m.index + m[0].length
-		break
+		const kw = /^[A-Za-z_]\w*/.exec(header.slice(i))
+		if (!kw) { i++; continue }
+		if (kw[0].toUpperCase() === 'REFERENCING') { i += kw[0].length; found = true; break }
+		i += kw[0].length
 	}
+	if (!found) return names
 	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
 	for (;;) {
 		while (i < header.length && /\s/.test(header.charAt(i))) i++
@@ -576,7 +581,10 @@ export class OraAdapter implements IDbAdapterInternal {
 			let interruptTimedOut = false
 			if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
 			if (interruptTimedOut) {
-				try { await conn.close({ drop: true }) } catch {}
+				// break() never landed: the statement may still run server-side, so drop
+				// the session rather than return a busy connection to the pool. Bounded so
+				// a stuck close() cannot hang execStream()'s release.
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
 				return
 			}
 			// On abort/error the stream's 'close' fires after destroy/error; wait for it (bounded
@@ -650,7 +658,14 @@ export class OraAdapter implements IDbAdapterInternal {
 			// fall through to a hard close({drop:true}). Shared by release() and the
 			// post-COMMIT background release so neither leaks on a close() failure.
 			const drain = async (): Promise<void> => {
-				if (inFlightExecs.size > 0) await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {}))
+				// Wait out any in-flight execute() calls, bounded. A timeout means an
+				// execute() is still running on the server: skip the graceful close() (it
+				// would race the in-flight statement and answer NJS-032) and drop the session
+				// directly instead of closing over it.
+				if (inFlightExecs.size > 0 && !(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
+					try { await boundedWait(conn.close({ drop: true })) } catch {}
+					return
+				}
 				try {
 					if (await boundedWait(conn.close())) return
 				} catch { /* close() rejected - drop below */ }
@@ -661,8 +676,9 @@ export class OraAdapter implements IDbAdapterInternal {
 				if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
 				if (interruptTimedOut) {
 					// break() never landed: the statement may still run server-side, so drop
-					// the session rather than return a busy connection to the pool.
-					try { await conn.close({ drop: true }) } catch {}
+					// the session rather than return a busy connection to the pool. Bounded:
+					// a stuck close() must not hang release() either.
+					try { await boundedWait(conn.close({ drop: true })) } catch {}
 					return
 				}
 				await drain()

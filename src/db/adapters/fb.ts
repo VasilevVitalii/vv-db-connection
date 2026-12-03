@@ -128,7 +128,7 @@ function qQuoteEnd(sql: string, i: number): number {
 // at i. Firebird (and SQL Server) nest block comments, so a flat `/*...*/` stop at the
 // first */ would cut an outer comment short and expose its tail as code; the block-comment
 // branch here balances /* against */ instead.
-function skipSqlAtom(sql: string, i: number): number {
+function skipSqlAtom(sql: string, i: number, sep?: string): number {
 	const c = sql[i]
 	const q = qQuoteEnd(sql, i)
 	if (q >= 0) return q
@@ -168,7 +168,7 @@ function skipSqlAtom(sql: string, i: number): number {
 		return j
 	}
 	// A masked block comment token from buildQuery's maskBlockComments pre-pass.
-	const masked = skipMaskedComment(sql, i)
+	const masked = skipMaskedComment(sql, i, sep)
 	if (masked >= 0) return masked
 	return -1
 }
@@ -178,17 +178,17 @@ function skipSqlAtom(sql: string, i: number): number {
 // we want is the first one outside any parentheses, and outside literals and comments
 // (block comments nesting included). Exported for its unit test (the "as declare
 // variable ..." header shape below is the regression it guards).
-export function execBlockBodyAt(query: string): number {
+export function execBlockBodyAt(query: string, sep?: string): number {
 	// EXECUTE and BLOCK may be separated by comments and whitespace, not just blanks
 	// ("/* c */ EXECUTE /* c */ BLOCK ..." is still an EXECUTE BLOCK).
-	if (!hasExecuteBlockHeader(query)) return -1
+	if (!hasExecuteBlockHeader(query, sep)) return -1
 	let depth = 0
 	let i = 0
 	while (i < query.length) {
 		const c = query[i]
 		if (c === '(') { depth++; i++; continue }
 		if (c === ')') { depth--; i++; continue }
-		const j = skipSqlAtom(query, i)
+		const j = skipSqlAtom(query, i, sep)
 		if (j >= 0) { i = j; continue }
 		if (depth === 0 && (c === 'A' || c === 'a') && !/[\w]/.test(query[i - 1] ?? '') && /^as\b/i.test(query.slice(i))) return i
 		i++
@@ -198,12 +198,12 @@ export function execBlockBodyAt(query: string): number {
 
 // Walks SQL atoms (comments, string literals, quoted identifiers) and whitespace to
 // check that the query opens with the two header keywords EXECUTE then BLOCK.
-function hasExecuteBlockHeader(query: string): boolean {
+function hasExecuteBlockHeader(query: string, sep?: string): boolean {
 	let i = 0
 	const skip = (): void => {
 		for (;;) {
 			while (i < query.length && /\s/.test(query.charAt(i))) i++
-			const j = skipSqlAtom(query, i)
+			const j = skipSqlAtom(query, i, sep)
 			if (j < 0) break
 			i = j
 		}
@@ -234,8 +234,11 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 	// which would expose the tail of a nested comment (and any :name inside it) as a
 	// bind. Mask block comments first (depth-aware, nesting included), recompute the AS
 	// boundary on the same masked string so the stop-offset stays aligned, then restore.
-	const { masked, restore } = maskBlockComments(query)
-	const bodyAt = execBlockBodyAt(masked)
+	// qQuotes: a Firebird q'...' literal must be skipped too, or a /* inside it is read
+	// as a comment. The sep the masker picked is passed on so skipMaskedComment matches
+	// only that separator, not any control character a literal happened to contain.
+	const { masked, restore, sep } = maskBlockComments(query, { qQuotes: true })
+	const bodyAt = execBlockBodyAt(masked, sep)
 	const sql = restore(mapPlaceholders(masked, (name) => {
 		const found = params.find((p) => p.name === name)
 		if (!found) throw new Error(`fb: param not found: ${name}`)
@@ -518,9 +521,25 @@ export class FbAdapter implements IDbAdapterInternal {
 					// reply; only a cursor (SELECT/WITH) streams one fetch at a time. Reading
 					// ret.data only for exec_procedure dropped the INSERT ... RETURNING row and
 					// then fetched a cursor that was never opened.
-					if (ret?.data && ret.data.length > 0) {
-						await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, ret, (err?: unknown) => (err ? reject(err) : resolve())))
-						for (const row of ret.data) callback({ kind: 'row', row: row as Record<string, unknown> })
+					const t = statement.type
+					const directRows = Boolean(ret?.data && ret.data.length > 0)
+					// Decide the read path by statement kind, not by whether this call returned
+					// rows: INSERT/UPDATE/DELETE ... RETURNING (and EXECUTE PROCEDURE replying
+					// directly) deliver rows in the execute reply, and may legitimately return
+					// zero of them - fetching a cursor then would fail on one that was never
+					// opened. SELECT (and SELECT FOR UPDATE) always stream via cursor, and an
+					// EXECUTE PROCEDURE with an empty direct reply but output columns also
+					// streams via cursor (the driver fetches it), so it falls through below.
+					const isCursor =
+						t === Const.isc_info_sql_stmt_select ||
+						t === Const.isc_info_sql_stmt_select_for_upd ||
+						(t === Const.isc_info_sql_stmt_exec_procedure && !directRows)
+					if (!isCursor) {
+						const data = ret?.data ?? []
+						if (data.length > 0) {
+							await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, ret, (err?: unknown) => (err ? reject(err) : resolve())))
+							for (const row of data) callback({ kind: 'row', row: row as Record<string, unknown> })
+						}
 					} else {
 						for (;;) {
 							// An abort from a row handler must stop the cursor before the next
