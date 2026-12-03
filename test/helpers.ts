@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -27,12 +28,15 @@ type TConnectRaw = {
 
 // Reads the local .connect.json (not committed, not published). Returns null when the
 // file is missing so the suite skips instead of failing on machines without a database.
+// Any other read error (e.g. permission denied) propagates - silently skipping on it
+// would hide a real misconfiguration behind "no connection".
 export async function loadConnections(): Promise<Record<TProvider, TConnectionParam> | null> {
 	let raw: string
 	try {
 		raw = await readFile(new URL('../.connect.json', import.meta.url), 'utf8')
-	} catch {
-		return null
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+		throw err
 	}
 	const c = JSON.parse(raw) as TConnectRaw
 	return {
@@ -68,11 +72,33 @@ export function connPort(conn: TConnectionParam): number {
 
 // A run-wide identifier for scratch objects: a parallel job, a leftover from a previous
 // run or an unrelated table with the same name can then neither be dropped nor collide.
-const RUN_ID = (process.pid.toString(36) + Date.now().toString(36)).slice(-12)
+// crypto randomness, not PID+time: two jobs on different machines can share a PID and a
+// millisecond, which would collide; a random suffix cannot in practice.
+const RUN_ID = randomBytes(6).toString('hex')
 let scratchSeq = 0
 function scratchName(base: string): string {
 	scratchSeq += 1
 	return `${base}_${RUN_ID}_${scratchSeq}`
+}
+
+// Runs a test body that created a scratch table and drops it afterwards, without letting
+// a cleanup failure mask the body's own failure: when both fail, node:test would otherwise
+// report only the finally-thrown cleanup error. AggregateError preserves both.
+export async function withScratchDrop<T>(db: DbConnection, drop: string, body: () => Promise<T>): Promise<T> {
+	let bodyErr: unknown = null
+	try {
+		return await body()
+	} catch (err) {
+		bodyErr = err
+		throw err
+	} finally {
+		const res = await db.exec(drop, [])
+		if (!res.ok) {
+			const cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
+			if (bodyErr != null) throw new AggregateError([bodyErr, cleanupErr], 'test body and DROP cleanup both failed')
+			throw cleanupErr
+		}
+	}
 }
 
 // selectOne returns exactly one row with one column. Every adapter accepts the `:name`
@@ -143,24 +169,45 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		assert.equal(rows, 1)
 	})
 
-	test(`${name} execTxDynamic commit`, { skip }, async () => {
-		const r = await db.execTxDynamic(async (exec) => {
-			const res = await exec(selectOne, [{ name: 'v', value: 'world' }])
-			assert.equal(res.rows.length, 1)
-			assert.equal(Object.values(res.rows[0]!)[0], 'world')
+	// A committed transaction must actually persist its writes, and a rolled-back one must
+	// discard them - a SELECT-only body proves neither. Both insert into the scratch table
+	// and verify the row count with a SEPARATE query after the transaction settles.
+	test(`${name} execTxDynamic commit persists the row`, { skip }, async () => {
+		const created = await db.exec(create, [])
+		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
+		await withScratchDrop(db, drop, async () => {
+			const r = await db.execTxDynamic(async (exec) => {
+				const ins = await exec(insert, [])
+				assert.equal(ins.rowsAffected, 1)
+			})
+			assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+			const sel = await db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
+			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
+			if (sel.ok) assert.equal(Number(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0]), 1, 'the committed INSERT must persist')
 		})
-		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	})
 
-	test(`${name} execTxDynamic rollback on throw`, { skip }, async () => {
-		const r = await db.execTxDynamic(async () => { throw new Error('boom') })
-		assert.equal(r.ok, false)
-		if (!r.ok) {
-			assert.match(r.error.message, /boom/)
-			// review2 §2: a throw from the user's callback is the caller's own bug, not a
-			// database failure — tell it apart via kind 'user' so retry logic doesn't loop.
-			assert.equal(r.error.kind, 'user')
-		}
+	test(`${name} execTxDynamic rollback on throw discards the row`, { skip }, async () => {
+		const created = await db.exec(create, [])
+		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
+		await withScratchDrop(db, drop, async () => {
+			const r = await db.execTxDynamic(async (exec) => {
+				await exec(insert, [])
+				throw new Error('boom')
+			})
+			assert.equal(r.ok, false)
+			if (!r.ok) {
+				assert.match(r.error.message, /boom/)
+				// review2 §2: a throw from the user's callback is the caller's own bug, not a
+				// database failure — tell it apart via kind 'user' so retry logic doesn't loop.
+				assert.equal(r.error.kind, 'user')
+			}
+			const sel = await db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
+			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
+			if (sel.ok) assert.equal(Number(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0]), 0, 'the rolled-back INSERT must not persist')
+		})
 	})
 
 	// review2 §2: a statement that fails inside the transaction is a 'query' error even
@@ -188,37 +235,39 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		const collect = async (sql: string) => {
 			const kinds: string[] = []
 			let count = -1
+			let schemaLen = -1
 			await db.execStream(sql, [], (ev) => {
-				if (ev.kind === 'schema') kinds.push('schema')
+				if (ev.kind === 'schema') { kinds.push('schema'); schemaLen = ev.schema.length }
 				else if (ev.kind === 'row') kinds.push('row')
 				else if (ev.kind === 'rowsAffected') { kinds.push('rowsAffected'); count = ev.count }
 				else if (ev.kind === 'finish') { kinds.push('finish'); if (ev.error) kinds.push(`finish(${ev.error.message})`) }
 			})
-			return { kinds, count }
+			return { kinds, count, schemaLen }
 		}
 
 		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
-		try {
+		await withScratchDrop(db, drop, async () => {
 			const ins = await collect(insert)
 			assert.deepEqual(ins.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(ins.count, 1)
+			assert.equal(ins.schemaLen, 0, 'DML must stream an empty schema')
 
 			const upd = await collect(update)
 			assert.deepEqual(upd.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(upd.count, 1)
+			assert.equal(upd.schemaLen, 0, 'DML must stream an empty schema')
 
 			const dl = await collect(del)
 			assert.deepEqual(dl.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(dl.count, 1)
+			assert.equal(dl.schemaLen, 0, 'DML must stream an empty schema')
 
 			const reIns = await db.exec(insert, [])
 			assert.equal(reIns.ok, true, reIns.ok ? '' : reIns.error.message)
 			if (reIns.ok) assert.equal(reIns.result[0]?.rowsAffected, 1)
-		} finally {
-			await db.exec(drop, [])
-		}
+		})
 	})
 
 	// review4 §3.3/§3.2: a DML statement inside a transaction reports rowsAffected exactly
@@ -229,7 +278,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
-		try {
+		await withScratchDrop(db, drop, async () => {
 			const r = await db.execTxDynamic<number>(async (exec) => {
 				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1, 'tx INSERT must report rowsAffected')
@@ -243,8 +292,6 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			})
 			assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 			if (r.ok) assert.equal(r.result, 42, 'tx value must come back as result')
-		} finally {
-			await db.exec(drop, [])
-		}
+		})
 	})
 }
