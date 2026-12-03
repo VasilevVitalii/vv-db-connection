@@ -51,6 +51,19 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 const ORA_Q_QUOTE = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
 export const SQL_ATOM_ORA = new RegExp(`${ORA_Q_QUOTE.source}|${SQL_ATOM.source}`)
 
+// Index just past the end of a line comment that begins with `--` at sql[i]. The comment
+// runs to the end of the line; PostgreSQL ends it at the first LF or CR, so a CR-only
+// newline must also terminate it - otherwise the next line's :name would stay
+// unsubstituted. Returns sql.length when the comment runs to the end of the text.
+export function lineCommentEnd(sql: string, i: number): number {
+	const nl = sql.indexOf('\n', i)
+	const cr = sql.indexOf('\r', i)
+	if (nl >= 0 && cr >= 0) return Math.min(nl, cr)
+	if (nl >= 0) return nl
+	if (cr >= 0) return cr
+	return sql.length
+}
+
 // Calls fn for every :name placeholder that is real code - not inside a string literal, a
 // quoted identifier or a comment - and replaces it with whatever fn returns. A colon that
 // follows another colon is a cast/scope operator (::), never a placeholder. A name starts
@@ -193,15 +206,7 @@ export function maskBlockComments(
 			}
 		}
 		if (c === '-' && sql[i + 1] === '-') {
-			// Line comment runs to the end of the line. PostgreSQL ends it at LF or CR,
-			// so both must terminate the comment (a CR-only newline would otherwise leave
-			// the next line's :name unsubstituted).
-			let end = sql.length
-			const nl = sql.indexOf('\n', i)
-			const cr = sql.indexOf('\r', i)
-			if (nl >= 0 && cr >= 0) end = Math.min(nl, cr)
-			else if (nl >= 0) end = nl
-			else if (cr >= 0) end = cr
+			const end = lineCommentEnd(sql, i)
 			out += sql.slice(i, end)
 			i = end
 			continue

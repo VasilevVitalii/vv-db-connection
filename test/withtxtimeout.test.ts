@@ -63,6 +63,34 @@ test('an external signal aborts the transaction with kind aborted', async () => 
 	}
 })
 
+// scan-0004 #13: the abort tests above fire the external signal synchronously, before the
+// body's microtask runs, so they prove the microtask-gap path (the body is skipped) but not
+// that a body already running receives the cancel. Here the body starts, registers its own
+// listener on the internal signal, and only then is the external signal aborted - the body
+// must observe the internal signal fire, not merely be skipped.
+test('an external abort reaches an already-running body through the internal signal', async () => {
+	const controller = new AbortController()
+	let releaseRegistered!: () => void
+	const registered = new Promise<void>((resolve) => { releaseRegistered = resolve })
+	let bodySawAbort = false
+	const rPromise = withTxTimeout(undefined, async (signal) => {
+		const aborted = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+		releaseRegistered()
+		await aborted
+		bodySawAbort = true
+		return { ok: true as const, result: 1 }
+	}, controller.signal)
+	await registered
+	controller.abort(new Error('cancelled by caller'))
+	const r = await rPromise
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'aborted')
+		assert.equal(r.error.message, 'cancelled by caller')
+	}
+	assert.equal(bodySawAbort, true, 'a running body must observe the abort on its internal signal')
+})
+
 // scan-0002 #2: an abort that lands in the microtask gap between registering the listener
 // and invoking the body must not run the body - it would open a connection for a call that
 // already settled as ABORTED.

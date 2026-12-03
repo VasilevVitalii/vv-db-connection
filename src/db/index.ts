@@ -1,7 +1,7 @@
 import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
-import type { IDbAdapter, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
+import type { IDbAdapterInternal, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
 import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
 import { DbMeta } from '../meta'
 
@@ -47,9 +47,24 @@ function humanMs(ms: number): string {
 	return `${round(ms / 3_600_000)} h`
 }
 
+// A stream-event consumer is an observer, not control flow: a throw from it must not
+// escape the adapter or the facade. try/catch around the call covers only a synchronous
+// throw - an async handler (or one returning a rejected thenable) would reject unhandled.
+// This helper calls the consumer synchronously and, on a returned thenable, attaches a
+// rejection handler so the consumer's rejection becomes an error instead of crashing the
+// process as an unhandled rejection.
+function invokeConsumer(callback: (event: TDbStreamEvent) => void, event: TDbStreamEvent, onThrow: (err: unknown) => void): void {
+	try {
+		const ret = callback(event) as unknown
+		if (ret instanceof Promise) void ret.catch(onThrow)
+	} catch (err) {
+		onThrow(err)
+	}
+}
+
 export class DbConnection {
 	private readonly _connection: TConnectionParam
-	private _adapterPromise: Promise<IDbAdapter> | undefined
+	private _adapterPromise: Promise<IDbAdapterInternal> | undefined
 	private _meta: DbMeta | undefined
 	private _lastUseAt = performance.now()
 	private _livenessPromise: Promise<void> | undefined
@@ -103,7 +118,7 @@ export class DbConnection {
 	// database never loads the other three drivers, which live in optional peer
 	// dependencies and may not even be installed. Loading happens lazily (not in the
 	// constructor) so that importing the package itself never requires any driver.
-	private async _adapter(): Promise<IDbAdapter> {
+	private async _adapter(): Promise<IDbAdapterInternal> {
 		if (!this._adapterPromise) {
 			// A failed load (missing driver / unknown kind) must not be cached forever:
 			// clear the promise so the next call retries instead of replaying the same
@@ -116,7 +131,7 @@ export class DbConnection {
 		return this._adapterPromise
 	}
 
-	private async _createAdapter(connection: TConnectionParam): Promise<IDbAdapter> {
+	private async _createAdapter(connection: TConnectionParam): Promise<IDbAdapterInternal> {
 		switch (connection.kind) {
 			case 'mssql': {
 				const { MssqlAdapter } = await import('./adapters/mssql')
@@ -147,7 +162,7 @@ export class DbConnection {
 	// Concurrent callers share one in-flight ping, so a burst after an idle does not fire
 	// one ping per call. The caller's signal only cuts short THIS caller's wait on the
 	// shared ping - the ping itself is not cancelled, other callers may still be waiting.
-	private async _ensureLiveness(adapter: IDbAdapter, signal?: AbortSignal): Promise<void> {
+	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal): Promise<void> {
 		// An already-aborted caller must not start the ping (it has already given up on the
 		// query) nor wait out a shared one - execStream re-checks the signal right after and
 		// ends the call as aborted. Checked first so a cancelled request does not even warm
@@ -205,7 +220,7 @@ export class DbConnection {
 	// actually answered: true only for a finish WITHOUT an error. For a liveness probe any
 	// error means "not healthy": a plain query error on a SELECT 1 is still evidence the
 	// ping could not be served, so the socket is not to be trusted either way.
-	private async _runLivenessPing(adapter: IDbAdapter): Promise<boolean> {
+	private async _runLivenessPing(adapter: IDbAdapterInternal): Promise<boolean> {
 		// The probe occupies a flight slot from here until its adapter promise settles or
 		// the orphan grace passes - not merely until the 5s wait deadline below. A driver
 		// stuck in cancel after the deadline still holds a pool slot, and _ensureLiveness
@@ -382,12 +397,10 @@ export class DbConnection {
 		if (options?.signal?.aborted) {
 			// The finish reaches the consumer's callback too; a throw from that handler must
 			// not reject execStream (symmetric with the other finish paths).
-			try {
-				callback({ kind: 'finish', error: abortError(options.signal.reason) })
-			} catch { /* the consumer's own finish handler threw */ }
+			invokeConsumer(callback, { kind: 'finish', error: abortError(options.signal.reason) }, () => {})
 			return
 		}
-		let adapter: IDbAdapter
+		let adapter: IDbAdapterInternal
 		try {
 			// The adapter load (driver import, first pool connect) is shared and must not be
 			// cancelled for everyone, but a cancellation while it is still loading must end
@@ -398,9 +411,7 @@ export class DbConnection {
 			// The driver is missing (an optional peer dependency), the kind is unknown, or the
 			// caller aborted during the load: end with a finish instead of a bare rejection,
 			// matching exec()'s contract.
-			try {
-				callback({ kind: 'finish', error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') })
-			} catch { /* the consumer's own finish handler threw */ }
+			invokeConsumer(callback, { kind: 'finish', error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }, () => {})
 			return
 		}
 		// Reserve this call's slot BEFORE the liveness decision: _ensureLiveness starts a ping
@@ -457,9 +468,7 @@ export class DbConnection {
 			// gave up on. End as aborted without touching the connection (the adapter call below
 			// never launched, so the surrounding finally releases the slot).
 			if (options?.signal?.aborted) {
-				try {
-					callback({ kind: 'finish', error: abortError(options.signal.reason) })
-				} catch { /* the consumer's own finish handler threw */ }
+				invokeConsumer(callback, { kind: 'finish', error: abortError(options.signal.reason) }, () => {})
 				return
 			}
 			const abort = new AbortController()
@@ -504,9 +513,7 @@ export class DbConnection {
 				// The finish reaches the consumer's callback too. A throw from that handler
 				// has nowhere left to report and must not reach the driver either, so it is
 				// dropped. This also covers finishEarly being called from the catch below.
-				try {
-					callback({ kind: 'finish', error })
-				} catch { /* the consumer's own finish handler threw */ }
+				invokeConsumer(callback, { kind: 'finish', error }, () => {})
 				giveUp()
 			}
 
@@ -588,11 +595,7 @@ export class DbConnection {
 					// fb sequentially). A throw here would otherwise reach the driver's
 					// EventEmitter and become an uncaughtException or corrupt the driver, so it
 					// is caught and turned into the error of the final finish.
-					try {
-						callback(event)
-					} catch (err) {
-						finishEarly(toDbError(err, 'query'))
-					}
+					invokeConsumer(callback, event, (err) => finishEarly(toDbError(err, 'query')))
 				}, abort.signal)
 				runStarted = true
 				// The adapter promise is raced against the timeout; when the timeout wins it is no
@@ -617,9 +620,7 @@ export class DbConnection {
 				if (!settled) {
 					settled = true
 					endErrorKind = 'query'
-					try {
-						callback({ kind: 'finish', error: toDbError(new Error('adapter resolved without emitting a finish event'), 'query') })
-					} catch { /* consumer's finish handler threw */ }
+					invokeConsumer(callback, { kind: 'finish', error: toDbError(new Error('adapter resolved without emitting a finish event'), 'query') }, () => {})
 				}
 			} catch (err) {
 				// A synchronous throw from the adapter - a non-async implementation throwing
@@ -665,7 +666,7 @@ export class DbConnection {
 				let error: TDbError
 				try { error = toDbError(err, 'query') } catch { error = { message: 'unknown error', kind: 'query' } }
 				settled = true
-				try { callback({ kind: 'finish', error }) } catch { /* consumer's finish handler threw */ }
+				invokeConsumer(callback, { kind: 'finish', error }, () => {})
 			}
 		} finally {
 			// Structural guarantee: whatever happens between _active++ above and here - a
@@ -689,7 +690,7 @@ export class DbConnection {
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
-		let adapter: IDbAdapter
+		let adapter: IDbAdapterInternal
 		try {
 			// The shared load must not be cancelled for everyone, but a cancellation while it
 			// is still running must end THIS call as aborted now, not wait out the load and
@@ -784,7 +785,7 @@ export class DbConnection {
 		// An already-aborted signal should fail the transaction without loading a driver,
 		// symmetric with execStream's early abort.
 		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
-		let adapter: IDbAdapter
+		let adapter: IDbAdapterInternal
 		try {
 			// Same as execStream: a cancellation while the shared load is still running ends
 			// THIS call as aborted now instead of waiting out the load and then reporting a
@@ -819,7 +820,7 @@ export class DbConnection {
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
-		let adapter: IDbAdapter
+		let adapter: IDbAdapterInternal
 		try {
 			// A cancellation during the shared load must end THIS call as aborted, exactly as
 			// execStream's load does - without cancelling the load itself.

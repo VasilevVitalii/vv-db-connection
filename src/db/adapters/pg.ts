@@ -1,5 +1,5 @@
 import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult } from 'pg'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
@@ -101,7 +101,7 @@ function dropClient(client: PoolClient): void {
 	client.release(true)
 }
 
-export class PgAdapter implements IDbAdapter {
+export class PgAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnPg) {
 		assertTimeoutMs('pg: connectTimeout', p.connectTimeout)
 	}
@@ -326,8 +326,16 @@ export class PgAdapter implements IDbAdapter {
 			// On a timeout a graceful end() would send Terminate, which the backend only
 			// reads after the running query has finished - so a stuck query would outlive
 			// it. Cancel it on the server and rip the socket, as execStream's onAbort does.
+			// The slot must be released here, not only in the finally: while the callback
+			// still hangs the finally is unreachable, and a torn-down client left held would
+			// exhaust the pool. `released` makes the release idempotent so the finally (and
+			// the early-abort path) never release twice.
+			let released = false
 			const teardown = (): void => {
 				this._teardownClient(client)
+				if (released) return
+				released = true
+				dropClient(client)
 			}
 			// connect() may have resolved after the deadline already fired. Check before
 			// registering the listener: an early abort below must not leave a listener on
@@ -337,7 +345,6 @@ export class PgAdapter implements IDbAdapter {
 			if (signal.aborted) {
 				teardown()
 				client.removeListener('error', onError)
-				dropClient(client)
 				return { ok: false, error: abortError(signal.reason) }
 			}
 			signal.addEventListener('abort', teardown, { once: true })
@@ -438,9 +445,12 @@ export class PgAdapter implements IDbAdapter {
 				client.removeListener('error', onError)
 				// Same as execStream: a client whose socket was ripped emits 'error' later,
 				// and a released client has no pool listener - the stub from dropClient keeps
-				// that late event from throwing.
-				if (broken || signal.aborted) dropClient(client)
-				else client.release(false)
+				// that late event from throwing. Skip when teardown already dropped it (the
+				// abort path releases the slot itself, so this must not double-release).
+				if (!released) {
+					if (broken) dropClient(client)
+					else client.release(false)
+				}
 			}
 		}, external)
 	}

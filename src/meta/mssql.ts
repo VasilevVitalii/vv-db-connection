@@ -290,7 +290,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
-			 WHERE o.name = :table AND s.name = :schema AND ic.is_included_column = 0
+			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND ic.is_included_column = 0
 			 ORDER BY i.name, ic.key_ordinal`,
 			[p('table', o.table), p('schema', schema)],
 			o,

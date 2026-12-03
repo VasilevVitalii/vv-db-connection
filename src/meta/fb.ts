@@ -503,17 +503,23 @@ export const fbCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT cc.RDB$CONSTRAINT_NAME AS name, tr.RDB$TRIGGER_SOURCE AS expression
-				 FROM RDB$CHECK_CONSTRAINTS cc
+				`SELECT rc.RDB$CONSTRAINT_NAME AS name, tr.RDB$TRIGGER_SOURCE AS expression
+				 FROM RDB$RELATION_CONSTRAINTS rc
+				 JOIN RDB$CHECK_CONSTRAINTS cc ON cc.RDB$CONSTRAINT_NAME = rc.RDB$CONSTRAINT_NAME
 				 JOIN RDB$TRIGGERS tr ON tr.RDB$TRIGGER_NAME = cc.RDB$TRIGGER_NAME
-				 WHERE tr.RDB$RELATION_NAME = :table AND tr.RDB$TRIGGER_TYPE = 1`,
+				 WHERE rc.RDB$RELATION_NAME = :table AND rc.RDB$CONSTRAINT_TYPE = 'CHECK'`,
 				[p('table', resolved.result)],
 				o,
 			)
 			if (!rows.ok) return rows
+			// A CHECK constraint is implemented as one trigger per DML event (BEFORE
+			// INSERT/UPDATE/DELETE), so the join above yields several rows per constraint.
+			// Dedupe by constraint name, not trigger name.
+			const seen = new Set<string>()
 			for (const r of rows.result) {
 				const name = FSN(r, 'name')
-				if (name === null) continue
+				if (name === null || seen.has(name)) continue
+				seen.add(name)
 				out.push({ name, type: 'check', columns: [], expression: FS(r, 'expression') })
 			}
 		}

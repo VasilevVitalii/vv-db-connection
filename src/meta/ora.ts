@@ -420,10 +420,10 @@ export const oraCatalog: CatalogAdapter = {
 			)
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
-				const expr = S(r, 'expression') ?? ''
-				// Отбрасываем только автоматически сгенерированные Oracle NOT NULL-чеки;
-				// пользовательский CHECK "COL IS NOT NULL" (generated = 'USER NAME') сохраняем.
-				if (S(r, 'generated') === 'GENERATED NAME' && /^\s*"?[A-Z0-9_$#]+"?\s+IS\s+NOT\s+NULL\s*$/i.test(expr)) continue
+				// 'GENERATED NAME' marks Oracle having generated the constraint NAME, not
+				// that the constraint is a NOT NULL check. An unnamed user CHECK
+				// (col IS NOT NULL) gets a generated name too, so that pair is not a
+				// reliable signal of origin and dropping on it would hide real checks.
 				out.push({ name: S(r, 'name')!, type: 'check', columns: [], expression: S(r, 'expression') })
 			}
 		}

@@ -1,5 +1,5 @@
 import oracledb from 'oracledb'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TDbRes, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbRes, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnOra } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, SQL_ATOM_ORA } from '../placeholders'
@@ -117,6 +117,65 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 // string or comment, cannot be mistaken for trigger header syntax.
 const ORA_ATOM_ALL = new RegExp(SQL_ATOM_ORA.source, 'g')
 
+// Correlation names a trigger's REFERENCING clause renames (OLD/NEW/PARENT [AS] name),
+// lowercased. Scanned token by token on the header where strings, q-quotes and comments
+// are masked but quoted identifiers are kept whole: a quoted correlation name
+// (REFERENCING NEW AS "new value") is one token, and a quoted trigger/table name
+// containing REFERENCING is skipped instead of faking the clause. The clause ends at the
+// first FOR/WHEN/BEGIN/DECLARE/CALL/COMPOUND keyword. Exported for its unit test.
+export function oracleReferencingNames(header: string): string[] {
+	const names: string[] = []
+	let i = 0
+	// Locate REFERENCING, skipping quoted identifiers so one cannot fake the keyword.
+	while (i < header.length) {
+		if (header[i] === '"') {
+			const end = header.indexOf('"', i + 1)
+			i = end < 0 ? header.length : end + 1
+			continue
+		}
+		const m = /\bREFERENCING\b/i.exec(header.slice(i))
+		if (!m) return names
+		i += m.index + m[0].length
+		break
+	}
+	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
+	for (;;) {
+		while (i < header.length && /\s/.test(header.charAt(i))) i++
+		if (i >= header.length) return names
+		if (header[i] === '"') {
+			const end = header.indexOf('"', i + 1)
+			i = end < 0 ? header.length : end + 1
+			continue
+		}
+		const w = /[A-Za-z_]\w*/.exec(header.slice(i))
+		if (!w) { i++; continue }
+		const upper = w[0].toUpperCase()
+		i += w[0].length
+		if (upper !== 'OLD' && upper !== 'NEW' && upper !== 'PARENT') {
+			if (bodyStart.has(upper)) return names
+			continue
+		}
+		// Optional AS, then the correlation name - a quoted identifier or a plain word.
+		let j = i
+		while (j < header.length && /\s/.test(header.charAt(j))) j++
+		if (header.slice(j, j + 2).toUpperCase() === 'AS' && !/[\w$]/.test(header[j + 2] ?? '')) {
+			j += 2
+			while (j < header.length && /\s/.test(header.charAt(j))) j++
+		}
+		if (header[j] === '"') {
+			const end = header.indexOf('"', j + 1)
+			if (end < 0) return names
+			names.push(header.slice(j + 1, end).toLowerCase())
+			i = end + 1
+			continue
+		}
+		const nm = /[A-Za-z_]\w*/.exec(header.slice(j))
+		if (!nm) return names
+		names.push(nm[0].toLowerCase())
+		i = j + nm[0].length
+	}
+}
+
 export function buildQuery(query: string, params: TDbParam[]): { sql: string; binds: Record<string, OraBindValue> } {
 	const used = new Set<string>()
 	// SQL_ATOM_ORA additionally treats q'[...]' alternative quoting as one string, so a
@@ -128,19 +187,15 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// still bind instead of being silently skipped (the server would answer ORA-01008).
 	// The header is recognized on the masked text, not the raw SQL: a comment or string
 	// literal must not be able to fake (or hide) the CREATE ... TRIGGER / REFERENCING.
-	const header = query.replace(ORA_ATOM_ALL, (m) => ' '.repeat(m.length))
+	// Quoted identifiers are kept whole (not masked): a quoted correlation name in
+	// REFERENCING (NEW AS "new value") must survive to be collected, and the tokenizer
+	// skips quoted identifiers so a quoted trigger/table name containing REFERENCING
+	// cannot fake the clause either.
+	const header = query.replace(ORA_ATOM_ALL, (m) => (m[0] === '"' ? m : ' '.repeat(m.length)))
 	const isTrigger = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b/i.test(header)
 	const correlation = new Set(['new', 'old'])
 	if (isTrigger) {
-		// Bound the REFERENCING clause by the first token that starts the row/body part,
-		// so a stray OLD/NEW/PARENT word in the trigger body is not mistaken for a rename.
-		const clause = /\bREFERENCING\b([\s\S]*?)(?=\b(?:FOR\s+EACH\s+ROW|WHEN|BEGIN|DECLARE|CALL|COMPOUND)\b|$)/i.exec(header)?.[1]
-		if (clause) {
-			for (const m of clause.matchAll(/\b(?:OLD|NEW|PARENT)\s+(?:AS\s+)?([A-Za-z_]\w*)/gi)) {
-				const name = m[1]
-				if (name) correlation.add(name.toLowerCase())
-			}
-		}
+		for (const name of oracleReferencingNames(header)) correlation.add(name)
 	}
 	const sql = mapPlaceholders(query, (name) => {
 		if (isTrigger && correlation.has(name.toLowerCase())) return `:${name}`
@@ -210,7 +265,7 @@ export function isRowQuery(sql: string): boolean {
 	return /^(select|with)\b/i.test(sql.slice(i))
 }
 
-export class OraAdapter implements IDbAdapter {
+export class OraAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnOra) {
 		assertTimeoutMs('ora: connectTimeout', p.connectTimeout)
 		assertOraPool(p)
@@ -539,6 +594,18 @@ export class OraAdapter implements IDbAdapter {
 			// so a still-running earlier execute() cannot be hidden by a later one
 			// settling first (review17 2.3).
 			const inFlightExecs = new Set<Promise<unknown>>()
+			// Wait out any in-flight execute() calls, then close. close() can hang (the
+			// driver is stuck) or reject; either way the connection must not go back to the
+			// pool half-dead, so both the timeout (boundedWait false) and the rejection path
+			// fall through to a hard close({drop:true}). Shared by release() and the
+			// post-COMMIT background release so neither leaks on a close() failure.
+			const drain = async (): Promise<void> => {
+				if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
+				try {
+					if (await boundedWait(conn.close())) return
+				} catch { /* close() rejected - drop below */ }
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
+			}
 			const release = async (): Promise<void> => {
 				let interruptTimedOut = false
 				if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
@@ -548,14 +615,7 @@ export class OraAdapter implements IDbAdapter {
 					try { await conn.close({ drop: true }) } catch {}
 					return
 				}
-				if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
-				// close() blocks until the server-side cancel of the interrupted statement
-				// has fully landed, so the connection returns to the pool clean (a broken
-				// cancel would answer ORA-01013 to its next statement). If close() still
-				// fails, drop the connection instead of leaking it.
-				try { await conn.close() } catch {
-					try { await conn.close({ drop: true }) } catch {}
-				}
+				await drain()
 			}
 			const teardown = (): void => {
 				// Only interrupt a statement that is actually running; break() on an idle
@@ -707,10 +767,7 @@ export class OraAdapter implements IDbAdapter {
 				released = true
 				void (async () => {
 					try {
-						if (inFlightExecs.size > 0) await boundedWait(Promise.all([...inFlightExecs]))
-						if (!(await boundedWait(conn.close()))) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
-						}
+						await drain()
 					} catch { /* best-effort release */ }
 				})()
 				return { ok: true, result }

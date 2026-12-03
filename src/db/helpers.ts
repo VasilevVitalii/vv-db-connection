@@ -36,13 +36,19 @@ export function isDbError(err: unknown): err is TDbError {
 	if (typeof err !== 'object' || err === null) return false
 	try {
 		const e = err as { message?: unknown; kind?: unknown; code?: unknown; stack?: unknown }
+		// Read each field once (a getter must not run twice) and check its type on its
+		// own: a numeric `code` or an object `stack` disqualifies the value even if the
+		// other field is a string. At least one of them must be present and a string -
+		// toDbError always writes a string `code` (it folds number/gdscode/sqlState into
+		// it); the string `stack` comes from the underlying Error. A bare {message, kind}
+		// literal is a user throw, not a database error.
+		const code = e.code
+		const stack = e.stack
 		return typeof e.message === 'string'
 			&& (DB_ERROR_KINDS as readonly string[]).includes(e.kind as string)
-			// A real TDbError carries a string error identifier (toDbError folds number/
-			// gdscode/sqlState into `code`) or a string stack from the underlying Error.
-			// A bare {message, kind} literal is a user throw, not a database error; a
-			// numeric `code` or an object `stack` would not be a TDbError either.
-			&& (typeof e.code === 'string' || typeof e.stack === 'string')
+			&& (code === undefined || typeof code === 'string')
+			&& (stack === undefined || typeof stack === 'string')
+			&& (typeof code === 'string' || typeof stack === 'string')
 	} catch {
 		// A hostile object whose property getters throw must not turn the user's own
 		// throw into a database error: it is not a TDbError.

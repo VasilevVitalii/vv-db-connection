@@ -4,10 +4,10 @@ import Connection from 'node-firebird/lib/wire/connection'
 import Const from 'node-firebird/lib/wire/const'
 import { parseRecordCounts } from 'node-firebird/lib/wire/xsqlvar'
 import type Transaction from 'node-firebird/lib/wire/transaction'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskBlockComments, skipMaskedComment } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, skipMaskedComment, lineCommentEnd } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
@@ -129,8 +129,7 @@ function skipSqlAtom(sql: string, i: number): number {
 		return sql.length
 	}
 	if (c === '-' && sql[i + 1] === '-') {
-		const nl = sql.indexOf('\n', i)
-		return nl < 0 ? sql.length : nl
+		return lineCommentEnd(sql, i)
 	}
 	if (c === '/' && sql[i + 1] === '*') {
 		let depth = 1
@@ -273,7 +272,7 @@ function dropConnection(db: Firebird.Database): void {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
-export class FbAdapter implements IDbAdapter {
+export class FbAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnFb) {
 		assertTimeoutMs('fb: connectTimeout', p.connectTimeout)
 	}
@@ -410,7 +409,11 @@ export class FbAdapter implements IDbAdapter {
 			}
 			const onAbort = (): void => {
 				if (db) dropConnection(db)
-				finish(abortError(signal?.reason))
+				// An abort while COMMIT was in flight is an ambiguous outcome, not a clean
+				// cancel: report COMMIT_ABORTED (non-retryable), like the connection-loss
+				// path, instead of a plain ABORTED a caller might re-run and double-apply.
+				const err = abortError(signal?.reason)
+				finish(committing && err.code === 'ABORTED' ? commitAbortedError(signal?.reason) : err)
 			}
 			if (signal?.aborted) { finish(abortError(signal.reason)); return }
 			signal?.addEventListener('abort', onAbort)

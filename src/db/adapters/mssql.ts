@@ -1,6 +1,6 @@
 import sql from 'mssql'
 import type { ISqlType } from 'mssql'
-import type { IDbAdapter, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
+import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TAdapterStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
@@ -141,7 +141,7 @@ class MssqlStatementTracker {
 	}
 }
 
-export class MssqlAdapter implements IDbAdapter {
+export class MssqlAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnMssql) {
 		assertTimeoutMs('mssql: connectTimeout', p.connectTimeout)
 	}
@@ -178,7 +178,17 @@ export class MssqlAdapter implements IDbAdapter {
 		let q: string
 		try {
 			q = buildMssqlQuery(query, params)
-			for (const p of params) assertMssqlParam(p)
+			// Validate everything that can throw BEFORE the pool is held, so a bad param
+			// never strands a borrowed slot. assertMssqlParam checks direction/type;
+			// request.input() additionally throws on a duplicate name (T-SQL identifiers are
+			// case-insensitive), so reject those here too.
+			const seen = new Set<string>()
+			for (const p of params) {
+				assertMssqlParam(p)
+				const lower = p.name.toLowerCase()
+				if (seen.has(lower)) throw new Error(`mssql: duplicate param name: ${p.name}`)
+				seen.add(lower)
+			}
 		} catch (err) {
 			try { callback({ kind: 'finish', error: toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 			return
@@ -199,8 +209,18 @@ export class MssqlAdapter implements IDbAdapter {
 		return new Promise<void>((resolve) => {
 			const request = pool.request()
 			request.stream = true
-			for (const p of params) {
-				mssqlInput(request, p)
+			// mssqlInput calls request.input(), which still has its own name checks (a name
+			// with `--`/quote trips the driver's injection guard). A throw here must end the
+			// stream with a finish and settle the promise - not reject - so the caller's
+			// execStream await resolves. Nothing was sent, so no pool slot is held.
+			try {
+				for (const p of params) {
+					mssqlInput(request, p)
+				}
+			} catch (err) {
+				try { callback({ kind: 'finish', error: toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
+				resolve()
+				return
 			}
 
 			let done = false

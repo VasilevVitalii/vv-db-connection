@@ -153,9 +153,17 @@ export interface IDbAdapter {
 	// are NOT contained here: a directly-built adapter lets them escape into the driver's
 	// event emitter (an uncaught exception), the same as the driver would on its own.
 	// Containing every event is DbConnection's job - it wraps each one - not the adapter's.
-	execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void>
+	execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void>
 	// Runs cb inside a transaction. The body's exec() rejects once signal is aborted
 	// (deadline or external abort), and a body result arriving after abort is ignored.
 	execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, signal?: AbortSignal): Promise<TResult<T, TDbError>>
 	close(): Promise<void>
+}
+
+// The adapter contract the facade consumes internally: IDbAdapter with its stream callback
+// widened to TAdapterStreamEvent, so the facade can see the internal 'committing' marker and
+// remap an abort/deadline during COMMIT. It is deliberately a separate type - consumers of
+// the public IDbAdapter never see the marker.
+export type IDbAdapterInternal = Omit<IDbAdapter, 'execStream'> & {
+	execStream(query: string, params: TDbParam[], callback: (event: TAdapterStreamEvent) => void, signal?: AbortSignal): Promise<void>
 }
