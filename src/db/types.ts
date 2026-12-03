@@ -3,20 +3,17 @@
 // 'NUMBER', 'VARCHAR2', 'DATE', 'CLOB', ...). Forcing it pins the exact bind type - e.g.
 // a Date would otherwise arrive as mssql DateTime (losing sub-second precision) and a
 // long string as NVarChar. firebird and postgres infer from the JS value and ignore `type`.
-export type TDbParam = {
-	name: string
-	// The bind value. Omit it for a pure out parameter (direction 'out') - the driver
-	// sends nothing on an OUT bind; inout keeps it as the input value.
-	value?: unknown
-	// Forces a driver-native type name; firebird and postgres infer from the value and
-	// ignore it (see the type-level comment above).
-	type?: string
-	// Bind direction. 'out' / 'inout' are supported only by Oracle (oracledb BIND_OUT /
-	// BIND_INOUT) and the returned value lands in TDbRes.outParams; the other adapters
-	// throw when they see a non-'in' direction. An out/inout parameter needs `type`, so the
-	// driver has a type to allocate the out buffer with.
-	direction?: 'in' | 'out' | 'inout'
-}
+export type TDbParam =
+	// The default direction is 'in': value may be omitted (e.g. a bare NULL), and type is
+	// optional because the driver infers it from the value (mssql/oracle) or ignores it
+	// (firebird/postgres).
+	| { name: string; direction?: 'in'; value?: unknown; type?: string }
+	// A pure out parameter sends no input value; type is required so the driver has a type
+	// to allocate the output buffer with. value must be omitted (never on an OUT bind).
+	| { name: string; direction: 'out'; type: string; value?: never }
+	// inout sends the value as input and receives the result in TDbRes.outParams; both the
+	// input value and the type (for the output buffer) are required.
+	| { name: string; direction: 'inout'; type: string; value: unknown }
 
 export type TDbCol = {
 	name: string

@@ -92,8 +92,13 @@ export function dbTitle(c: TConnectionParam): string {
 		// pinned by test/connection-fallback.test.ts). At the type level the switch is
 		// exhaustive (c narrows to never), so cast for the runtime path. Only the kind is
 		// known here - an endpoint cannot be derived for a driver this package does not
-		// support, so the fallback deliberately reports just the kind.
-		default: return (c as { kind: string }).kind
+		// support, so the fallback reports the kind when it is a string, and a fixed
+		// 'unknown' when `kind` is missing or not a string (the return type must never leak
+		// undefined or a non-string through the cast).
+		default: {
+			const kind = (c as { kind?: unknown }).kind
+			return typeof kind === 'string' ? kind : 'unknown'
+		}
 	}
 }
 

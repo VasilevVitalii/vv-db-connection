@@ -1,7 +1,7 @@
 import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
-import type { IDbAdapterInternal, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
+import type { IDbAdapterInternal, TDbError, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
 import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
 import { DbMeta } from '../meta'
 
@@ -52,11 +52,15 @@ function humanMs(ms: number): string {
 // throw - an async handler (or one returning a rejected thenable) would reject unhandled.
 // This helper calls the consumer synchronously and, on a returned thenable, attaches a
 // rejection handler so the consumer's rejection becomes an error instead of crashing the
-// process as an unhandled rejection.
+// process as an unhandled rejection. Detection checks for a callable `.then` rather than
+// `instanceof Promise`, so a thenable or a promise from another JS realm (worker/vm) - which
+// instanceof misses - is still caught; Promise.resolve assimilates any of them.
 function invokeConsumer(callback: (event: TDbStreamEvent) => void, event: TDbStreamEvent, onThrow: (err: unknown) => void): void {
 	try {
 		const ret = callback(event) as unknown
-		if (ret instanceof Promise) void ret.catch(onThrow)
+		if (ret !== null && (typeof ret === 'object' || typeof ret === 'function') && typeof (ret as { then?: unknown }).then === 'function') {
+			void Promise.resolve(ret).catch(onThrow)
+		}
 	} catch (err) {
 		onThrow(err)
 	}
@@ -98,6 +102,8 @@ export class DbConnection {
 	// before the liveness decision closes the window where the ping's shared promise is
 	// cleared but its waiters have not yet re-entered the adapter - without it a new call
 	// would see _active === 0 and start a second ping while the first was still in flight.
+	// execTxDynamic holds the slot the same way for the duration of a transaction, so a
+	// concurrent stream query cannot start a ping on the pool's next socket mid-transaction.
 	private _active = 0
 
 	constructor(connection: TConnectionParam) {
@@ -324,10 +330,14 @@ export class DbConnection {
 	// query is the best proof there is, and relying only on the ping would loop forever on
 	// slow-but-healthy connections. A query error does neither: the server answered, but a
 	// failed statement is not proof the socket is fine.
-	private _markUsed(errorKind?: TDbErrorKind, startEpoch?: number): void {
-		if (errorKind === 'timeout' || errorKind === 'connect' || errorKind === 'aborted') {
+	private _markUsed(error?: TDbError, startEpoch?: number): void {
+		const kind = error?.kind
+		// COMMIT_TIMEOUT (kind 'tx') means the COMMIT got no confirmation, so the connection
+		// is as suspect as after a timeout/abort. COMMIT_ROLLED_BACK (also 'tx') does not:
+		// the server answered, so the socket is alive.
+		if (kind === 'timeout' || kind === 'connect' || kind === 'aborted' || error?.code === 'COMMIT_TIMEOUT') {
 			this._raiseSuspicion()
-		} else if (errorKind === undefined && startEpoch === this._suspectEpoch) {
+		} else if (kind === undefined && startEpoch === this._suspectEpoch) {
 			this._suspect = false
 		}
 		this._lastUseAt = performance.now()
@@ -439,7 +449,7 @@ export class DbConnection {
 		// Declared outside the try so the surrounding catch shares the terminal guard with
 		// every other publication path: exactly one finish, whatever throws on any path.
 		let settled = false
-		let endErrorKind: TDbErrorKind | undefined
+		let endError: TDbError | undefined
 		let orphanTimer: ReturnType<typeof setTimeout> | undefined
 		// Idempotent and throw-free by construction: it only guards on two booleans and
 		// decrements a counter, so the surrounding finally can rely on it never breaking
@@ -504,7 +514,7 @@ export class DbConnection {
 				}
 				settled = true
 				clearTimeout(timer)
-				endErrorKind = error.kind
+				endError = error
 				// The signal carries the very error that is reported here (StreamAbort), not a
 				// bare Error around its message: an adapter - or any other subscriber - that maps
 				// the reason back through abortError() gets this error with its own kind and code,
@@ -574,7 +584,7 @@ export class DbConnection {
 					if (event.kind === 'finish') {
 						settled = true
 						clearTimeout(timer)
-						endErrorKind = event.error?.kind
+						endError = event.error
 						// The finish is the terminal event and ends the caller's wait on its own:
 						// the adapter must not strand the caller by resolving late (or never) in
 						// its own teardown after the finish was already delivered.
@@ -588,7 +598,9 @@ export class DbConnection {
 						arm(idleTimeout, commitTimeoutError)
 						return
 					} else {
-						arm(idleTimeout, idleError)
+						// Once inside COMMIT the adapter must not emit further data; if it does,
+						// that data must not downgrade the COMMIT deadline back to a plain timeout.
+						if (!committing) arm(idleTimeout, idleError)
 					}
 					// The consumer's callback runs synchronously inside the driver's own event
 					// handlers (mssql request.on('row'), pg q.on('row'), ora stream.on('data'),
@@ -619,8 +631,8 @@ export class DbConnection {
 				// error finish, not a successful empty finish.
 				if (!settled) {
 					settled = true
-					endErrorKind = 'query'
-					invokeConsumer(callback, { kind: 'finish', error: toDbError(new Error('adapter resolved without emitting a finish event'), 'query') }, () => {})
+					endError = toDbError(new Error('adapter resolved without emitting a finish event'), 'query')
+					invokeConsumer(callback, { kind: 'finish', error: endError }, () => {})
 				}
 			} catch (err) {
 				// A synchronous throw from the adapter - a non-async implementation throwing
@@ -637,7 +649,7 @@ export class DbConnection {
 				// A throw from _markUsed must not break the structural slot guarantee below;
 				// it only reads/writes instance state, so a failure there never changes the
 				// public outcome either way.
-				try { this._markUsed(endErrorKind, startEpoch) } catch { /* never break the structural slot guarantee */ }
+				try { this._markUsed(endError, startEpoch) } catch { /* never break the structural slot guarantee */ }
 				// The outcome is now visible to the next caller (suspicion, idle clock). Only
 				// then may the slot go: releaseSlot needs both this and the adapter call having
 				// settled, so a concurrent ping can never read a stale suspicion or probe a
@@ -797,7 +809,21 @@ export class DbConnection {
 		// The signal may have aborted right after the load resolved: do not open a
 		// transaction the caller has already given up on.
 		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
-		return adapter.execTxDynamic(cb, timeoutMs, signal)
+		const startEpoch = this._suspectEpoch
+		this._active++
+		try {
+			const res = await adapter.execTxDynamic(cb, timeoutMs, signal)
+			this._markUsed(res.ok ? undefined : res.error, startEpoch)
+			return res
+		} catch (err) {
+			// The adapter contract is to resolve TResult, so a rejection here is an adapter
+			// bug - report 'tx' (not a retryable 'query') and still record the use.
+			const e = toDbError(err, 'tx')
+			this._markUsed(e, startEpoch)
+			return { ok: false, error: e }
+		} finally {
+			this._active--
+		}
 	}
 
 	// Releases whatever the adapter holds between calls - the connection pool where the
