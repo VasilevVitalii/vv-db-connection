@@ -313,6 +313,21 @@ test('pg: a saved exec rejects after the callback returns without touching the d
 	assert.equal(queries.length, afterCommit, 'the late call must not reach the driver')
 })
 
+// Races a promise against a watchdog timer so a broken adapter fails the test instead of
+// hanging it. The timer is cleared on every path (settled or timed out), so a passing run
+// never leaves a stray timer on the event loop.
+async function withWatchdog<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+	let timer!: ReturnType<typeof setTimeout>
+	try {
+		return await Promise.race([
+			p,
+			new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms) }),
+		])
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
 // A saved exec must also be unusable while COMMIT is still in flight, not just after the
 // transaction settles: the adapter closes it before sending COMMIT, so a late call cannot
 // run a statement on a connection that is about to be released.
@@ -349,17 +364,12 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		// Wait until COMMIT has been issued, signalled by the mock rather than polled over
 		// an arbitrary number of setImmediate() turns, and bounded so a broken adapter
 		// fails the test instead of hanging it.
-		let watchdog!: ReturnType<typeof setTimeout>
-		await Promise.race([
-			enteredCommitP,
-			new Promise<never>((_, reject) => { watchdog = setTimeout(() => reject(new Error('COMMIT was not issued in time')), 2_000) }),
-		])
-		clearTimeout(watchdog)
+		await withWatchdog(enteredCommitP, 2_000, 'COMMIT was not issued in time')
 		assert.ok(!runSettled, 'the transaction must still be inside COMMIT while the saved exec is probed')
 		const before = queries.length
 		let lateErr: unknown
 		try {
-			await saved!('SELECT 1', [])
+			await withWatchdog(saved!('SELECT 1', []), 2_000, 'a saved exec during COMMIT did not reject in time')
 			assert.fail('a saved exec during COMMIT must reject')
 		} catch (err) {
 			lateErr = err
@@ -368,9 +378,10 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		assert.equal(queries.length, before, 'the in-commit call must not reach the driver')
 	} finally {
 		// Open the COMMIT barrier and wait for the transaction to finish, so the mock is
-		// never restored while a still-running COMMIT holds the fake client.
+		// never restored while a still-running COMMIT holds the fake client. Bounded so a
+		// stuck COMMIT fails the test instead of hanging it.
 		releaseCommit()
-		await run
+		await withWatchdog(run, 2_000, 'the transaction did not finish after the COMMIT barrier was opened')
 	}
 	const r = await run
 	assert.equal(r.ok, true)
@@ -499,9 +510,17 @@ test('meta: fb listIndexes resolves the table name by exact match before the UPP
 	const r = await fbCatalog.listIndexes(fb.db, { schema: null, table: 'Foo' })
 	assert.equal(r.ok, true)
 	if (r.ok) assert.equal(r.result.length, 1)
+	// The exact-match resolution must run first and bind the requested name: a listIndexes
+	// that skipped name resolution and bound 'Foo' straight into the index query would pass
+	// the checks below without ever issuing the resolution query.
+	const resolveCall = fb.calls.find((c) => c.statement.includes('WHERE r.RDB$RELATION_NAME = :table'))
+	assert.ok(resolveCall, 'the exact-match resolution query must be issued')
+	const resolveParam = (resolveCall!.params as Array<{ name: string; value: unknown }>).find((p) => p.name === 'table')
+	assert.equal(resolveParam?.value, 'Foo', 'the resolution query must bind the requested table name')
 	// The index query must bind the resolved exact name, never a case-insensitive match.
 	const indexCall = fb.calls.find((c) => c.statement.includes('WHERE idx.RDB$RELATION_NAME = :table'))
 	assert.ok(indexCall, 'the index query must be issued')
+	assert.ok(fb.calls.indexOf(resolveCall!) < fb.calls.indexOf(indexCall!), 'the resolution query must run before the index query')
 	const tableParam = (indexCall!.params as Array<{ name: string; value: unknown }>).find((p) => p.name === 'table')
 	assert.equal(tableParam?.value, 'Foo', 'the index query must bind the resolved exact name')
 	// The case-insensitive fallback resolution must not run once the exact match hit.

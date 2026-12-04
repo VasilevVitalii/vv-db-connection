@@ -138,8 +138,10 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) =
 		await Promise.resolve()
 		await t.mock.timers.tick(10) // budget spent, armCommitDeadline now runs
 		await t.mock.timers.tick(29) // t=39: a fresh full interval must not have fired
+		await Promise.resolve() // let the promise chain settle without advancing mock time
 		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
 		await t.mock.timers.tick(1) // t=40: exactly timeoutMs after arming
+		await Promise.resolve() // the deadline settlement must already be visible after a flush
 		const r = await rPromise
 		assert.equal(settled, true, 'the call must settle at the hard deadline')
 		assert.equal(r.ok, false)

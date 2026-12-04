@@ -102,7 +102,9 @@ export async function withScratchDrop<T>(db: DbConnection, drop: string, body: (
 			const res = await db.exec(drop, [])
 			if (!res.ok) cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
 		} catch (err) {
-			cleanupErr = new Error(`cleanup DROP threw: ${err instanceof Error ? err.message : String(err)}`)
+			// err.message may be a throwing getter and String(err) may throw too; keep the
+			// reason via cause so the AggregateError is built without reading either.
+			cleanupErr = new Error('cleanup DROP threw', { cause: err })
 		}
 		if (cleanupErr != null) {
 			if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and DROP cleanup both failed')

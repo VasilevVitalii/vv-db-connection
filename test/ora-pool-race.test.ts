@@ -26,6 +26,18 @@ const fakeConn = {
 	commit: async () => {},
 }
 
+// Bounds a wait for a launched operation so a regression that never settles (a gate left
+// unopened, a deadlocked acquire) fails the test quickly instead of hanging the suite.
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+		p.then(
+			(v) => { clearTimeout(timer); resolve(v) },
+			(e) => { clearTimeout(timer); reject(e) },
+		)
+	})
+}
+
 test('concurrent queries share one pool (createPool is called once)', async (t) => {
 	let releasePool!: () => void
 	const poolGate = new Promise<void>((resolve) => { releasePool = resolve })
@@ -72,11 +84,15 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	// Both calls must have entered the pool-getting path synchronously, while createPool
 	// is still pending: only then is the race where a second caller sees the in-flight
 	// pool promise actually exercised. Hold getConnection until BOTH have arrived, so a
-	// sequential execution would deadlock (and fail) instead of passing.
-	assert.equal(poolCalls, 2, 'both calls must enter the pool-getting path before createPool resolves')
-	releasePool()
-	await bothAcquiringP
-	await Promise.all([p1, p2])
+	// sequential execution would deadlock (and fail) instead of passing. The gate is
+	// opened in finally so a failed assertion still lets the launched calls settle, and
+	// their outcome is awaited under a separate bound so a deadlock fails fast.
+	try {
+		assert.equal(poolCalls, 2, 'both calls must enter the pool-getting path before createPool resolves')
+	} finally {
+		releasePool()
+	}
+	await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries')
 
 	assert.equal(createPoolCalls, 1, 'both requests must share a single pool')
 	assert.equal(getConnectionCalls, 2, 'both requests must acquire from the same pool')
@@ -99,16 +115,24 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	const adapter = new OraAdapter(conn)
 	const p = adapter.execStream('UPDATE t SET x = 1', [], () => {})
 	// execStream has synchronously started pool creation; close() must now be in flight.
-	assert.equal(createPoolCalls, 1, 'pool creation must have started before close()')
-	const closing = adapter.close().then(() => { closeResolved = true })
-	// Let the promise handlers run while the gate is still closed: the check below must
-	// be false because close() is genuinely pending on the in-flight createPool, not
-	// because the .then() callback has not run yet in this same synchronous stack.
-	await new Promise((resolve) => setImmediate(resolve))
-	assert.equal(closeResolved, false, 'close() must wait for the in-flight createPool')
-	release()
-	await p
-	await closing
+	let closing!: Promise<void>
+	try {
+		assert.equal(createPoolCalls, 1, 'pool creation must have started before close()')
+		closing = adapter.close().then(() => { closeResolved = true })
+		// Let the promise handlers run while the gate is still closed: the check below must
+		// be false because close() is genuinely pending on the in-flight createPool, not
+		// because the .then() callback has not run yet in this same synchronous stack.
+		await new Promise((resolve) => setImmediate(resolve))
+		assert.equal(closeResolved, false, 'close() must wait for the in-flight createPool')
+	} finally {
+		// Open the barrier even when an assertion above failed: otherwise the launched
+		// execStream and close() would hang forever on an unopened gate.
+		release()
+	}
+	// Wait for the launched operations under a separate bound so a regression that
+	// deadlocks (createPool never issued) fails fast instead of hanging the suite.
+	await withTimeout(p, 5000, 'execStream during pool creation')
+	await withTimeout(closing, 5000, 'close() during pool creation')
 
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')
 	assert.equal(closed, 1, 'the pool created after close() began must still be closed')

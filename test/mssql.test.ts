@@ -81,6 +81,73 @@ test('mssql: duplicateColumnName flags repeated aliases only from positional met
 	assert.equal(duplicateColumnName({ a: { name: 'a' }, b: { name: 'b' } }), undefined)
 })
 
+// execStream sets arrayRowMode (and stream) on the driver request so positional (array)
+// metadata and rows can be decoded by column name and duplicate aliases stay visible; the
+// positional row must come back as an object keyed by the metadata's names.
+test('mssql: execStream sets arrayRowMode and decodes the positional row', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		input(): void {}
+		query(): void {
+			setImmediate(() => {
+				this.emit('recordset', [
+					{ name: 'id', type: sql.Int, length: 4, scale: undefined, precision: 10 },
+					{ name: 'name', type: sql.NVarChar, length: 20, scale: undefined, precision: undefined },
+				])
+				this.emit('row', [1, 'a'])
+				this.emit('done', { rowsAffected: [1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; row?: unknown; error?: { message?: string } }[] = []
+	await adapter.execStream('SELECT 1 AS id, 2 AS name', [], (e) => events.push(e))
+
+	assert.equal(req.arrayRowMode, true, 'execStream must set arrayRowMode on the request')
+	assert.equal(req.stream, true, 'execStream must set stream on the request')
+	const rows = events.filter((e) => e.kind === 'row')
+	assert.equal(rows.length, 1, 'exactly one row is emitted')
+	assert.deepEqual(rows[0]!.row, { id: 1, name: 'a' }, 'the positional row is decoded to an object keyed by column name')
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'], 'the journal is schema, row, finish')
+})
+
+// With positional metadata the adapter can see two result columns sharing an alias and
+// must reject the statement up front: one erroring finish, no schema and no row.
+test('mssql: execStream rejects duplicate aliases from positional metadata without a row', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		input(): void {}
+		cancel(): void {}
+		query(): void {
+			setImmediate(() => {
+				this.emit('recordset', [
+					{ name: 'a', type: sql.Int, length: 4, scale: undefined, precision: 10 },
+					{ name: 'a', type: sql.Int, length: 4, scale: undefined, precision: 10 },
+				])
+				this.emit('row', [1, 2])
+				this.emit('done', { rowsAffected: [1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; row?: unknown; error?: { message?: string } }[] = []
+	await adapter.execStream('SELECT 1 AS a, 2 AS a', [], (e) => events.push(e))
+
+	assert.equal(events.filter((e) => e.kind === 'row').length, 0, 'no row must be emitted for a duplicate alias')
+	assert.equal(events.filter((e) => e.kind === 'schema').length, 0, 'no schema must be emitted for a duplicate alias')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish is emitted')
+	assert.match(finishes[0]!.error?.message ?? '', /duplicate column name "a"/, 'the error names the duplicate alias')
+})
+
 // review2 §3 (group A): TDbParam.type forces a driver-native type instead of letting
 // mssql infer it from the JS value (a Date becomes DateTime, losing sub-second precision;
 // a long string becomes NVarChar). No live database needed.
@@ -480,8 +547,16 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 	try {
 		// Wait for the mock connect()'s own signal that it has entered (and is now blocked
 		// on the gate), then abort while it is still in flight — not after a heuristic
-		// setImmediate yield that may fire before or after connect() actually ran.
-		await connectEntered
+		// setImmediate yield that may fire before or after connect() actually ran. If run
+		// settles first (execStream finished without ever entering connect()), that is a
+		// scenario error, not a pass: this test exercises an abort DURING connect.
+		const entered = Promise.race([
+			connectEntered.then(() => true),
+			run.then(() => false),
+		])
+		await within(entered, 5_000, 'connect() entry')
+		const didEnter = await entered
+		assert.ok(didEnter, 'execStream must enter connect() before the abort for this scenario')
 		controller.abort(new Error('cancelled'))
 		// Bound the wait: run must settle on abort, not on the still-blocked connect().
 		await within(run, 5_000, 'the aborted run')
@@ -529,6 +604,11 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 	})
 
 	for (let round = 0; round < 12; round++) {
+		// Pin this round's borrow slot before starting: tarn may acquire replacement
+		// connections concurrently (refilling after a destroyed slot), so the last record
+		// is not reliably this round's borrow. Assert a new record appears and check the
+		// close on exactly that record.
+		const borrowIndex = rounds.length
 		const controller = new AbortController()
 		let abortedOnRow = false
 		const events: { kind: string; error?: { kind?: string } }[] = []
@@ -554,7 +634,8 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 
 		// The abort must hard-close the borrowed connection (close() on that exact object),
 		// not merely free the slot: assert the per-round close before checking borrowed().
-		const wasClosed = rounds[rounds.length - 1]
+		assert.ok(rounds.length > borrowIndex, `round ${round}: a connection was borrowed`)
+		const wasClosed = rounds[borrowIndex]
 		assert.ok(wasClosed !== undefined, `round ${round}: a connection was borrowed`)
 		assert.ok(wasClosed(), `round ${round}: the abort hard-closed the borrowed connection`)
 

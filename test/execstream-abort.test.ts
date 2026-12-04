@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import sql from 'mssql'
 import { MssqlAdapter } from '../src/db/adapters/mssql'
@@ -22,6 +23,11 @@ class FakeRequest {
 		private readonly onClose: () => void,
 		private readonly onCancel: () => void,
 		private readonly onQuery?: () => void,
+		// Which terminal event(s) the destroyed socket emits. The real driver emits
+		// 'error' then 'done', but either alone must still settle the aborted call with
+		// exactly one finish — a handler that re-settles after the abort's done guard
+		// would otherwise double-fire.
+		private readonly terminal: 'error' | 'done' | 'both' = 'both',
 	) {}
 	input(_name: string, _value: unknown): void {}
 	on(event: string, cb: (...args: any[]) => void): void {
@@ -35,15 +41,15 @@ class FakeRequest {
 	cancel(): void { this.onCancel() }
 	query(_q: string): void {
 		// The real driver destroys the socket synchronously inside conn.close(), which
-		// emits 'error' then 'done' on the request. Reproduce both variants so a handler
+		// emits 'error' then 'done' on the request. Reproduce each variant so a handler
 		// that re-settles after the abort's `done = true` guard would be caught as a
 		// second finish (or a query error replacing 'aborted').
 		this._currentRequest = {
 			connection: {
 				close: () => {
 					this.onClose()
-					this.emit('error', new Error('socket destroyed'))
-					this.emit('done')
+					if (this.terminal === 'error' || this.terminal === 'both') this.emit('error', new Error('socket destroyed'))
+					if (this.terminal === 'done' || this.terminal === 'both') this.emit('done')
 				},
 			},
 		}
@@ -120,4 +126,46 @@ test('execStream falls back to cancel() when abort fires before the connection i
 	assert.equal(canceled, 1, 'must fall back to request.cancel()')
 	assert.equal(closed, 0, 'no connection to destroy')
 	assertAbortedFinish(events)
+})
+
+// The hard-close must yield exactly one 'aborted' finish whether the destroyed socket
+// emits only 'error', only 'done', or both: the abort handler fixes the outcome before
+// tearing the connection down, so whichever driver event arrives (or is missing) cannot
+// double-settle the stream. Each variant runs its own scenario rather than sharing one
+// mock that always emits 'error' then 'done'.
+async function runHardCloseAbort(t: TestContext, terminal: 'error' | 'done'): Promise<void> {
+	let closed = 0
+	let canceled = 0
+	let request!: FakeRequest
+	let queryReached!: () => void
+	const queryReachedP = new Promise<void>((resolve) => { queryReached = resolve })
+
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
+		request = new FakeRequest(() => { closed += 1 }, () => { canceled += 1 }, queryReached, terminal)
+		return request as unknown as sql.Request
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const controller = new AbortController()
+	const events: TDbStreamEvent[] = []
+	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
+
+	await queryReachedP
+	controller.abort()
+	await run
+
+	assert.equal(closed, 1, 'socket must be destroyed')
+	assert.equal(canceled, 0, 'graceful ATTN cancel must not be used')
+	assertAbortedFinish(events)
+}
+
+test('execStream hard-close emitting only error still reports exactly one aborted finish', async (t) => {
+	await runHardCloseAbort(t, 'error')
+})
+
+test('execStream hard-close emitting only done still reports exactly one aborted finish', async (t) => {
+	await runHardCloseAbort(t, 'done')
 })

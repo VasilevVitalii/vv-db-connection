@@ -11,7 +11,8 @@ type Ssl = { rejectUnauthorized?: boolean; ca?: string } | undefined
 interface SslProbe {
 	captured: Ssl
 	connects: number
-	successfulFinishes: number
+	finishes: number
+	failedFinishes: number
 }
 
 const base = (): TConnPg => ({ kind: 'pg', host: 'h', database: 'd', user: 'u', password: 'p' })
@@ -20,13 +21,15 @@ const base = (): TConnPg => ({ kind: 'pg', host: 'h', database: 'd', user: 'u', 
 // _sslConfig(): a test that reads the private method still passes if _clientConfig()
 // stops forwarding its result to `new Pool(...)`, and breaks on a harmless rename.
 // Capture the field the pool actually receives through a public execStream() call. The
-// probe also records how many times connect() ran and whether the run completed with a
-// successful finish, so a test can tell "no ssl" apart from "the flow never reached
-// Pool.connect()" and confirm the capture came from a real, completed run.
+// probe records how many times connect() ran and EVERY terminal (finish) event — both the
+// count and whether any carried an error — so a test can tell "no ssl" apart from "the
+// flow never reached Pool.connect()" and confirm the single terminal event is a clean
+// success (not an error that happened to carry no ssl object).
 async function sslOf(t: TestContext, cfg: TConnPg): Promise<SslProbe> {
 	let captured: Ssl = undefined
 	let connects = 0
-	let successfulFinishes = 0
+	let finishes = 0
+	let failedFinishes = 0
 	t.mock.method(Pool.prototype, 'connect', function (this: Pool) {
 		connects += 1
 		captured = (this as unknown as { options: { ssl: Ssl } }).options.ssl
@@ -43,16 +46,23 @@ async function sslOf(t: TestContext, cfg: TConnPg): Promise<SslProbe> {
 		return Promise.resolve(fakeClient as unknown as PoolClient)
 	})
 	const adapter = new PgAdapter(cfg)
-	await adapter.execStream('SELECT 1', [], (e) => { if (e.kind === 'finish' && !e.error) successfulFinishes += 1 })
-	return { captured, connects, successfulFinishes }
+	await adapter.execStream('SELECT 1', [], (e) => {
+		if (e.kind === 'finish') {
+			finishes += 1
+			if (e.error) failedFinishes += 1
+		}
+	})
+	return { captured, connects, finishes, failedFinishes }
 }
 
 // Verify the capture is trustworthy before asserting on it: connect() ran exactly once
-// and the run produced exactly one successful finish. Otherwise `captured === undefined`
-// could just mean the flow never reached the pool (a false pass for "no ssl").
+// and the run delivered exactly one terminal event with no error. Otherwise
+// `captured === undefined` could just mean the flow never reached the pool (a false pass
+// for "no ssl"), and counting only successful finishes would hide a failed run.
 function assertSslProbe(probe: SslProbe, expected: Ssl): void {
 	assert.equal(probe.connects, 1, 'connect() must be called exactly once')
-	assert.equal(probe.successfulFinishes, 1, 'exactly one successful finish must be emitted')
+	assert.equal(probe.finishes, 1, 'exactly one finish event must be emitted')
+	assert.equal(probe.failedFinishes, 0, 'the single finish must carry no error')
 	assert.deepEqual(probe.captured, expected)
 }
 

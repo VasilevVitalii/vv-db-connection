@@ -9,6 +9,21 @@ import type { TDbStreamEvent } from '../src/index'
 import { FbAdapter, buildQuery, execBlockBodyAt } from '../src/db/adapters/fb'
 import type { TConnFb } from '../src/db/connection'
 
+// Bounds a wait on a RESULT promise with an independent wall-clock timer from node:timers
+// (unaffected by t.mock.timers). If the attach/abort never settles the promise, a bare
+// `await p` would hang the suite — this races against a real 5s deadline instead.
+async function bounded<T>(p: Promise<T>, what: string): Promise<T> {
+	let timer: ReturnType<typeof realSetTimeout> | undefined
+	const deadline = new Promise<never>((_, reject) => {
+		timer = realSetTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5_000)
+	})
+	try {
+		return await Promise.race([p, deadline])
+	} finally {
+		realClearTimeout(timer)
+	}
+}
+
 const conns = await loadConnections()
 const conn = conns?.fb ?? null
 const skip = conn
@@ -106,9 +121,10 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	let settled = false
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') }).then((r) => { settled = true; return r })
 
-	// Wait for the explicit signal that attach() ran (and the connectTimeout timer is
-	// armed) before advancing the clock. The bound uses the real (unmocked) timer from
-	// node:timers so a mock that never fires fails the test instead of hanging it.
+	// Wait for the explicit signal that attach() ran, then flush microtasks so the
+	// connectTimeout timer — armed synchronously inside attach() — is registered before
+	// the clock advances. The bound uses the real (unmocked) timer from node:timers so a
+	// mock that never fires fails the test instead of hanging it.
 	let timer: ReturnType<typeof realSetTimeout> | undefined
 	const deadline = new Promise<never>((_, reject) => {
 		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
@@ -118,11 +134,13 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	} finally {
 		realClearTimeout(timer)
 	}
+	await new Promise<void>((resolve) => process.nextTick(resolve))
 
 	t.mock.timers.tick(499)
+	await new Promise<void>((resolve) => process.nextTick(resolve))
 	assert.equal(settled, false, 'the attach must stay stuck until the deadline')
 	t.mock.timers.tick(1) // t=500 → the connect timeout fires
-	const r = await p
+	const r = await bounded(p, 'the connect timeout to settle the call')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	assert.equal(destroyed, 1, 'the connect timeout must rip the stuck socket')
@@ -251,9 +269,19 @@ test('fb: aborting execStream during a stuck attach tears the socket down', asyn
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
 	const events: TDbStreamEvent[] = []
 	const p = adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e), ac.signal)
-	await attachP // wait until the attach started and its abort listener is registered
+	// Wait (bounded) for attach() to be entered; if the stream settles before attach() is
+	// entered, the scenario is broken — fail distinctly instead of hanging or mis-testing.
+	const first = await bounded(
+		Promise.race([
+			attachP.then(() => 'entered' as const),
+			p.then(() => 'stream' as const, () => 'stream' as const),
+		]),
+		'attach() to be entered or the stream to settle',
+	)
+	assert.equal(first, 'entered', 'the stream must not settle before attach() is entered')
+
 	ac.abort()
-	await p
+	await bounded(p, 'the aborted stream to settle')
 
 	assert.equal(destroyed, 1, 'the in-flight attach socket must be ripped on abort')
 	const finishes = events.filter((e) => e.kind === 'finish')

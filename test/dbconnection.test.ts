@@ -212,14 +212,31 @@ test('version reports aborted when the signal aborts during the fallback', async
 })
 
 // review22 2.2: a NULL in the version column is "no version", not the string "null".
+// The real column alias is `ver` (lowercase), so the NULL must live under that key: a
+// version reader keyed on `ver` would otherwise never see the NULL and the test would pass
+// through the "no column" branch even if NULL were wrongly stringified to "null".
 test('version reports NO_VERSION when the version value is NULL', async (t) => {
 	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
 	t.mock.method(db, 'exec', async () =>
-		({ ok: true, result: [{ schema: [], rows: [{ VERSION: null }] }] }) as TResult<TDbRes[], TDbError>,
+		({ ok: true, result: [{ schema: [], rows: [{ ver: null }] }] }) as TResult<TDbRes[], TDbError>,
 	)
 	const v = await db.version()
 	assert.equal(v.ok, false)
 	assert.equal((v.error as TDbError).code, 'NO_VERSION')
+})
+
+// Control for the NO_VERSION test: the same `ver` alias with a non-empty value must read
+// back as the version string, so the NULL branch is really about NULL and not about a
+// reader that ignores the column entirely.
+test('version reads the ver alias when it holds a value', async (t) => {
+	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
+	t.mock.method(db, 'exec', async () =>
+		({ ok: true, result: [{ schema: [], rows: [{ ver: '21.0.0' }] }] }) as TResult<TDbRes[], TDbError>,
+	)
+	const v = await db.version()
+	assert.equal(v.ok, true)
+	if (!v.ok) return
+	assert.equal(v.result, '21.0.0')
 })
 
 // review4 §2.6: execTxDynamic validated its timeout after loading the driver, so an invalid
@@ -238,13 +255,25 @@ test('execTxDynamic rejects an invalid timeout before the driver is loaded', asy
 test('close() does not reject when a concurrent adapter load fails', async () => {
 	const db = new DbConnection(unknown)
 	let rejectLoad!: (e: Error) => void
+	let factoryCalled!: () => void
+	const factoryCalledP = new Promise<void>((resolve) => { factoryCalled = resolve })
 	const loadGate = new Promise<never>((_, reject) => { rejectLoad = reject })
 	// Replace the adapter factory with a controllable promise so the load is still in
-	// flight - not already failed - when close() runs.
-	;(db as unknown as { _createAdapter: () => Promise<never> })._createAdapter = () => loadGate
+	// flight - not already failed - when close() runs. The factory signal proves the load
+	// has actually started before close() is called (a bare setImmediate would not).
+	;(db as unknown as { _createAdapter: () => Promise<never> })._createAdapter = () => {
+		factoryCalled()
+		return loadGate
+	}
 	const execP = db.exec('SELECT 1', []) // starts the load, pending on loadGate
-	await new Promise((resolve) => setImmediate(resolve)) // let exec reach the load
+	await factoryCalledP // the factory has run; the load is now in flight
 	const closeP = db.close() // must not reject; it waits on the in-flight load
+	// While the barrier is still closed close() must remain pending - a broken close() that
+	// returned immediately (ignoring the unfinished load) would settle here.
+	let closeSettled = false
+	closeP.then(() => { closeSettled = true })
+	await flushMicrotasks()
+	assert.equal(closeSettled, false, 'close() must wait for the in-flight load, not return immediately')
 	rejectLoad(new Error('driver load failed'))
 	await closeP // settles once the failed load is swallowed
 	const r = await execP // settles on its own ({ ok: false, connect })
@@ -259,6 +288,7 @@ test('exec() keeps rowsAffected/outParams that arrive before any schema', async 
 	t.mock.method(db, 'execStream', async (_q: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
 		cb({ kind: 'rowsAffected', count: 5 })
 		cb({ kind: 'outParams', params: { n: 1 } })
+		cb({ kind: 'row', row: { x: 1 } })
 		cb({ kind: 'finish' })
 	})
 	const r = await db.exec('UPDATE t SET x = 1', [])
@@ -266,6 +296,7 @@ test('exec() keeps rowsAffected/outParams that arrive before any schema', async 
 	if (!r.ok) return
 	assert.equal(r.result.length, 1)
 	assert.deepEqual(r.result[0]!.schema, [])
+	assert.deepEqual(r.result[0]!.rows, [], 'a row with no schema is dropped, not attached to the empty result')
 	assert.equal(r.result[0]!.rowsAffected, 5)
 	assert.deepEqual(r.result[0]!.outParams, { n: 1 })
 })
@@ -623,6 +654,7 @@ test('a never-answering liveness ping is cut off at its deadline', async (t) => 
 	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the ping must be in flight before the real query runs')
 	// Right before the deadline the query must still be held back...
 	t.mock.timers.tick(29)
+	await flushMicrotasks() // let any promise continuations run before asserting the hold
 	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the query is still withheld a moment before the deadline')
 	// ...and exactly at the deadline the timeout releases the waiter and the query runs.
 	t.mock.timers.tick(1)
@@ -739,14 +771,15 @@ test('a cancel while waiting on the ping ends the call as aborted (no query)', a
 	const calls: string[] = []
 	let pingStarted!: () => void
 	let releasePing!: () => void
+	let probeSignal: AbortSignal | undefined
 	const started = new Promise<void>((r) => { pingStarted = r })
 	const gate = new Promise<void>((r) => { releasePing = r })
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
 		pingQuery: () => 'SELECT 1 AS p',
-		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void, signal?: AbortSignal) => {
 			calls.push(query)
-			if (query === 'SELECT 1 AS p') { pingStarted(); await gate; cb({ kind: 'finish' }); return }
+			if (query === 'SELECT 1 AS p') { probeSignal = signal; pingStarted(); await gate; cb({ kind: 'finish' }); return }
 			cb({ kind: 'finish' })
 		},
 		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
@@ -767,6 +800,9 @@ test('a cancel while waiting on the ping ends the call as aborted (no query)', a
 	const rA = await pA
 	assert.equal(rA.ok, false)
 	assert.equal(rA.error?.kind, 'aborted')
+	// While the barrier is still closed: the probe runs on its OWN controller, so the first
+	// caller's abort must not have cancelled it, and the second caller's SQL is not out yet.
+	assert.equal(probeSignal?.aborted, false, 'the first caller abort must not cancel the shared probe')
 	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the real query must not run after a cancel during the ping')
 	releasePing() // let the orphaned ping finish and its shared promise settle
 	const rB = await pB
@@ -1026,6 +1062,7 @@ test('a connect failure publishes suspicion before the slot is released', async 
 test('an orphaned query releases its slot after the grace so liveness is not disabled', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
+	t.mock.timers.enable(['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -1033,6 +1070,7 @@ test('an orphaned query releases its slot after the grace so liveness is not dis
 		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
 			calls.push(query)
 			if (query === 'SELECT X') { await new Promise<never>(() => {}) } // hang forever
+			if (query === 'SELECT Y') { cb({ kind: 'finish', error: { message: 'n/a', kind: 'query', code: 'QRY' } }); return }
 			cb({ kind: 'finish' })
 		},
 		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
@@ -1042,15 +1080,26 @@ test('an orphaned query releases its slot after the grace so liveness is not dis
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter>; _orphanGraceMs: number })._orphanGraceMs = 50
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
-	const r1 = await db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
+	const r1P = db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
+	await flushMicrotasks() // let the adapter load and arm the first-data deadline
+	t.mock.timers.tick(50) // first-data deadline: the outcome is published while the adapter hangs
+	const r1 = await r1P
 	assert.equal(r1.ok, false)
 	assert.equal(r1.error?.kind, 'timeout')
 
-	// The orphan holds its slot for the (shrunk) grace, then releases it: the next query
-	// pings instead of running blind into a connection that already timed out once.
-	await new Promise((resolve) => setTimeout(resolve, 90))
-	await db.exec('SELECT Y', [])
-	assert.deepEqual(calls, ['SELECT X', 'SELECT 1 AS p', 'SELECT Y'], 'an orphaned query must not disable the ping forever')
+	// The orphan holds its slot through the (shrunk) grace. Just before it the slot is still
+	// held (_active > 1 suppresses the ping), so the next query runs blind. It fails as a
+	// query (not a success) so the suspicion X's timeout raised survives for the post-grace ping.
+	t.mock.timers.tick(49)
+	const r2 = await db.exec('SELECT Y', [])
+	assert.equal(r2.ok, false)
+	assert.deepEqual(calls, ['SELECT X', 'SELECT Y'], 'no ping while the orphan still holds its slot')
+
+	// Exactly at the grace the slot is released: the kept suspicion forces the next query to
+	// ping before it runs.
+	t.mock.timers.tick(1)
+	await db.exec('SELECT Z', [])
+	assert.deepEqual(calls, ['SELECT X', 'SELECT Y', 'SELECT 1 AS p', 'SELECT Z'], 'an orphaned query must not disable the ping forever')
 })
 
 // A probe whose adapter call never settles is released by the orphan grace, and its late
@@ -1282,6 +1331,7 @@ test('a cleanup error after a published finish does not re-answer it', async (t)
 test('a throwing _markUsed does not break the orphan grace (H1 regression)', { timeout: 5000 }, async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
+	t.mock.timers.enable(['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -1299,18 +1349,27 @@ test('a throwing _markUsed does not break the orphan grace (H1 regression)', { t
 	;(db as unknown as { _markUsed: () => void })._markUsed = () => { throw new Error('cleanup boom') }
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
-	const r1 = await db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
+	const r1P = db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
+	await flushMicrotasks() // let the adapter load and arm the first-data deadline
+	t.mock.timers.tick(50) // first-data deadline: the outcome is published while the adapter hangs
+	const r1 = await r1P
 	assert.equal(r1.ok, false)
 	assert.equal(r1.error?.kind, 'timeout')
 
-	// The thrown _markUsed must not have aborted the orphan grace: after the (shrunk) grace
-	// the slot is released and the next query pings instead of running blind. The ping fires
-	// on the idle clock (the substituted _markUsed also skips _raiseSuspicion, so _suspect
-	// stays false; now advances past the idle threshold instead).
-	await new Promise((resolve) => setTimeout(resolve, 90))
+	// The thrown _markUsed must not have aborted the orphan grace. Just before the grace the
+	// orphan still holds its slot (_active > 1 suppresses the ping), so the next query runs
+	// blind - even with the idle clock already past the threshold.
 	now = 60_000
+	t.mock.timers.tick(49)
 	await db.exec('SELECT Y', [])
-	assert.deepEqual(calls, ['SELECT X', 'SELECT 1 AS p', 'SELECT Y'], 'the orphan grace must still fire despite the throwing _markUsed')
+	assert.deepEqual(calls, ['SELECT X', 'SELECT Y'], 'no ping while the orphan still holds its slot')
+
+	// Exactly at the grace the slot is released. The substituted _markUsed never updated the
+	// idle clock nor raised suspicion, so the stale _lastUseAt makes the idle clock fire the
+	// ping the grace just unblocked.
+	t.mock.timers.tick(1)
+	await db.exec('SELECT Z', [])
+	assert.deepEqual(calls, ['SELECT X', 'SELECT Y', 'SELECT 1 AS p', 'SELECT Z'], 'the orphan grace must still fire despite the throwing _markUsed')
 })
 
 // A hostile thrown value whose getters throw must still leave exactly one finish via the

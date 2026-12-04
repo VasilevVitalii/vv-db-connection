@@ -193,32 +193,45 @@ test('pg: a $ right after a non-ASCII identifier char is not a dollar-quote open
 // A typed literal (date'/time'/text') whose body ends with a backslash right before the
 // closing quote: in a non-E string the backslash is ordinary, so the quote still closes and
 // the next :name binds. Misreading the prefix as E'' would escape the quote and swallow the
-// placeholder — the earlier examples had no backslash and so passed either way.
+// placeholder. The trailing 'x' literal supplies the closing quote such a misread E-string
+// would need to reach :v — without it the bogus E-string runs off the end and fails to
+// match, so the buggy branch could never swallow :v and the test passed either way.
 test('pg: a backslash before the closing quote of a typed literal is not an E-string', () => {
-	assert.equal(pgRewrite("SELECT date'2020-01-01\\' , :v"), "SELECT date'2020-01-01\\' , @v")
-	assert.equal(pgRewrite("SELECT time'12:30:00\\' , :v"), "SELECT time'12:30:00\\' , @v")
-	assert.equal(pgRewrite("SELECT text'abc\\' , :v"), "SELECT text'abc\\' , @v")
+	assert.equal(pgRewrite("SELECT date'2020-01-01\\' , :v 'x'"), "SELECT date'2020-01-01\\' , @v 'x'")
+	assert.equal(pgRewrite("SELECT time'12:30:00\\' , :v 'x'"), "SELECT time'12:30:00\\' , @v 'x'")
+	assert.equal(pgRewrite("SELECT text'abc\\' , :v 'x'"), "SELECT text'abc\\' , @v 'x'")
 })
 
 // The masking pass's dollar-quote tag regex and PG_DOLLAR_QUOTE must agree on Unicode tags:
-// a combining mark (U+0301, \p{M}) or a non-BMP letter (U+10400, a surrogate pair) in the
-// tag tail is still one tag, so the :name inside stays text and only :v binds.
-test('pg: a dollar-quote tag with a combining mark or a non-BMP letter stays one string', () => {
+// a combining mark (U+0301, \p{M}), a non-BMP letter (U+10400, a surrogate pair) or a
+// symbol like € (U+20AC — neither letter, digit nor combining mark) in the tag tail is
+// still one tag, so the :name inside stays text and only :v binds.
+test('pg: a dollar-quote tag with a combining mark, a non-BMP letter or a symbol stays one string', () => {
 	assert.equal(pgRewrite('SELECT $a\u0301$ :not_a_param $a\u0301$ , :v'), 'SELECT $a\u0301$ :not_a_param $a\u0301$ , @v')
 	assert.equal(pgRewrite('SELECT $\u{10400}$ :not_a_param $\u{10400}$ , :v'), 'SELECT $\u{10400}$ :not_a_param $\u{10400}$ , @v')
+	assert.equal(pgRewrite('SELECT $a€$ :not_a_param $a€$ , :v'), 'SELECT $a€$ :not_a_param $a€$ , @v')
 })
 
-// isIdentifierChar must read the whole code point: a $ right after a combining mark or a
-// non-BMP letter is not a dollar-quote opener, or the :x after it would be swallowed.
-test('pg: a $ after a combining mark or a non-BMP letter is not a dollar-quote opener', () => {
+// isIdentifierChar must read the whole code point: a $ right after a combining mark, a
+// non-BMP letter or a symbol like € (neither letter, digit nor combining mark) is not a
+// dollar-quote opener, or the :x after it would be swallowed.
+test('pg: a $ after a combining mark, a non-BMP letter or a symbol is not a dollar-quote opener', () => {
 	assert.equal(pgRewrite('SELECT a\u0301$t$ :x $t$'), 'SELECT a\u0301$t$ @x $t$')
 	assert.equal(pgRewrite('SELECT \u{10400}$t$ :x $t$'), 'SELECT \u{10400}$t$ @x $t$')
+	assert.equal(pgRewrite('SELECT €$t$ :x $t$'), 'SELECT €$t$ @x $t$')
 })
 
 // A /* inside a dollar-quote whose tag carries a combining mark is text, not a comment: the
 // masking and substitution passes must agree, or the /*...*/ would be masked and :x lost.
+// The masking pass must leave the literal verbatim — masked equals the input — and a symbol
+// tag (€) must be handled identically, or restore() would hide a wrongly-masked /* :x */.
 test('pg: a /* inside a dollar-quote with a combining-mark tag is text, not a comment', () => {
 	assert.equal(pgRewrite('SELECT $a\u0301$ /* :x */ $a\u0301$ , :v'), 'SELECT $a\u0301$ /* :x */ $a\u0301$ , @v')
+	const sql = 'SELECT $a\u0301$ /* :x */ $a\u0301$ , :v'
+	assert.equal(maskPgBlockComments(sql).masked, sql)
+	const euro = 'SELECT $a€$ /* :x */ $a€$ , :v'
+	assert.equal(maskPgBlockComments(euro).masked, euro)
+	assert.equal(pgRewrite(euro), 'SELECT $a€$ /* :x */ $a€$ , @v')
 })
 
 // review12 §4: the old masker tagged every comment with a fixed NUL token (`\0<i>\0`), so
