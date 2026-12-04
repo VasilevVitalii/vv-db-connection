@@ -4,7 +4,7 @@ import oracledb from 'oracledb'
 import { EventEmitter } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { DbConnection } from '../src/index'
-import type { TDbTxResult, TDbStreamEvent } from '../src/index'
+import type { TDbTxResult, TDbStreamEvent, TResult, TDbRes } from '../src/index'
 import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames } from '../src/db/adapters/ora'
 
 type FinishEvent = Extract<TDbStreamEvent, { kind: 'finish' }>
@@ -19,13 +19,13 @@ const skip = conn
 	? ((await reachable(connHost(conn), connPort(conn))) ? false : 'ora: host unreachable')
 	: 'ora: .connect.json missing'
 
-runDbSuite('ora', conn, 'SELECT :v AS v FROM dual', {
-	create: 'CREATE TABLE vv_ra_test (id NUMBER, name VARCHAR2(20))',
-	insert: "INSERT INTO vv_ra_test (id, name) VALUES (1, 'a')",
-	update: "UPDATE vv_ra_test SET name = 'x' WHERE id = 1",
-	del: 'DELETE FROM vv_ra_test WHERE id = 1',
-	drop: 'DROP TABLE vv_ra_test',
-}, skip)
+runDbSuite('ora', conn, 'SELECT :v AS v FROM dual', (table) => ({
+	create: `CREATE TABLE ${table} (id NUMBER, name VARCHAR2(20))`,
+	insert: `INSERT INTO ${table} (id, name) VALUES (1, 'a')`,
+	update: `UPDATE ${table} SET name = 'x' WHERE id = 1`,
+	del: `DELETE FROM ${table} WHERE id = 1`,
+	drop: `DROP TABLE ${table}`,
+}), skip)
 
 // review2 2.9: a SELECT hidden behind a leading comment used to be misrouted to
 // execute(), which discards rows - the same query returned an empty result silently.
@@ -142,18 +142,26 @@ test('ora: CREATE TRIGGER with :new/:old correlation names runs', { skip }, asyn
 		bodyErr = err
 		throw err
 	} finally {
-		// Drop both objects even if one drop fails, and close the connection; surface any
-		// cleanup failure without masking the body's own failure.
+		// Run every cleanup step independently: a DROP that rejects must not skip the
+		// remaining DROP nor the connection close, and a db.close() rejection must not
+		// mask the body's own failure. Collect returned errors (ok:false) and thrown
+		// exceptions alike, then report every failure together with the original error.
 		const cleanupErrs: Error[] = []
-		if (createdTrig) {
-			const dr = await db.exec(`DROP TRIGGER ${trig}`, [])
-			if (!dr.ok) cleanupErrs.push(new Error(`DROP TRIGGER ${trig} failed: ${dr.error.message}`))
+		const drop = async (label: string, run: () => Promise<TResult<TDbRes[]>>): Promise<void> => {
+			try {
+				const dr = await run()
+				if (!dr.ok) cleanupErrs.push(new Error(`${label} failed: ${dr.error.message}`))
+			} catch (err) {
+				cleanupErrs.push(err instanceof Error ? err : new Error(`${label} failed: ${String(err)}`))
+			}
 		}
-		if (createdTable) {
-			const dr = await db.exec(`DROP TABLE ${table}`, [])
-			if (!dr.ok) cleanupErrs.push(new Error(`DROP TABLE ${table} failed: ${dr.error.message}`))
+		if (createdTrig) await drop(`DROP TRIGGER ${trig}`, () => db.exec(`DROP TRIGGER ${trig}`, []))
+		if (createdTable) await drop(`DROP TABLE ${table}`, () => db.exec(`DROP TABLE ${table}`, []))
+		try {
+			await db.close()
+		} catch (err) {
+			cleanupErrs.push(err instanceof Error ? err : new Error(`db.close() failed: ${String(err)}`))
 		}
-		await db.close()
 		if (cleanupErrs.length > 0) {
 			if (bodyErr != null) throw new AggregateError([bodyErr, ...cleanupErrs], 'test body and cleanup both failed')
 			throw cleanupErrs[0]!
@@ -170,9 +178,14 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	let breakDone = false
 	let breakResolve!: () => void
 	let closed = 0
+	let closeAttempts = 0
 	const fakeConn = {
 		break: () => new Promise<void>((resolve) => { breakResolve = () => { breakDone = true; resolve() } }),
 		close: () => {
+			// Count every attempt on entry, not just the successful one: a close() that
+			// fires before break() lands rejects with NJS-032, and a later retry would
+			// still leave `closed === 1`, masking the race this test must catch.
+			closeAttempts += 1
 			if (!breakDone) return Promise.reject(Object.assign(new Error('NJS-032: connection cannot be released'), { code: 'NJS-032' }))
 			closed += 1
 			return Promise.resolve()
@@ -188,9 +201,11 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	await new Promise((resolve) => setImmediate(resolve)) // let execute() start (stuck)
 	controller.abort()
 	await new Promise((resolve) => setImmediate(resolve)) // onAbort ran, finally awaits break()
+	assert.equal(closeAttempts, 0, 'close() must not even be attempted before break() lands')
 	breakResolve()
 	await run
 
+	assert.equal(closeAttempts, 1, 'close() must be attempted exactly once, after break() lands')
 	assert.equal(closed, 1, 'the connection must be returned to the pool')
 })
 
@@ -230,9 +245,14 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 	let breakResolve!: () => void
 	let executeReject!: (err: Error) => void
 	let closed = 0
+	let closeAttempts = 0
 	const fakeConn = {
 		break: () => new Promise<void>((resolve) => { breakResolve = () => { breakDone = true; resolve() } }),
 		close: () => {
+			// Count every attempt on entry, not just the successful one: a close() that
+			// fires before break() lands rejects with NJS-032, and a later retry would
+			// still leave `closed === 1`, masking the race this test must catch.
+			closeAttempts += 1
 			if (!breakDone) return Promise.reject(Object.assign(new Error('NJS-032: connection cannot be released'), { code: 'NJS-032' }))
 			closed += 1
 			return Promise.resolve()
@@ -256,10 +276,12 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 	// Let the abort handler run, then let break() land and the interrupted statement
 	// settle (as it does on a real server) so close() may proceed.
 	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(closeAttempts, 0, 'close() must not even be attempted before break() lands')
 	breakResolve()
 	executeReject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
 	await new Promise((resolve) => setImmediate(resolve))
 
+	assert.equal(closeAttempts, 1, 'close() must be attempted exactly once, after break() lands')
 	assert.equal(closed, 1)
 })
 
@@ -317,11 +339,12 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	const entered = new Promise<void>((resolve) => { enteredResolve = resolve })
 	let broken = 0
 	let closed = 0
+	let sqlRan = 0
 	const fakeConn = {
 		break: () => { broken += 1; return Promise.resolve() },
 		close: () => { closed += 1; return Promise.resolve() },
-		execute: () => new Promise(() => {}),
-		queryStream: () => { throw new Error('must not be reached') },
+		execute: () => { sqlRan += 1; return new Promise(() => {}) },
+		queryStream: () => { sqlRan += 1; throw new Error('must not be reached') },
 	}
 	t.mock.method(oracledb, 'createPool', () => Promise.resolve({
 		getConnection: () => { enteredResolve(); return gate.then(() => fakeConn) },
@@ -334,21 +357,30 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	const run = adapter.execStream('SELECT 1 FROM dual', [], (e) => events.push(e), controller.signal)
 
 	// Abort only after getConnection() has actually started, while the connection is still
-	// gated: the abort must win the race and finish with kind 'aborted', not a query error.
+	// gated. The cancelled call must finish with kind 'aborted' WITHOUT waiting for the
+	// gated getConnection(): a regression that deferred the abort report until the slot
+	// arrived would hang below until the bounded wait expires.
 	await entered
 	controller.abort(new Error('timeout: no data'))
-	release()
-	await run
+	let timer!: ReturnType<typeof setTimeout>
+	const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
+	const finished = await Promise.race([run.then(() => true as const), deadline])
+	clearTimeout(timer)
+	assert.equal(finished, true, 'the abort must be reported before the gated getConnection() returns')
 
 	assert.equal(broken, 0, 'break() must not poison an idle connection')
-	// The late connection is returned to the pool asynchronously (fire-and-forget close
-	// scheduled when the raced getConnection settles): poll instead of asserting right
-	// after execStream resolves.
+	assert.equal(sqlRan, 0, 'the cancelled call must not run any SQL')
+	const finishes = events.filter((e) => e.kind === 'finish') as FinishEvent[]
+	assert.equal(finishes.length, 1, 'exactly one finish')
+	assert.equal(finishes[0]!.error?.kind, 'aborted', 'the finish must be kind aborted, not a query error')
+
+	// Now let the raced getConnection() settle: the connection is returned to the pool
+	// asynchronously (fire-and-forget close scheduled when the raced getConnection settles)
+	// without ever running SQL. Poll instead of asserting right after release().
+	release()
 	for (let i = 0; i < 100 && closed === 0; i++) await new Promise((r) => setImmediate(r))
 	assert.equal(closed, 1, 'the idle connection must be closed back to the pool')
-	const last = events[events.length - 1]!
-	assert.equal(last.kind, 'finish')
-	assert.equal((last as FinishEvent).error?.kind, 'aborted', 'the finish must be kind aborted, not a query error')
+	assert.equal(sqlRan, 0, 'the returned connection must not run SQL')
 })
 
 // review4 1.3: a rejected createPool used to be cached in this._pool forever, so a
@@ -409,15 +441,35 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 		assert.equal(r.error.kind, 'timeout', `round ${round}: ${r.error.kind} (${r.error.message})`)
 	}
 
-	// Prove BOTH slots are back in the pool: hold slot #1 with a server-side sleep and run a
-	// second query in parallel. If any slot leaked, only the held slot remains and the second
-	// query would queue until queueTimeout (8s) and fail — so this fails fast on a leak.
-	const hold = db.exec('BEGIN DBMS_LOCK.SLEEP(2); END;', [])
-	await new Promise((resolve) => setTimeout(resolve, 100)) // let the hold claim slot #1
-	const r2 = await db.exec('SELECT 1 AS p FROM dual', [])
-	assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
-	if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
-	await hold
+	// Prove BOTH slots are back in the pool: hold slot #1 behind a controlled barrier (an
+	// execTxDynamic whose callback waits on a gate after its connection was claimed) and
+	// run a second query in parallel. The gate is opened only after the second query
+	// completes, so its success proves slot #2 existed while slot #1 was still held — a
+	// bare 100ms pause would not confirm the hold had actually claimed a slot, and a 2s
+	// server-side sleep finishes within queueTimeout (8s), so a leak would merely delay
+	// the second query instead of failing it. If any slot leaked, only the held slot
+	// remains and the second query queues until queueTimeout and fails.
+	let releaseHold!: () => void
+	const holdGate = new Promise<void>((resolve) => { releaseHold = resolve })
+	let holdEntered!: () => void
+	const holdClaimed = new Promise<void>((resolve) => { holdEntered = resolve })
+	const hold = db.execTxDynamic(async (exec) => {
+		// getConnection() happens before the callback runs, so signalling here is the
+		// deterministic "slot #1 captured" that a timed pause cannot provide.
+		holdEntered()
+		await holdGate
+		await exec('SELECT 1 AS p FROM dual', [])
+	})
+	try {
+		await holdClaimed
+		const r2 = await db.exec('SELECT 1 AS p FROM dual', [])
+		assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
+		if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
+	} finally {
+		releaseHold() // always release slot #1, even if the second query failed
+	}
+	const holdRes = await hold
+	assert.equal(holdRes.ok, true, holdRes.ok ? '' : holdRes.error.message)
 })
 
 // review15 2.2 (live): an abort that lands between statements has nothing in flight, so
@@ -520,9 +572,13 @@ test('ora: quoted correlation references match case-preserved, not as binds', ()
 // correlation clause; :new stays a correlation name (default) and nothing is bound, and the
 // SQL passes through verbatim.
 test('ora: REFERENCING inside a quoted header identifier is not a correlation clause', () => {
-	const sql = 'CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING" FOR EACH ROW BEGIN :new.id := 1; END;'
-	const a = buildQuery(sql, [])
-	assert.deepEqual({ ...a.binds }, {})
+	// The quoted identifier carries the whole rename-like construct, so a parser that
+	// failed to skip quoted identifiers would read REFERENCING NEW AS fake, treat :fake
+	// as a correlation name and drop it from the bindings. :new must stay a correlation
+	// reference; :fake must remain an ordinary bind.
+	const sql = 'CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING NEW AS fake" FOR EACH ROW BEGIN :new.id := :fake.id; END;'
+	const a = buildQuery(sql, [{ name: 'fake', value: 1 }])
+	assert.deepEqual({ ...a.binds }, { fake: 1 }, ':fake must stay a bind - the quoted identifier is not a REFERENCING clause')
 	assert.equal(a.sql, sql)
 })
 
@@ -559,7 +615,7 @@ test('ora: oracleReferencingNames folds unquoted and keeps quoted names', () => 
 	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n OLD AS o PARENT AS p FOR EACH ROW'), { quoted: [], unquoted: ['N', 'O', 'P'] })
 	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS "Foo" OLD AS "old" FOR EACH ROW'), { quoted: ['Foo', 'old'], unquoted: [] })
 	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n BEGIN'), { quoted: [], unquoted: ['N'] })
-	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING" FOR EACH ROW'), { quoted: [], unquoted: [] })
+	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING NEW AS fake" FOR EACH ROW'), { quoted: [], unquoted: [] })
 })
 
 // A quoted correlation name must not be hit by an unquoted reference: for NEW AS "Foo",
@@ -699,6 +755,10 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 test('ora: implicit rows stream in bounded chunks, not as one whole buffered set', async (t) => {
 	const chunks: number[] = []
 	let closed = 0
+	let secondReadStarted!: () => void
+	const secondReadStartedP = new Promise<void>((resolve) => { secondReadStarted = resolve })
+	let releaseSecond!: () => void
+	const secondReadGate = new Promise<void>((resolve) => { releaseSecond = resolve })
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
@@ -712,7 +772,15 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 					getRows: async (numRows: number) => {
 						chunks.push(numRows)
 						if (chunks.length === 1) return [{ A: 1 }, { A: 2 }]
-						if (chunks.length === 2) return [{ A: 3 }]
+						if (chunks.length === 2) {
+							// Block the second read: the rows of the first chunk must
+							// already have been delivered to the consumer before this read
+							// is allowed to proceed, which a whole-set buffering
+							// implementation would not satisfy.
+							secondReadStarted()
+							await secondReadGate
+							return [{ A: 3 }]
+						}
 						return []
 					},
 					close: async () => { closed += 1 },
@@ -724,11 +792,24 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 
 	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
 	const events: TDbStreamEvent[] = []
-	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+	const run = adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+
+	// Wait (bounded) for the second read to start: by then the first chunk has been read
+	// and its rows must already be in the consumer's hands.
+	let timer!: ReturnType<typeof setTimeout>
+	const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
+	const started = await Promise.race([secondReadStartedP.then(() => true as const), deadline])
+	clearTimeout(timer)
+	assert.equal(started, true, 'the second read must start while the first chunk is being streamed')
+	const delivered = events.filter((e): e is RowEvent => e.kind === 'row').map((e) => e.row)
+	assert.deepEqual(delivered, [{ A: 1 }, { A: 2 }], 'the first chunk rows must be delivered before the second read returns')
+
+	releaseSecond()
+	await run
 
 	const rows = events.filter((e): e is RowEvent => e.kind === 'row')
 	assert.deepEqual(rows.map((e) => e.row), [{ A: 1 }, { A: 2 }, { A: 3 }])
-	assert.ok(chunks.length >= 2, 'the set must be fetched in more than one bounded chunk')
+	assert.ok(chunks.length >= 3, 'the set must be fetched in more than one bounded chunk')
 	assert.ok(chunks.every((n) => typeof n === 'number' && n > 0), 'every getRows must be bounded (a number > 0), never unbounded')
 	assert.equal(closed, 1)
 	assert.equal(events[events.length - 1]!.kind, 'finish')
@@ -752,7 +833,18 @@ test('ora: DML commits only after its result sets are read', async (t) => {
 			return {
 				rowsAffected: undefined,
 				implicitResults: [
-					{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => { if (n++ === 0) { order.push('rows'); return [{ A: 1 }] } return [] } })(), close: async () => {} },
+					{
+						metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+						getRows: (() => {
+							let n = 0
+							return async () => {
+								if (n++ === 0) { order.push('rows'); return [{ A: 1 }] }
+								order.push('eof') // the final read that returns [] — commit must follow it
+								return []
+							}
+						})(),
+						close: async () => {},
+					},
 				],
 			}
 		},
@@ -764,8 +856,8 @@ test('ora: DML commits only after its result sets are read', async (t) => {
 	const events: TDbStreamEvent[] = []
 	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
 
-	assert.ok(executeOpts.autoCommit !== true, 'the DML block must not run with autoCommit: true')
-	assert.deepEqual(order, ['rows', 'commit'], 'the implicit rows must be read before the commit')
+	assert.equal(executeOpts.autoCommit, false, 'the DML block must run with autoCommit explicitly false, not inherit the driver default')
+	assert.deepEqual(order, ['rows', 'eof', 'commit'], 'commit must come only after the final read that returns [], not after the first non-empty portion')
 	assert.equal(committed, 1, 'the block must be committed exactly once, after the read')
 	const last = events[events.length - 1]!
 	assert.equal(last.kind, 'finish')
@@ -860,7 +952,7 @@ test('ora: an abort from a consumer callback must not commit the block nor break
 // scan-0002 #5(b): an external abort that lands while the adapter is inside COMMIT has an
 // ambiguous outcome - the server may already have applied the changes. The facade remaps
 // it to COMMIT_ABORTED (not a plain ABORTED) so a retry loop keys on the code.
-test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', async (t) => {
+test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', { timeout: 5000 }, async (t) => {
 	let signalCommit!: () => void
 	const commitSignal = new Promise<void>((resolve) => { signalCommit = resolve })
 	let releaseCommit!: () => void
@@ -891,6 +983,7 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', async (t) => {
 		await p
 	} finally {
 		releaseCommit() // always let the adapter's hung commit settle so its run promise resolves
+		await db.close() // and always close the facade, or the mocked pool leaks
 	}
 
 	const finish = events[events.length - 1] as FinishEvent
@@ -901,21 +994,28 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', async (t) => {
 
 // scan-0002 #5(b): the silence deadline firing while the adapter is inside COMMIT is also
 // ambiguous - it becomes a non-retriable COMMIT_TIMEOUT, not a plain idle TIMEOUT.
-test('ora facade: a silence deadline during COMMIT reports COMMIT_TIMEOUT', async (t) => {
+test('ora facade: a silence deadline during COMMIT reports COMMIT_TIMEOUT', { timeout: 5000 }, async (t) => {
 	let committed = false
+	let releaseCommit!: () => void
+	const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve })
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async () => ({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: undefined }),
-		commit: () => { committed = true; return new Promise<void>(() => {}) },
+		commit: () => { committed = true; return commitGate },
 	}
 	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
 	t.mock.method(DbConnection.prototype as any, '_ensureLiveness', async () => {})
 
 	const db = new DbConnection({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const events: TDbStreamEvent[] = []
-	await db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { idleTimeoutMs: 20 })
+	try {
+		await db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { idleTimeoutMs: 20 })
+	} finally {
+		releaseCommit() // always settle the hung commit so the adapter's run promise resolves
+		await db.close() // and always close the facade, or the mocked pool leaks
+	}
 
 	assert.equal(committed, true, 'the commit must have started before the deadline')
 	const finish = events[events.length - 1] as FinishEvent
@@ -947,11 +1047,16 @@ test('ora: outParams come before implicit result sets and keep the block rowsAff
 	const events: TDbStreamEvent[] = []
 	await adapter.execStream('BEGIN UPDATE t SET x = 1; :n := 42; RETURN_RESULT; END;', [{ name: 'n', direction: 'out', type: 'NUMBER' }], (e) => events.push(e))
 
-	const outParamsIdx = events.findIndex((e) => e.kind === 'outParams')
+	const outParamsEvent = events.find((e): e is { kind: 'outParams'; params: Record<string, unknown> } => e.kind === 'outParams')
+	const rowsAffectedEvent = events.find((e): e is { kind: 'rowsAffected'; count: number } => e.kind === 'rowsAffected')
 	const implicitSchemaIdx = events.findIndex((e) => e.kind === 'schema' && e.schema.length > 0)
-	assert.ok(outParamsIdx >= 0, 'outParams must be emitted')
+	assert.ok(outParamsEvent, 'outParams must be emitted')
+	assert.deepEqual(outParamsEvent.params, { n: 42 }, 'the out param value must surface as-is')
+	assert.ok(rowsAffectedEvent, 'rowsAffected must be emitted')
+	assert.equal(rowsAffectedEvent.count, 2, 'the block rowsAffected value must be kept, not dropped')
 	assert.ok(implicitSchemaIdx >= 0, 'the implicit schema must be emitted')
-	assert.ok(implicitSchemaIdx > outParamsIdx, 'outParams must precede the implicit set')
+	assert.ok(implicitSchemaIdx > events.indexOf(outParamsEvent), 'outParams must precede the implicit set')
+	assert.ok(implicitSchemaIdx > events.indexOf(rowsAffectedEvent), 'rowsAffected must precede the implicit set')
 	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 1, 'the block rowsAffected is kept, not dropped')
 	assert.equal(events.filter((e) => e.kind === 'schema' && e.schema.length === 0).length, 1, 'one empty-schema block result')
 })
@@ -1348,6 +1453,8 @@ test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (S
 	let closed = 0
 	let dropped = 0
 	let closeAttempts = 0
+	let commitCalls = 0
+	let rollbackCalls = 0
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: (opts?: { drop?: boolean }) => {
@@ -1359,8 +1466,8 @@ test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (S
 			closed += 1
 			return Promise.resolve()
 		},
-		rollback: () => Promise.resolve(),
-		commit: () => Promise.resolve(),
+		rollback: () => { rollbackCalls += 1; return Promise.resolve() },
+		commit: () => { commitCalls += 1; return Promise.resolve() },
 		execute: () => {
 			pending += 1
 			return new Promise((resolve, reject) => {
@@ -1395,6 +1502,8 @@ test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (S
 	// committed: UNFINISHED_EXEC, and the connection returns to the pool unharmed.
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.code, 'UNFINISHED_EXEC')
+	assert.equal(commitCalls, 0, 'a fire-and-forget exec must not COMMIT over an unobserved statement')
+	assert.equal(rollbackCalls, 1, 'the abandoned exec must be rolled back exactly once')
 	assert.equal(closed, 1, 'close must return the connection to the pool, not drop it')
 	assert.equal(dropped, 0)
 })

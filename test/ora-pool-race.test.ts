@@ -48,6 +48,17 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	})
 
 	const adapter = new OraAdapter(conn)
+	// pool() is private; reach it through the runtime so the test can observe each call
+	// entering the pool-getting path. The second call must arrive while createPool is
+	// still in flight (seeing the cached in-flight promise), not just acquire in parallel
+	// afterwards.
+	const target = adapter as unknown as { pool(): Promise<unknown> }
+	const realPool = target.pool.bind(adapter)
+	let poolCalls = 0
+	target.pool = () => {
+		poolCalls += 1
+		return realPool()
+	}
 	const finishes = new Map<string, number>()
 	const failed = new Map<string, string>()
 	const track = (key: string) => (e: TDbStreamEvent) => {
@@ -58,9 +69,11 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	}
 	const p1 = adapter.execStream('UPDATE t SET x = 1', [], track('x1'))
 	const p2 = adapter.execStream('UPDATE t SET x = 2', [], track('x2'))
-	// Both requests have synchronously reached the pool promise; only now let createPool
-	// resolve, and hold getConnection until BOTH have arrived, so a sequential execution
-	// would deadlock (and fail) instead of passing.
+	// Both calls must have entered the pool-getting path synchronously, while createPool
+	// is still pending: only then is the race where a second caller sees the in-flight
+	// pool promise actually exercised. Hold getConnection until BOTH have arrived, so a
+	// sequential execution would deadlock (and fail) instead of passing.
+	assert.equal(poolCalls, 2, 'both calls must enter the pool-getting path before createPool resolves')
 	releasePool()
 	await bothAcquiringP
 	await Promise.all([p1, p2])
@@ -88,7 +101,10 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	// execStream has synchronously started pool creation; close() must now be in flight.
 	assert.equal(createPoolCalls, 1, 'pool creation must have started before close()')
 	const closing = adapter.close().then(() => { closeResolved = true })
-	// While the gate is closed the pool does not exist yet, so close() must stay pending.
+	// Let the promise handlers run while the gate is still closed: the check below must
+	// be false because close() is genuinely pending on the in-flight createPool, not
+	// because the .then() callback has not run yet in this same synchronous stack.
+	await new Promise((resolve) => setImmediate(resolve))
 	assert.equal(closeResolved, false, 'close() must wait for the in-flight createPool')
 	release()
 	await p

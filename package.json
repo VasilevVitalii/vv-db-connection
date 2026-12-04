@@ -1,6 +1,6 @@
 {
   "name": "vv-db-connection",
-  "version": "2.0.32",
+  "version": "2.0.33",
   "description": "The wrapper for connecting to various database servers",
   "keywords": [
     "MSSQL",
@@ -22,7 +22,7 @@
   "author": "Vitalii Vasilev",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=18.19"
   },
   "main": "distjs/src/index.js",
   "types": "distjs/src/index.d.ts",

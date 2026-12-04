@@ -258,7 +258,7 @@ export function maskBlockComments(
 			// pg dollar-quoted string: $tag$...$tag$ or the empty $$...$$. The closer
 			// must repeat the tag, so a /* inside it is plain text, not a comment. The tag
 			// follows identifier rules, so non-ASCII letters are allowed.
-			const dq = /^\$(?<tag>[\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(i))
+			const dq = /^\$(?<tag>[\p{L}_][\p{L}\p{M}\p{N}_]*)?\$/u.exec(sql.slice(i))
 			if (dq) {
 				const close = `$${dq.groups!.tag ?? ''}$`
 				const end = sql.indexOf(close, i + dq[0].length)

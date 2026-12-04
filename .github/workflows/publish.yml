@@ -6,7 +6,22 @@ on:
       - main
 
 jobs:
+  test-min-node:
+    # Pack-level smoke on the minimum supported Node: a mandatory import of an optional
+    # driver, or a file missing from the published archive, must fail here — not after
+    # publish. `test:smoke` builds, `npm pack`s, installs the tarball into a driver-free
+    # project and imports it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18.19.0
+      - run: npm i
+      - run: npm run test:smoke
+
   publish-npm:
+    needs: test-min-node
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

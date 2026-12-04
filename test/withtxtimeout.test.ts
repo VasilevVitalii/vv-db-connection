@@ -169,7 +169,16 @@ test('an already-aborted external signal settles at once without running the bod
 // fired while the body ignored the signal) must not arm a fresh timer - cleanup() has
 // already run, so a new timer would outlive the call and keep the event loop alive.
 test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t) => {
-	t.mock.timers.enable(['setTimeout'])
+	// Count every setTimeout the call arms: the deadline is exactly one timer, and a late
+	// armCommitDeadline() must not arm a second. The old tick(200) check also passed on a
+	// stray timer whose callback does nothing observable after the race already settled.
+	let setTimeoutCalls = 0
+	let deadlineFn!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
+		setTimeoutCalls++
+		deadlineFn = fn
+		return { fn }
+	})
 	try {
 		let releaseBody!: () => void
 		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
@@ -193,22 +202,22 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t)
 		})
 
 		await Promise.resolve() // start the body up to the barrier
-		await t.mock.timers.tick(20) // deadline fires, settling as 'timeout'
+		assert.ok(deadlineFn, 'the deadline timer must be armed')
+		deadlineFn() // deadline fires, settling as 'timeout'
 		const r = await rPromise
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'timeout')
 
-		// Now release the body and wait for its late armCommitDeadline() to finish.
+		// Now release the body and wait for its late armCommitDeadline() to finish: it must
+		// not throw and must not arm a fresh timer (cleanup() has already run, so a new
+		// timer would outlive the call and keep the event loop alive).
+		const callsBeforeRelease = setTimeoutCalls
 		releaseBody()
 		await armDoneP
 		assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
-
-		// No fresh timer must have been armed by the late call: advancing the clock well
-		// past timeoutMs must not fire anything (a stray timer would re-abort a dead
-		// controller and keep the event loop alive).
-		await t.mock.timers.tick(200)
+		assert.equal(setTimeoutCalls, callsBeforeRelease, 'a late armCommitDeadline must not arm a new timer')
 	} finally {
-		t.mock.timers.reset()
+		setT.mock.restore()
 	}
 })
 

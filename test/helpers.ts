@@ -86,17 +86,26 @@ export { scratchName }
 // a cleanup failure mask the body's own failure: when both fail, node:test would otherwise
 // report only the finally-thrown cleanup error. AggregateError preserves both.
 export async function withScratchDrop<T>(db: DbConnection, drop: string, body: () => Promise<T>): Promise<T> {
+	let bodyFailed = false
 	let bodyErr: unknown = null
 	try {
 		return await body()
 	} catch (err) {
+		// A body may throw null/undefined, so a separate flag (not bodyErr != null) tells
+		// apart a successful body from one that failed with a nullish value.
+		bodyFailed = true
 		bodyErr = err
 		throw err
 	} finally {
-		const res = await db.exec(drop, [])
-		if (!res.ok) {
-			const cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
-			if (bodyErr != null) throw new AggregateError([bodyErr, cleanupErr], 'test body and DROP cleanup both failed')
+		let cleanupErr: unknown = null
+		try {
+			const res = await db.exec(drop, [])
+			if (!res.ok) cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
+		} catch (err) {
+			cleanupErr = new Error(`cleanup DROP threw: ${err instanceof Error ? err.message : String(err)}`)
+		}
+		if (cleanupErr != null) {
+			if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and DROP cleanup both failed')
 			throw cleanupErr
 		}
 	}
@@ -106,7 +115,7 @@ export async function withScratchDrop<T>(db: DbConnection, drop: string, body: (
 // parameter syntax in exec, execStream and execTxDynamic alike — each translates it to
 // its own native form. The returned column name differs per database (v vs V), so the
 // value is read through Object.values rather than by name.
-export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selectOne: string, dml: TDmlScenario, skip: string | false): void {
+export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selectOne: string, makeDml: (table: string) => TDmlScenario, skip: string | false): void {
 	if (!conn) {
 		test(`${name} (no connection)`, { skip: skip || 'no connection' }, () => {})
 		return
@@ -117,17 +126,12 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// alive, so without this the test process never exits cleanly.
 	after(async () => { await db.close() })
 
-	// The scratch table gets a unique name for this run; only the object this run created
-	// is ever dropped (never a fixed name that may belong to someone else).
-	const baseTable = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][\w$#]*)/i.exec(dml.create)?.[1] ?? null
-	const table = baseTable === null ? null : scratchName(baseTable)
-	const withName = (statement: string): string =>
-		baseTable === null || table === null ? statement : statement.split(baseTable).join(table)
-	const create = withName(dml.create)
-	const insert = withName(dml.insert)
-	const update = withName(dml.update)
-	const del = withName(dml.del)
-	const drop = withName(dml.drop)
+	// The scratch table gets a run-unique name; the DML factory receives it directly, so no
+	// string search/replace can rewrite an unrelated identifier or literal. The name stays a
+	// dialect-safe identifier of bounded length (Oracle caps unquoted names at 30 chars), and
+	// the factory builds the table WITHOUT IF NOT EXISTS so a collision aborts before any write.
+	const table = scratchName(`vv_ra_${name}`)
+	const { create, insert, update, del, drop } = makeDml(table)
 
 	test(`${name} ping`, { skip }, async () => {
 		const r = await db.ping()
@@ -215,7 +219,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// though it bubbles through the user's callback (which does not catch it).
 	test(`${name} execTxDynamic query error is kind query`, { skip }, async () => {
 		const r = await db.execTxDynamic(async (exec) => {
-			await exec('SELECT * FROM __no_such_table__', [])
+			await exec('SELECT * FROM', [])
 		})
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'query')

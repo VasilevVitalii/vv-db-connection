@@ -13,13 +13,13 @@ const skip = conn
 	? ((await reachable(connHost(conn), connPort(conn))) ? false : 'pg: host unreachable')
 	: 'pg: .connect.json missing'
 
-runDbSuite('pg', conn, 'SELECT :v AS v', {
-	create: 'CREATE TABLE vv_ra_test (id INT, name VARCHAR(20))',
-	insert: "INSERT INTO vv_ra_test (id, name) VALUES (1, 'a')",
-	update: "UPDATE vv_ra_test SET name = 'x' WHERE id = 1",
-	del: 'DELETE FROM vv_ra_test WHERE id = 1',
-	drop: 'DROP TABLE vv_ra_test',
-}, skip)
+runDbSuite('pg', conn, 'SELECT :v AS v', (table) => ({
+	create: `CREATE TABLE ${table} (id INT, name VARCHAR(20))`,
+	insert: `INSERT INTO ${table} (id, name) VALUES (1, 'a')`,
+	update: `UPDATE ${table} SET name = 'x' WHERE id = 1`,
+	del: `DELETE FROM ${table} WHERE id = 1`,
+	drop: `DROP TABLE ${table}`,
+}), skip)
 
 // A colon inside a string literal is text, not a parameter: the query must come back
 // verbatim, not with the literal rewritten to '12@30'.
@@ -96,10 +96,17 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
 	let connectStarted!: () => void
 	const connectP = new Promise<void>((resolve) => { connectStarted = resolve })
+	let bodyEntered = false
+	const queries: string[] = []
 	const fakeClient = {
 		on(): void {},
 		removeListener(): void {},
 		release(): void { released += 1; releasedSig() },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			queries.push(text)
+			return { rows: [], rowCount: null, command: text }
+		},
 		connection: { stream: { destroy(): void { destroyed += 1 } } },
 	}
 
@@ -109,7 +116,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 	})
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	const rPromise = adapter.execTxDynamic(async () => { throw new Error('body must not run') }, 50)
+	const rPromise = adapter.execTxDynamic(async () => { bodyEntered = true; throw new Error('body must not run') }, 50)
 	await connectP // connect() is in flight; the client-issue barrier is still closed
 	await t.mock.timers.tick(50) // the deadline fires while connect() hangs
 	const r = await rPromise
@@ -124,19 +131,26 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 
 	assert.equal(released, 1)
 	assert.equal(destroyed, 0)
+	// The late-arriving client is healthy: the abort fired while connect() was still in
+	// flight, before BEGIN, so neither BEGIN nor the transaction body may have run on it.
+	assert.deepEqual(queries, [], 'no query (BEGIN) may be sent to a late-arriving client')
+	assert.equal(bodyEntered, false, 'the transaction body must not run on a late-arriving client')
 })
 
 // review9 §1.1: a cb that ignores the abort and still resolves must not reach COMMIT -
 // the caller already holds 'timeout' and a commit would double-apply on retry. The guard
 // is the deterministic backstop (mssql's teardown is best-effort, so it cannot be the only
 // line of defence).
-test('pg: a cb that resolves after the deadline does not commit', async (t) => {
+test('pg: a cb that resolves after the deadline does not commit', { timeout: 5000 }, async (t) => {
+	t.mock.timers.enable(['setTimeout'])
 	let commits = 0
 	let rollbacks = 0
+	let releasedSig!: () => void
+	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
 	const fakeClient = {
 		on(): void {},
 		removeListener(): void {},
-		release(): void {},
+		release(): void { releasedSig() },
 		connection: { stream: { destroy(): void {} } },
 		query: async (arg: unknown): Promise<unknown> => {
 			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
@@ -148,18 +162,29 @@ test('pg: a cb that resolves after the deadline does not commit', async (t) => {
 	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let bodyEntered!: () => void
+	const bodyEnteredP = new Promise<void>((resolve) => { bodyEntered = resolve })
 	let bodyDone!: () => void
 	const bodyDoneP = new Promise<void>((resolve) => { bodyDone = resolve })
-	const r = await adapter.execTxDynamic(async (_exec, signal) => {
+	const rPromise = adapter.execTxDynamic(async (_exec, signal) => {
+		bodyEntered() // the cb has entered: BEGIN ran and it now waits on the abort
 		await new Promise<void>((resolve) => { signal.addEventListener('abort', () => resolve(), { once: true }) })
 		bodyDone() // the cb's post-abort continuation has finished
 		return undefined
 	}, 30)
 
+	// Wait for the cb to enter, then fire the deadline deterministically: the timer is
+	// mocked, so only tick() advances it - no real 30 ms race.
+	await bodyEnteredP
+	await t.mock.timers.tick(30)
+	const r = await rPromise
+
 	// The outer call settles at the deadline; the cb's continuation and the adapter's
-	// post-cb commit decision still run asynchronously. Wait for both before counting.
+	// post-cb commit decision still run asynchronously. bodyDone marks the cb's end and
+	// the teardown's release() is the adapter's signal that its internal work finished -
+	// wait for both before counting COMMIT/ROLLBACK.
 	await bodyDoneP
-	await new Promise((resolve) => setImmediate(resolve))
+	await releasedP
 
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'timeout')
@@ -170,7 +195,8 @@ test('pg: a cb that resolves after the deadline does not commit', async (t) => {
 // review10 §2.1: exec() after the deadline must reject deterministically, not rely on the
 // socket teardown. A cb that ignores the abort and calls exec again after the deadline must
 // see a rejection (kind 'timeout'), not a statement run on the torn-down transaction.
-test('pg: exec inside a transaction rejects after the deadline', async (t) => {
+test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000 }, async (t) => {
+	t.mock.timers.enable(['setTimeout'])
 	const fakeClient = {
 		on(): void {},
 		removeListener(): void {},
@@ -187,9 +213,12 @@ test('pg: exec inside a transaction rejects after the deadline', async (t) => {
 	// The outer call settles at the deadline, so an assert.rejects inside the cb would be
 	// swallowed (its throw cannot change the already-settled result). Capture the late
 	// exec() outcome in a promise and assert it here instead.
+	let bodyEntered!: () => void
+	const bodyEnteredP = new Promise<void>((resolve) => { bodyEntered = resolve })
 	let resolveExec!: (rejected: boolean) => void
 	const execOutcome = new Promise<boolean>((resolve) => { resolveExec = resolve })
-	const r = await adapter.execTxDynamic(async (exec, signal) => {
+	const rPromise = adapter.execTxDynamic(async (exec, signal) => {
+		bodyEntered() // the cb has entered: BEGIN ran and it now waits on the abort
 		await new Promise<void>((resolve) => { signal.addEventListener('abort', () => resolve(), { once: true }) })
 		// After the deadline the transaction is torn down; exec must reject, not run.
 		try {
@@ -200,6 +229,11 @@ test('pg: exec inside a transaction rejects after the deadline', async (t) => {
 		}
 		return undefined
 	}, 30)
+
+	// Gate the cb entry, then fire the deadline deterministically - no real 30 ms race.
+	await bodyEnteredP
+	await t.mock.timers.tick(30)
+	const r = await rPromise
 
 	assert.equal(await execOutcome, true, 'exec after the deadline must reject with kind timeout')
 	assert.equal(r.ok, false)
@@ -212,6 +246,8 @@ test('pg: exec inside a transaction rejects after the deadline', async (t) => {
 // iterations than the cap and assert the client comes back clean each time.
 test('pg: execStream removes its error listener before returning the client to the pool', async (t) => {
 	const listenerCounts: number[] = []
+	const streamed: boolean[] = []
+	const finishes: { kind: string; error?: { kind?: string } }[] = []
 	const fakeClient = Object.assign(new EventEmitter(), {
 		release: (): void => {
 			// The listener must already be gone when the client is handed back, not just
@@ -219,13 +255,14 @@ test('pg: execStream removes its error listener before returning the client to t
 			listenerCounts.push(fakeClient.listenerCount('error'))
 		},
 		query: (arg: unknown): unknown => {
-			// A single parameterless statement now takes the stream path (a Query with a
-			// 'row' listener). Emit 'end' so the streamed run resolves; the buffered path
-			// still gets a plain result.
+			// A single parameterless statement must take the stream path: the driver
+			// receives a Query with a 'row' listener, never a buffered text call.
 			if (arg instanceof Query) {
+				streamed.push(true)
 				queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))
 				return arg
 			}
+			streamed.push(false)
 			return Promise.resolve({ fields: [], rows: [], rowCount: null })
 		},
 	})
@@ -233,11 +270,21 @@ test('pg: execStream removes its error listener before returning the client to t
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	for (let i = 0; i < 12; i += 1) {
-		await adapter.execStream('SELECT 1', [], () => {})
+		await adapter.execStream('SELECT 1', [], (e) => { if (e.kind === 'finish') finishes.push(e as { kind: string; error?: { kind?: string } }) })
 	}
 	assert.equal(listenerCounts.length, 12, 'the client is released once per query')
 	for (const [i, count] of listenerCounts.entries()) {
 		assert.equal(count, 0, `the error listener must be removed before release() (iteration ${i})`)
+	}
+	// Every query must have taken the stream path and ended in exactly one successful
+	// finish - the buffered path would mask both the Query hand-off and the outcome.
+	assert.equal(streamed.length, 12, 'query() must be called once per query')
+	for (const [i, isStream] of streamed.entries()) {
+		assert.equal(isStream, true, `the driver must receive a Query, not a buffered text call (iteration ${i})`)
+	}
+	assert.equal(finishes.length, 12, 'exactly one finish per query')
+	for (const [i, f] of finishes.entries()) {
+		assert.equal(f.error, undefined, `the finish must be successful (iteration ${i})`)
 	}
 })
 
@@ -368,8 +415,9 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 
 	assert.equal(events.filter((e) => e.kind === 'row').length, 0, 'no buffered rows reach the consumer after abort')
 	assert.equal(events.filter((e) => e.kind === 'schema').length, 0, 'no schema reaches the consumer after abort')
-	assert.equal(events[events.length - 1]!.kind, 'finish', 'the stream ends with a finish event')
-	assert.equal(events[events.length - 1]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must be emitted after the buffered query resolves')
+	assert.equal(finishes[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
 	assert.equal(destroyed, 1, 'the socket is torn down on abort')
 })
 
@@ -474,33 +522,6 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	assert.equal(released, 1)
 	assert.ok(fakeClient.listenerCount('error') >= 1, 'the dropped client must keep an error listener')
 	assert.doesNotThrow(() => fakeClient.emit('error', new Error('socket torn down')))
-})
-
-// The transaction path returns a late-connected (healthy) client to the pool instead of
-// dropping it - the socket was never used, so a tear-down would waste a slot.
-test('pg: execTxDynamic returns a late client to the pool without dropping it', async (t) => {
-	let release!: () => void
-	const gate = new Promise<void>((resolve) => { release = resolve })
-	let released = 0
-	let destroyed = 0
-	const fakeClient = Object.assign(new EventEmitter(), {
-		release: (): void => { released += 1 },
-		connection: { stream: { destroy(): void { destroyed += 1 } } },
-	})
-	t.mock.method(Pool.prototype, 'connect', () => gate.then(() => fakeClient as unknown as PoolClient))
-
-	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	const r = await adapter.execTxDynamic(async () => { throw new Error('body must not run') }, 30)
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'timeout')
-
-	release()
-	for (let i = 0; i < 20 && released === 0; i++) {
-		await new Promise((resolve) => setImmediate(resolve))
-	}
-
-	assert.equal(released, 1)
-	assert.equal(destroyed, 0)
 })
 
 // review20 2.1: a parameterless multi-statement query (simple protocol) used to

@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
+import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
 import { loadConnections, reachable, runDbSuite, connHost, connPort, scratchName, withScratchDrop } from './helpers'
 import { DbConnection } from '../src/index'
 import type { TDbStreamEvent } from '../src/index'
@@ -14,13 +15,13 @@ const skip = conn
 	? ((await reachable(connHost(conn), connPort(conn))) ? false : 'fb: host unreachable')
 	: 'fb: .connect.json missing'
 
-runDbSuite('fb', conn, 'SELECT CAST(:v AS VARCHAR(20)) AS v FROM rdb$database', {
-	create: 'CREATE TABLE vv_ra_test (id INTEGER, name VARCHAR(20))',
-	insert: "INSERT INTO vv_ra_test (id, name) VALUES (1, 'a')",
-	update: "UPDATE vv_ra_test SET name = 'x' WHERE id = 1",
-	del: 'DELETE FROM vv_ra_test WHERE id = 1',
-	drop: 'DROP TABLE vv_ra_test',
-}, skip)
+runDbSuite('fb', conn, 'SELECT CAST(:v AS VARCHAR(20)) AS v FROM rdb$database', (table) => ({
+	create: `CREATE TABLE ${table} (id INTEGER, name VARCHAR(20))`,
+	insert: `INSERT INTO ${table} (id, name) VALUES (1, 'a')`,
+	update: `UPDATE ${table} SET name = 'x' WHERE id = 1`,
+	del: `DELETE FROM ${table} WHERE id = 1`,
+	drop: `DROP TABLE ${table}`,
+}), skip)
 
 // review2 §3 (group A): out/inout binds are Oracle-only. fb rejects the direction in
 // buildQuery before any attach, so this runs without a live database.
@@ -81,30 +82,46 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 	}
 })
 
-// review2 §4 (group C): node-firebird has no attach timeout, so a firewalled host (SYN
-// dropped rather than refused) used to hang the attach for the OS's TCP timeout. With
-// connectTimeout the socket is ripped and the call fails as kind 'connect' promptly.
-// 192.0.2.1 (TEST-NET-1) never answers: either the SYN is dropped and the timeout fires,
-// or the route is unreachable and the connect fails fast - both must end quickly.
+// review2 §4 (group C): node-firebird has no attach timeout, so a stuck attach (a driver
+// that never calls its callback) used to hang for the OS's TCP timeout. With connectTimeout
+// the socket is ripped and the call fails as kind 'connect' promptly. attach() is mocked to
+// never answer and the deadline is driven with mock timers - no real network is involved.
 test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	t.mock.timers.enable(['setTimeout'])
 	guardFbConnection(t)
 	let destroyed = 0
+	let attachStarted!: () => void
+	const attachEntered = new Promise<void>((resolve) => { attachStarted = resolve })
 	const fakeConn = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyed += 1 } } }
 
 	t.mock.method(fbLive, 'attach', () => {
 		// node-firebird assigns the in-flight Connection synchronously; never call cb so
-		// the attach stays stuck until the connect timeout tears the socket.
+		// the attach stays stuck until the connect timeout tears the socket. Signal that
+		// attach() ran (arming the connectTimeout timer) before the clock is advanced.
 		fbLive.connection = fakeConn
+		attachStarted()
 	})
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 500 } as TConnFb)
 	let settled = false
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') }).then((r) => { settled = true; return r })
-	await Promise.resolve()
-	await t.mock.timers.tick(499)
+
+	// Wait for the explicit signal that attach() ran (and the connectTimeout timer is
+	// armed) before advancing the clock. The bound uses the real (unmocked) timer from
+	// node:timers so a mock that never fires fails the test instead of hanging it.
+	let timer: ReturnType<typeof realSetTimeout> | undefined
+	const deadline = new Promise<never>((_, reject) => {
+		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
+	})
+	try {
+		await Promise.race([attachEntered, deadline])
+	} finally {
+		realClearTimeout(timer)
+	}
+
+	t.mock.timers.tick(499)
 	assert.equal(settled, false, 'the attach must stay stuck until the deadline')
-	await t.mock.timers.tick(1) // t=500 → the connect timeout fires
+	t.mock.timers.tick(1) // t=500 → the connect timeout fires
 	const r = await p
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
@@ -443,6 +460,12 @@ test('fb: execBlockBodyAt finds the AS outside parentheses, literals and comment
 	// an AS inside a string literal (or inside the parenthesised header) is not the body opener
 	const literal = "EXECUTE BLOCK (p VARCHAR(10) = ':as') RETURNS (r INTEGER) AS BEGIN END"
 	assert.equal(execBlockBodyAt(literal), literal.lastIndexOf('AS'))
+	// a literal that itself contains a closing parenthesis and an AS (') AS fake') is the
+	// harder case: a scanner that tracked depth but not literals would see the ')' inside
+	// the literal close the header paren and the 'AS' after it as the body opener. The
+	// literal must be skipped whole, so the real AS before BEGIN wins.
+	const closeParen = "EXECUTE BLOCK (p VARCHAR(10) = ') AS fake') RETURNS (r INTEGER) AS BEGIN r = 1; END"
+	assert.equal(execBlockBodyAt(closeParen), closeParen.indexOf('AS BEGIN'))
 	// not an EXECUTE BLOCK at all
 	assert.equal(execBlockBodyAt('SELECT :a FROM t'), -1)
 })

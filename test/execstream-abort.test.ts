@@ -17,16 +17,36 @@ const conn: TConnMssql = {
 class FakeRequest {
 	stream = false
 	_currentRequest?: { connection: { close(): void } }
+	private readonly handlers = new Map<string, Array<(...args: any[]) => void>>()
 	constructor(
 		private readonly onClose: () => void,
 		private readonly onCancel: () => void,
 		private readonly onQuery?: () => void,
 	) {}
 	input(_name: string, _value: unknown): void {}
-	on(_event: string, _cb: (...args: any[]) => void): void {}
+	on(event: string, cb: (...args: any[]) => void): void {
+		const list = this.handlers.get(event) ?? []
+		list.push(cb)
+		this.handlers.set(event, list)
+	}
+	private emit(event: string, ...args: any[]): void {
+		for (const cb of this.handlers.get(event) ?? []) cb(...args)
+	}
 	cancel(): void { this.onCancel() }
 	query(_q: string): void {
-		this._currentRequest = { connection: { close: this.onClose } }
+		// The real driver destroys the socket synchronously inside conn.close(), which
+		// emits 'error' then 'done' on the request. Reproduce both variants so a handler
+		// that re-settles after the abort's `done = true` guard would be caught as a
+		// second finish (or a query error replacing 'aborted').
+		this._currentRequest = {
+			connection: {
+				close: () => {
+					this.onClose()
+					this.emit('error', new Error('socket destroyed'))
+					this.emit('done')
+				},
+			},
+		}
 		this.onQuery?.()
 	}
 }

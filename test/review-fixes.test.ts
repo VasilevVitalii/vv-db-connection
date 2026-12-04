@@ -38,8 +38,12 @@ test('ora: poolMin is checked against the effective poolMax default', () => {
 
 test('withTxTimeout: an external abort during the commit phase carries COMMIT_ABORTED', async () => {
 	const ac = new AbortController()
-	const r = await withTxTimeout<unknown>(undefined, async (_signal, armCommitDeadline) => {
+	const r = await withTxTimeout<unknown>(undefined, async (signal, armCommitDeadline, commitConfirmed) => {
 		armCommitDeadline()
+		// A synchronous handler of the internal abort re-enters commitConfirmed(): the
+		// COMMIT phase is read and fixed before abort() notifies subscribers, so this
+		// must NOT downgrade COMMIT_ABORTED into a plain ABORTED.
+		signal.addEventListener('abort', () => commitConfirmed(), { once: true })
 		ac.abort(new Error('cancel mid-commit'))
 		await new Promise<never>(() => {})
 		return { ok: true as const, result: undefined }
@@ -180,22 +184,37 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	let closed = 0
 	let commits = 0
 	let rowsRead = 0
+	let eof = false
 	let commitAfterRead = false
+	let executeOpts: { autoCommit?: boolean } | undefined
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
-		commit: () => { commits += 1; commitAfterRead = rowsRead > 0; return Promise.resolve() },
+		commit: () => { commits += 1; commitAfterRead = eof && rowsRead === 3; return Promise.resolve() },
 		queryStream: () => { throw new Error('not a row query') },
-		execute: async () => ({
-			resultSet: {
-				metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }],
-				getRows: (() => { let n = 0; return async () => { const page = n++ === 0 ? [{ V: 1 }, { V: 2 }] : []; rowsRead += page.length; return page } })(),
-				close: async () => { closed += 1 },
-			},
-			rowsAffected: undefined,
-			implicitResults: undefined,
-			outBinds: undefined,
-		}),
+		execute: async (_sql: string, _binds: unknown, opts: { autoCommit?: boolean }) => {
+			executeOpts = opts
+			return {
+				resultSet: {
+					metaData: [{ name: 'V', dbTypeName: 'VARCHAR2' }],
+					getRows: (() => {
+						let n = 0
+						const pages = [[{ V: 1 }, { V: 2 }], [{ V: 3 }], []]
+						return async () => {
+							const page = pages[Math.min(n, pages.length - 1)]
+							n += 1
+							rowsRead += page.length
+							if (page.length === 0) eof = true
+							return page
+						}
+					})(),
+					close: async () => { closed += 1 },
+				},
+				rowsAffected: undefined,
+				implicitResults: undefined,
+				outBinds: undefined,
+			}
+		},
 	}
 	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
 
@@ -203,13 +222,16 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
 	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string }))
 
-	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'finish'])
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'row', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')
+	assert.deepEqual(events[1]!.row, { V: 1 })
 	assert.deepEqual(events[2]!.row, { V: 2 })
+	assert.deepEqual(events[3]!.row, { V: 3 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
 	assert.equal(commits, 1, 'the DML path must commit exactly once after reading the result set')
-	assert.equal(commitAfterRead, true, 'commit must run only after the rows are read')
-	assert.equal((events[3] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
+	assert.equal(commitAfterRead, true, 'commit must run only after the empty page signals the end of the rows')
+	assert.equal(executeOpts?.autoCommit, false, 'the DML path must execute with autoCommit OFF')
+	assert.equal((events[4] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
 })
 
 // --- 10. pg typmod decoding for bit/varbit and a negative numeric scale -------------------
@@ -297,7 +319,9 @@ test('pg: a saved exec rejects after the callback returns without touching the d
 test('pg: a saved exec rejects while COMMIT is in flight, without touching the driver', async (t) => {
 	let releaseCommit!: () => void
 	const commitGate = new Promise<void>((resolve) => { releaseCommit = resolve })
-	let enteredCommit = false
+	let enteredCommit!: () => void
+	const enteredCommitP = new Promise<void>((resolve) => { enteredCommit = resolve })
+	let runSettled = false
 	const queries: unknown[] = []
 	const fakeClient = {
 		on(): void {},
@@ -307,7 +331,7 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		query: async (arg: unknown): Promise<unknown> => {
 			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
 			queries.push(text)
-			if (text === 'COMMIT') { enteredCommit = true; await commitGate }
+			if (text === 'COMMIT') { enteredCommit(); await commitGate }
 			return { rows: [], rowCount: null, command: text }
 		},
 	}
@@ -318,10 +342,20 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 	const run = adapter.execTxDynamic(async (exec) => {
 		saved = exec as unknown as (query: string, params: unknown[]) => Promise<unknown>
 	})
+	// Track settlement so a transaction that completes before COMMIT is entered can be
+	// flagged as a bug: the probe below only means something while COMMIT is in flight.
+	void run.then(() => { runSettled = true }, () => { runSettled = true })
 	try {
-		// Wait until COMMIT has been issued (not yet answered).
-		for (let i = 0; i < 100 && !enteredCommit; i++) await new Promise((r) => setImmediate(r))
-		assert.ok(enteredCommit, 'COMMIT must be issued before the saved exec is probed')
+		// Wait until COMMIT has been issued, signalled by the mock rather than polled over
+		// an arbitrary number of setImmediate() turns, and bounded so a broken adapter
+		// fails the test instead of hanging it.
+		let watchdog!: ReturnType<typeof setTimeout>
+		await Promise.race([
+			enteredCommitP,
+			new Promise<never>((_, reject) => { watchdog = setTimeout(() => reject(new Error('COMMIT was not issued in time')), 2_000) }),
+		])
+		clearTimeout(watchdog)
+		assert.ok(!runSettled, 'the transaction must still be inside COMMIT while the saved exec is probed')
 		const before = queries.length
 		let lateErr: unknown
 		try {
@@ -333,7 +367,10 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		assert.equal((lateErr as { kind?: string }).kind, 'tx')
 		assert.equal(queries.length, before, 'the in-commit call must not reach the driver')
 	} finally {
+		// Open the COMMIT barrier and wait for the transaction to finish, so the mock is
+		// never restored while a still-running COMMIT holds the fake client.
 		releaseCommit()
+		await run
 	}
 	const r = await run
 	assert.equal(r.ok, true)

@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import sql from 'mssql'
 import { DbConnection } from '../src/index'
 import { toDbError, isDbError, abortError, StreamAbort } from '../src/db/helpers'
 import type { TConnMssql } from '../src/db/connection'
@@ -73,7 +74,12 @@ test('a code-less toDbError result is still recognized as a TDbError', () => {
 	assert.equal(r.kind, 'query')
 })
 
-test('exec with an already-aborted signal ends as aborted without touching the database', async () => {
+test('exec with an already-aborted signal ends as aborted without touching the database', async (t) => {
+	let connects = 0
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
+		connects += 1
+		return Promise.resolve(this)
+	})
 	const db = new DbConnection(mssql)
 	const controller = new AbortController()
 	controller.abort(new Error('caller cancelled'))
@@ -83,9 +89,15 @@ test('exec with an already-aborted signal ends as aborted without touching the d
 		assert.equal(r.error.kind, 'aborted')
 		assert.equal(r.error.message, 'caller cancelled')
 	}
+	assert.equal(connects, 0, 'an already-aborted exec must not start a connection')
 })
 
-test('execStream with an already-aborted signal emits a single aborted finish', async () => {
+test('execStream with an already-aborted signal emits a single aborted finish', async (t) => {
+	let connects = 0
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
+		connects += 1
+		return Promise.resolve(this)
+	})
 	const db = new DbConnection(mssql)
 	const controller = new AbortController()
 	controller.abort(new Error('cancelled'))
@@ -98,6 +110,7 @@ test('execStream with an already-aborted signal emits a single aborted finish', 
 	assert.deepEqual(events, ['finish'])
 	assert.equal(error.kind, 'aborted')
 	assert.equal(error.message, 'cancelled')
+	assert.equal(connects, 0, 'an already-aborted execStream must not start a connection')
 })
 
 // review4 §3.1: TDbError is a plain object, not an Error, so it carries no stack by

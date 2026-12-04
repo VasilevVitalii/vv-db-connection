@@ -123,19 +123,23 @@ for (const name of providers) {
 			if (!tables.ok) return
 			const found = tables.result.find((t) => t.name.toLowerCase() === table.toLowerCase())
 			assert.ok(found, 'scratch table not listed by listTables')
+			// Один объект фильтра из найденной записи: после assert.ok(found) fallback-имена
+			// (found?.name ?? table) недостижимы, а фактические schema/name из listTables —
+			// источник истины для всех трёх вызовов.
+			const filter = { schema: found.schema ?? null, table: found.name }
 
-			const desc = await db.meta.describeTable({ schema: found?.schema ?? null, table: found?.name ?? table })
+			const desc = await db.meta.describeTable(filter)
 			assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
 			if (!desc.ok) return
 			assert.equal(desc.result.name.toLowerCase(), table.toLowerCase())
 			assert.equal(desc.result.columns.length, 2)
 			assert.deepEqual(desc.result.primaryKey.map((c) => c.toLowerCase()), ['id'])
 
-			const idx = await db.meta.listIndexes({ schema: found?.schema ?? null, table: found?.name ?? table })
+			const idx = await db.meta.listIndexes(filter)
 			assert.equal(idx.ok, true, idx.ok ? '' : idx.error.message)
 			if (idx.ok) assert.ok(idx.result.length >= 1, 'PK index not reported')
 
-			const cons = await db.meta.listConstraints({ schema: found?.schema ?? null, table: found?.name ?? table })
+			const cons = await db.meta.listConstraints(filter)
 			assert.equal(cons.ok, true, cons.ok ? '' : cons.error.message)
 			if (cons.ok) assert.ok(cons.result.some((c) => c.type === 'primary_key'), 'PK constraint not reported')
 		})
