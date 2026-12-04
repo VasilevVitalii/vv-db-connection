@@ -181,9 +181,10 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		const r = await db.exec(selectOne, [{ name: 'v', value: 'hello' }])
 		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 		if (!r.ok) return
-		assert.equal(r.result.length, 1)
+		assert.equal(r.result.length, 1, 'selectOne returns exactly one result set')
+		assert.equal(r.result[0]!.rows.length, 1, 'selectOne returns exactly one row')
 		const row = r.result[0]!.rows[0] as Record<string, unknown>
-		assert.equal(Object.values(row)[0], 'hello')
+		assert.deepEqual(Object.values(row), ['hello'], 'the row must carry exactly the bound value, no extra columns')
 	})
 
 	test(`${name} execStream events`, { skip }, async () => {

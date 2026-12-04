@@ -104,9 +104,22 @@ const bySchemaNameTable = <T extends { schema: string | null; name: string; tabl
 	const base = bySchemaName(a, b)
 	return base !== 0 ? base : a.table < b.table ? -1 : a.table > b.table ? 1 : 0
 }
-const bySchemaNameKind = <T extends { schema: string | null; name: string; kind: string }>(a: T, b: T): number => {
+const bySchemaNameKind = <T extends { schema: string | null; name: string; kind: string; argTypes?: string[] | null }>(a: T, b: T): number => {
 	const base = bySchemaName(a, b)
-	return base !== 0 ? base : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0
+	if (base !== 0) return base
+	if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1
+	// Перегрузки одного имени и вида (pg: f(integer) vs f(text)) различимы по сигнатуре
+	// аргументов — tie-break по ней (null трактуется как пустая) делает порядок
+	// детерминированным и держит перегрузки рядом.
+	const aa = a.argTypes ?? []
+	const ab = b.argTypes ?? []
+	const n = Math.min(aa.length, ab.length)
+	for (let i = 0; i < n; i++) {
+		const x = aa[i]!
+		const y = ab[i]!
+		if (x !== y) return x < y ? -1 : 1
+	}
+	return aa.length < ab.length ? -1 : aa.length > ab.length ? 1 : 0
 }
 
 /**

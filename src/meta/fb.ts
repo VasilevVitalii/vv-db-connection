@@ -62,6 +62,11 @@ function toText(v: unknown): string | null {
 	return String(v)
 }
 
+// Длина строки по code point'ам, а не UTF-16 code unit'ам: суррогатная пара (символ вне
+// BMP) — один code point. Firebird считает длину CHAR-имён по символам, поэтому `.length`
+// разошёлся бы с каталогом и дал бы ложное «другой объект» для имён с такими символами.
+const cplen = (s: string): number => [...s].length
+
 // Разрешает имя таблицы до одной записи каталога: сначала точное совпадение (quoted
 // identifiers сохраняют регистр), затем без учёта регистра — только если оно однозначно.
 // Методы с фильтром `table` запрашивают метаданные по найденному имени, чтобы UPPER()
@@ -79,7 +84,7 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 		// Firebird `=` игнорирует конечные пробелы CHAR: входное `FOO ` совпало бы с
 		// `FOO`. Точное совпадение требует той же длины после среза заполнения, иначе
 		// это не тот объект — падаем в регистронезависимый поиск ниже.
-		if (name !== null && name.length === table.length) {
+		if (name !== null && cplen(name) === cplen(table)) {
 			return { ok: true, result: name }
 		}
 	}
@@ -96,7 +101,7 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 	// другую длину, чем входной аргумент.
 	const matches = ciRows.result.filter((r) => {
 		const name = FSN(r, 'relation_name')
-		return name !== null && name.length === table.length
+		return name !== null && cplen(name) === cplen(table)
 	})
 	if (matches.length === 0) {
 		return { ok: false, error: { message: `no such object: ${table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
@@ -307,7 +312,7 @@ export const fbCatalog: CatalogAdapter = {
 		// же длины после среза заполнения (иначе `FOO ` совпал бы с `FOO`).
 		if (head.length > 0) {
 			const name = FSN(head[0]!, 'relation_name')
-			if (name === null || name.length !== o.table.length) head = []
+			if (name === null || cplen(name) !== cplen(o.table)) head = []
 		}
 		if (head.length === 0) {
 			const ciRows = await queryRows(
@@ -321,7 +326,7 @@ export const fbCatalog: CatalogAdapter = {
 			// Тот же фильтр длины: регистронезависимый `=` тоже не различает конечные пробелы.
 			head = ciRows.result.filter((r) => {
 				const name = FSN(r, 'relation_name')
-				return name !== null && name.length === o.table.length
+				return name !== null && cplen(name) === cplen(o.table)
 			})
 		}
 
@@ -651,7 +656,7 @@ export const fbCatalog: CatalogAdapter = {
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
 				const name = FSN(r, 'name')
-				if (name !== null) out.push({ schema: null, name, kind: 'procedure' })
+				if (name !== null) out.push({ schema: null, name, kind: 'procedure', argTypes: null })
 			}
 		}
 		if (o.kind === undefined || o.kind === 'function') {
@@ -666,7 +671,7 @@ export const fbCatalog: CatalogAdapter = {
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
 				const name = FSN(r, 'name')
-				if (name !== null) out.push({ schema: null, name, kind: 'function' })
+				if (name !== null) out.push({ schema: null, name, kind: 'function', argTypes: null })
 			}
 		}
 		return { ok: true, result: out }

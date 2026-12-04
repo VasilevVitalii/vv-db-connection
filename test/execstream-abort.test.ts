@@ -65,6 +65,23 @@ function assertAbortedFinish(events: TDbStreamEvent[]): void {
 	assert.equal(finishes[0]?.error?.kind, 'aborted', 'the finish must report the abort, not success or a query error')
 }
 
+// Bound the two unbounded waits of every scenario: query() being reached and the
+// aborted run settling. If query() never starts, or the abort handler never completes,
+// the test must fail with a clear message instead of hanging the suite.
+async function within(p: Promise<unknown>, ms: number, what: string): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		await Promise.race([
+			p,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms)
+			}),
+		])
+	} finally {
+		if (timer) clearTimeout(timer)
+	}
+}
+
 test('execStream tears the borrowed connection down hard on abort', async (t) => {
 	let closed = 0
 	let canceled = 0
@@ -87,9 +104,9 @@ test('execStream tears the borrowed connection down hard on abort', async (t) =>
 
 	// The adapter has sent the query and borrowed the connection (_currentRequest is
 	// set); only now fire the abort, so the test fails if query() is ever deferred.
-	await queryReachedP
+	await within(queryReachedP, 5_000, 'the query to be reached')
 	controller.abort()
-	await run
+	await within(run, 5_000, 'the aborted run to settle')
 
 	assert.equal(closed, 1, 'socket must be destroyed')
 	assert.equal(canceled, 0, 'graceful ATTN cancel must not be used')
@@ -119,9 +136,9 @@ test('execStream falls back to cancel() when abort fires before the connection i
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	await queryReachedP
+	await within(queryReachedP, 5_000, 'the query to be reached')
 	controller.abort()
-	await run
+	await within(run, 5_000, 'the aborted run to settle')
 
 	assert.equal(canceled, 1, 'must fall back to request.cancel()')
 	assert.equal(closed, 0, 'no connection to destroy')
@@ -153,9 +170,9 @@ async function runHardCloseAbort(t: TestContext, terminal: 'error' | 'done'): Pr
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	await queryReachedP
+	await within(queryReachedP, 5_000, 'the query to be reached')
 	controller.abort()
-	await run
+	await within(run, 5_000, 'the aborted run to settle')
 
 	assert.equal(closed, 1, 'socket must be destroyed')
 	assert.equal(canceled, 0, 'graceful ATTN cancel must not be used')

@@ -63,12 +63,17 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	// pool() is private; reach it through the runtime so the test can observe each call
 	// entering the pool-getting path. The second call must arrive while createPool is
 	// still in flight (seeing the cached in-flight promise), not just acquire in parallel
-	// afterwards.
+	// afterwards. Entry may be a microtask late (a benign refactor), so wait for BOTH
+	// entries under a bound instead of asserting synchronous entry; holding getConnection
+	// until both have arrived means a sequential execution deadlocks and fails fast.
 	const target = adapter as unknown as { pool(): Promise<unknown> }
 	const realPool = target.pool.bind(adapter)
 	let poolCalls = 0
+	let bothEntered!: () => void
+	const bothEnteredP = new Promise<void>((resolve) => { bothEntered = resolve })
 	target.pool = () => {
 		poolCalls += 1
+		if (poolCalls === 2) bothEntered()
 		return realPool()
 	}
 	const finishes = new Map<string, number>()
@@ -81,16 +86,15 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	}
 	const p1 = adapter.execStream('UPDATE t SET x = 1', [], track('x1'))
 	const p2 = adapter.execStream('UPDATE t SET x = 2', [], track('x2'))
-	// Both calls must have entered the pool-getting path synchronously, while createPool
-	// is still pending: only then is the race where a second caller sees the in-flight
-	// pool promise actually exercised. Hold getConnection until BOTH have arrived, so a
-	// sequential execution would deadlock (and fail) instead of passing. The gate is
-	// opened in finally so a failed assertion still lets the launched calls settle, and
-	// their outcome is awaited under a separate bound so a deadlock fails fast.
 	try {
-		assert.equal(poolCalls, 2, 'both calls must enter the pool-getting path before createPool resolves')
+		await withTimeout(bothEnteredP, 5000, 'both calls to enter the pool-getting path')
 	} finally {
+		// Open both gates and bounded-wait the launched calls on every path (including a
+		// failed/timed-out wait above), so no acquire is left blocked while node:test
+		// restores the mocks. A cleanup timeout is secondary to the primary failure.
 		releasePool()
+		bothAcquiring()
+		await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
 	}
 	await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries')
 
@@ -104,36 +108,52 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	let release!: () => void
 	const gate = new Promise<void>((resolve) => { release = resolve })
 	let createPoolCalls = 0
+	let createPoolEntered!: () => void
+	const createPoolEnteredP = new Promise<void>((resolve) => { createPoolEntered = resolve })
 	let closed = 0
 	let closeResolved = false
 	const fakePool = { getConnection: async () => fakeConn, close: async () => { closed += 1 } }
 	t.mock.method(oracledb, 'createPool', () => {
 		createPoolCalls += 1
+		createPoolEntered()
 		return gate.then(() => fakePool)
 	})
 
 	const adapter = new OraAdapter(conn)
 	const p = adapter.execStream('UPDATE t SET x = 1', [], () => {})
-	// execStream has synchronously started pool creation; close() must now be in flight.
-	let closing!: Promise<void>
+	// Wait for createPool to actually start (not necessarily synchronously) before
+	// close(), so close() genuinely races an in-flight createPool rather than a
+	// not-yet-started one (which close() would skip and later leak).
+	let closing: Promise<void> | undefined
+	let caught: unknown
 	try {
-		assert.equal(createPoolCalls, 1, 'pool creation must have started before close()')
+		await withTimeout(createPoolEnteredP, 5000, 'createPool to start during execStream')
 		closing = adapter.close().then(() => { closeResolved = true })
 		// Let the promise handlers run while the gate is still closed: the check below must
 		// be false because close() is genuinely pending on the in-flight createPool, not
 		// because the .then() callback has not run yet in this same synchronous stack.
 		await new Promise((resolve) => setImmediate(resolve))
 		assert.equal(closeResolved, false, 'close() must wait for the in-flight createPool')
+	} catch (err) {
+		caught = err
 	} finally {
-		// Open the barrier even when an assertion above failed: otherwise the launched
-		// execStream and close() would hang forever on an unopened gate.
+		// Open the barrier on every path: otherwise the launched execStream/close() would
+		// hang forever on an unopened gate.
 		release()
+	}
+	if (caught !== undefined) {
+		// Bounded-wait the launched operations before rethrowing the original error, so
+		// they settle before node:test restores the mocks. A cleanup timeout is secondary.
+		await withTimeout(p, 5000, 'execStream during pool creation').catch(() => {})
+		if (closing !== undefined) await withTimeout(closing, 5000, 'close() during pool creation').catch(() => {})
+		throw caught
 	}
 	// Wait for the launched operations under a separate bound so a regression that
 	// deadlocks (createPool never issued) fails fast instead of hanging the suite.
 	await withTimeout(p, 5000, 'execStream during pool creation')
-	await withTimeout(closing, 5000, 'close() during pool creation')
+	await withTimeout(closing!, 5000, 'close() during pool creation')
 
+	assert.equal(createPoolCalls, 1, 'a single pool must be created')
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')
 	assert.equal(closed, 1, 'the pool created after close() began must still be closed')
 })

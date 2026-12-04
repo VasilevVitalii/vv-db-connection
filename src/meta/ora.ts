@@ -425,9 +425,9 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
 				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression
 				 FROM all_indexes i
-				 JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+				 JOIN all_ind_columns ic ON ${bin('ic.index_owner', 'i.owner')} AND ${bin('ic.index_name', 'i.index_name')}
 				 LEFT JOIN all_ind_expressions ie
-				   ON ie.index_owner = i.owner AND ie.index_name = i.index_name AND ie.column_position = ic.column_position
+				   ON ${bin('ie.index_owner', 'i.owner')} AND ${bin('ie.index_name', 'i.index_name')} AND ie.column_position = ic.column_position
 				 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')}
 				 ORDER BY i.index_name, ic.column_position`,
 				[p('owner', owner), p('table_name', tableName)],
@@ -466,14 +466,22 @@ export const oraCatalog: CatalogAdapter = {
 			}
 			// Ключ функционального индекса — выражение (ALL_IND_EXPRESSIONS), а не колонка:
 			// имя системной колонки не выдаём за колонку таблицы. Нисходящий ключ Oracle
-			// кодирует как SYS_OP_DESCEND("col") — это по-прежнему колонка, поэтому для неё
-			// возвращаем исходное имя с descending: true, а не null.
+			// кодирует как SYS_OP_DESCEND("col") — но в некоторых версиях/случаях каталог
+			// возвращает вместо обёртки простой кавычечный идентификатор "col". Обе формы
+			// по-прежнему обозначают колонку таблицы, поэтому имя восстанавливаем (а не
+			// теряем как непрозрачное выражение); простой идентификатор засчитывается только
+			// при реальном DESC и совпадении с колонкой из ALL_IND_COLUMNS.
 			const expr = S(r, 'column_expression')
-			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(expr?.trim() ?? '')
-			if (N(r, 'expr_position') != null && !desc) {
-				idx.columns.push({ name: null, descending: S(r, 'descend')!.toUpperCase() === 'DESC' })
+			const exprTrim = expr?.trim() ?? ''
+			const columnName = S(r, 'column_name')
+			const isDesc = S(r, 'descend')!.toUpperCase() === 'DESC'
+			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(exprTrim)
+			const plainDesc = /^"([^"]+)"$/.exec(exprTrim)
+			const descColumn = desc?.[1] ?? (plainDesc && isDesc && plainDesc[1] === columnName ? plainDesc[1] : undefined)
+			if (N(r, 'expr_position') != null && descColumn === undefined) {
+				idx.columns.push({ name: null, descending: isDesc })
 			} else {
-				idx.columns.push({ name: desc ? desc[1]! : S(r, 'column_name'), descending: desc ? true : S(r, 'descend')!.toUpperCase() === 'DESC' })
+				idx.columns.push({ name: descColumn ?? columnName, descending: isDesc })
 			}
 		}
 		return { ok: true, result: [...map.values()] }
@@ -568,6 +576,9 @@ export const oraCatalog: CatalogAdapter = {
 				schema: S(r, 'schema_name'),
 				name: S(r, 'name')!,
 				kind: S(r, 'object_type')! === 'PROCEDURE' ? 'procedure' : 'function',
+				// standalone-рутины Oracle не перегружаются (перегрузка возможна только
+				// внутри пакетов, которых в all_objects нет) — сигнатура не нужна.
+				argTypes: null,
 			})
 		}
 		return { ok: true, result: out }
@@ -649,7 +660,7 @@ export const oraCatalog: CatalogAdapter = {
 			db,
 			`SELECT s.sequence_owner AS schema_name, s.sequence_name AS name
 			 FROM all_sequences s
-			 JOIN all_users u ON u.username = s.sequence_owner AND u.oracle_maintained = 'N'
+			 JOIN all_users u ON ${bin('u.username', 's.sequence_owner')} AND u.oracle_maintained = 'N'
 			 WHERE 1=1 ${schemaClause}`,
 			params,
 			o,

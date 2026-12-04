@@ -190,11 +190,12 @@ for (const name of providers) {
 				if (!r.ok) return
 				// Oracle/Firebird складывают некотированные имена в верхний регистр, mssql/pg
 				// сохраняют регистр — сравнение регистронезависимое.
-				const fk = r.result.find((f) =>
+				const matching = r.result.filter((f) =>
 					f.table.toLowerCase() === fkChild.toLowerCase() &&
 					f.referencedTable.toLowerCase() === fkParent.toLowerCase(),
 				)
-				assert.ok(fk, `FK ${fkChild} -> ${fkParent} not reported by listForeignKeys`)
+				assert.equal(matching.length, 1, `exactly one FK ${fkChild} -> ${fkParent} must be reported (got ${matching.length})`)
+				const fk = matching[0]!
 				assert.deepEqual(fk.columns.map((c) => c.toLowerCase()), ['parent_id'])
 				assert.deepEqual(fk.referencedColumns.map((c) => c.toLowerCase()), ['id'])
 			})

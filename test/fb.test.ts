@@ -171,7 +171,10 @@ function guardFbConnection(t: { after: (fn: () => void) => void }): void {
 // review3 1.3: two concurrent attaches overwrite the global handle, and the old timeout
 // handler read that global at fire time - so the first timeout ripped the *second* attach's
 // socket and left the first one hanging. The fix captures each attach's own connection
-// synchronously right after calling attach().
+// synchronously right after calling attach(). This test drives the connect-timeout callbacks
+// manually: after BOTH attaches enter, it fires only the FIRST timer and checks that it rips
+// connA while connB (whose attach is still stuck) stays open. A sequential-execution
+// regression would pass a count-only check; the pairing is what pins the fix.
 test('fb: a connect timeout tears down its own socket, not a concurrent attach', async (t) => {
 	guardFbConnection(t)
 	let destroyedA = 0
@@ -179,27 +182,51 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 	const connA = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyedA += 1 } } }
 	const connB = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyedB += 1 } } }
 
+	// Capture the connect-timeout callbacks instead of letting them fire on the clock, so
+	// the test can run each attach's timer individually and observe which socket it rips.
+	const timers: Array<() => void> = []
+	t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
+		timers.push(fn)
+		return { fn } as unknown as ReturnType<typeof setTimeout>
+	})
+	t.mock.method(globalThis, 'clearTimeout', () => {})
+
 	let attachCall = 0
+	let bothEntered!: () => void
+	const bothEnteredP = new Promise<void>((resolve) => { bothEntered = resolve })
 	t.mock.method(fbLive, 'attach', () => {
 		attachCall += 1
 		// node-firebird assigns the in-flight Connection to exports.connection
 		// synchronously inside attach() - the second attach overwrites the first.
 		fbLive.connection = attachCall === 1 ? connA : connB
 		// never call cb: both attaches stay stuck so the timeout tears the socket.
+		if (attachCall === 2) bothEntered()
 	})
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const a = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 	const b = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 
+	// Wait for BOTH attaches to have entered (the body runs on a microtask), so two
+	// connect-timeout callbacks are captured and the first-timer/first-socket pairing is
+	// well-defined.
+	await bounded(bothEnteredP, 'both attaches to enter')
+	assert.equal(timers.length, 2, 'each attach must arm its own connect timeout')
+
+	// Fire only the FIRST timer: it must rip its own (connA) socket and leave connB open.
+	timers[0]()
+	assert.equal(destroyedA, 1, 'the first timeout must tear down its own socket, not the concurrent attach')
+	assert.equal(destroyedB, 0, 'the second attach must stay open until its own timer fires')
+
+	// Fire the second timer too, so both calls settle and nothing dangles.
+	timers[1]()
 	const [ra, rb] = await bounded(Promise.all([a, b]), 'both attaches to tear down')
 	assert.equal(ra.ok, false)
 	if (!ra.ok) assert.equal(ra.error.kind, 'connect')
 	assert.equal(rb.ok, false)
 	if (!rb.ok) assert.equal(rb.error.kind, 'connect')
-
-	assert.equal(destroyedA, 1, 'the first attach must tear down its own socket')
-	assert.equal(destroyedB, 1, 'the second attach must tear down its own socket')
+	assert.equal(destroyedA, 1, 'the first attach tears down its own socket exactly once')
+	assert.equal(destroyedB, 1, 'the second attach tears down its own socket exactly once')
 })
 
 // If the attach does complete after the deadline (the socket survived long enough), the
@@ -214,6 +241,11 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: null as { destroy(): void } | null }
 
 	t.mock.timers.enable({ apis: ['setTimeout'] })
+	// Spy on the (mocked) setTimeout so the test can assert the connect-timeout timer is
+	// armed before advancing the clock, instead of assuming a nextTick flush is enough.
+	// If the adapter ever defers arming to a later macrotask, this assertion fails rather
+	// than the tick firing before the timer was registered.
+	const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
 		savedCb = cb
@@ -224,11 +256,9 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 
-	// Wait for the explicit signal that attach() ran, then flush microtasks so the
-	// connectTimeout timer — armed synchronously inside attach() — is registered before
-	// the clock advances (the same pattern as the stuck-attach test above). The bound
-	// uses the real (unmocked) timer from node:timers so a mock that never runs fails
-	// loudly instead of hanging the suite.
+	// Wait for the explicit signal that attach() ran (the connectTimeout timer is armed
+	// synchronously inside attach()), with a real (unmocked) bound so a mock that never
+	// runs fails loudly instead of hanging the suite.
 	let timer: ReturnType<typeof realSetTimeout> | undefined
 	const deadline = new Promise<never>((_, reject) => {
 		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
@@ -238,7 +268,7 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 	} finally {
 		realClearTimeout(timer)
 	}
-	await new Promise<void>((resolve) => process.nextTick(resolve))
+	assert.ok(setTimeoutSpy.mock.callCount() >= 1, 'the connect-timeout timer must be armed before the clock advances')
 
 	t.mock.timers.tick(50) // the connect timeout fires; the attach is now settled
 	const r = await bounded(p, 'the connect timeout to settle the call')
@@ -256,16 +286,24 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 test('fb: an attach that answers without an error and without a db does not throw', async (t) => {
 	guardFbConnection(t)
 	let savedCb!: (err: unknown, db: unknown) => void
+	let attached = false
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
 		savedCb = cb
+		attached = true
 	})
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 30 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
-	const r = await p // waits out the connect timeout (30ms)
+	// Bound the wait: if the connect timeout ever stops firing, the test must fail fast
+	// here instead of hanging on the result promise for the whole suite timeout.
+	const r = await bounded(p, 'the connect timeout to settle the call')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
+	// Confirm attach() actually ran and kept its callback before simulating the late
+	// answer — otherwise the next line would throw a TypeError instead of exercising the
+	// settled branch.
+	assert.ok(attached, 'attach must have run and kept its callback')
 	// The late answer carries no error and no connection: the `settled` branch must
 	// simply do nothing instead of calling dropConnection(undefined).
 	assert.doesNotThrow(() => savedCb(null, undefined))
@@ -443,13 +481,25 @@ test('fb: the connection-loss listeners are removed when the transaction ends', 
 		cb(null, fakeDb)
 	})
 
+	let duringError = -1
+	let duringReconnect = -1
+	let duringClose = -1
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
 	const r = await adapter.execTxDynamic(async (exec) => {
 		await exec('SELECT 1 FROM rdb$database', [])
+		// Pin that each loss listener was actually installed while the transaction was
+		// running — a `0` after the fact would otherwise pass even if a listener had
+		// never been wired up at all.
+		duringError = fakeDb.listenerCount('error')
+		duringReconnect = fakeDb.listenerCount('reconnect')
+		duringClose = fakeSocket.listenerCount('close')
 		return undefined
 	})
 
 	assert.equal(r.ok, true)
+	assert.equal(duringError, 1, 'the error listener must be installed during the transaction')
+	assert.equal(duringReconnect, 1, 'the reconnect listener must be installed during the transaction')
+	assert.equal(duringClose, 1, 'the socket close listener must be installed during the transaction')
 	assert.equal(fakeDb.listenerCount('error'), 0, 'error listener must be removed')
 	assert.equal(fakeDb.listenerCount('reconnect'), 0, 'reconnect listener must be removed')
 	assert.equal(fakeSocket.listenerCount('close'), 0, 'socket close listener must be removed')

@@ -83,6 +83,7 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 	let bodyRan = false
 	const p = adapter.execTxDynamic(async () => { bodyRan = true; throw new Error('body must not run') }, 50)
 
+	let caught: unknown
 	try {
 		await waitFor(() => connectEntered, 'connect() to be entered')
 		deadlineFn() // fire the controlled deadline while the connect barrier is still closed
@@ -90,10 +91,14 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+	} catch (err) {
+		caught = err
 	} finally {
-		// Open the connect barrier even if an assertion above threw: the body resumes on an
-		// aborted signal and must close the pool itself. Never leave the gate closed.
+		// Open the connect barrier and complete the pending pool.close() on every path: a
+		// failed assertion above must not leave closeGate closed (the background teardown
+		// would await it forever) or still running while node:test restores the mocks.
 		release()
+		closeResolve()
 	}
 
 	// Let connect finish: the body resumes on an aborted signal and must close the pool
@@ -101,9 +106,10 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 	// close was actually invoked, then complete it and check bodyRan only after the
 	// background task's continuations have run — not at the first observation of close().
 	await waitFor(() => closed === 1, 'the background pool.close() after connect resolves')
-	closeResolve()
 	await closeGate
 	await new Promise((resolve) => setImmediate(resolve))
+
+	if (caught !== undefined) throw caught
 
 	assert.equal(closed, 1)
 	assert.equal(bodyRan, false, 'the callback must not run once the deadline settled the call')
@@ -407,6 +413,47 @@ test('execTxDynamic tx rowsAffected reports the DML count when it coincides with
 	if (r.ok) assert.equal(r.result, 1)
 })
 
+// review-closing: the tracker's accepted edge — a rowsaffected equal to the just-emitted
+// SELECT's row count is attributed to the SELECT and dropped, NOT to a DML. Under SET
+// NOCOUNT ON the SELECT emits no rowsaffected of its own, so the single rowsaffected(1)
+// that follows a one-row recordset is the UPDATE's. That event stream is byte-identical to
+// a lone NOCOUNT-OFF SELECT (`recordset → row → rowsaffected(1) → done`), which the driver
+// cannot distinguish; resolving it to the SELECT (unset) keeps the common lone-SELECT case
+// correct and can only be turned into `1` by parsing the SQL text, which this adapter
+// deliberately avoids. This test pins that documented edge so it cannot silently flip.
+test('execTxDynamic tx rowsAffected stays unset for a lone count equal to a NOCOUNT-suppressed SELECT row count', async (t) => {
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() {} } }
+		return Promise.resolve()
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				this.emit('recordset', col)
+				this.emit('row', { v: 1 })
+				// The SELECT's own counter is suppressed by SET NOCOUNT ON; the only
+				// rowsaffected is the UPDATE's, whose value (1) coincides with the SELECT's
+				// row count — the exact ambiguous stream the tracker resolves to the SELECT.
+				this.emit('rowsaffected', 1)
+				this.emit('done', { rowsAffected: [1] })
+				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }]], rowsAffected: [1] })
+			})
+		})
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, undefined)
+})
+
 // review4 §3.2: execTxDynamic<T> returns the callback's resolved value as the result, so
 // a value computed inside the transaction no longer needs a closure to escape.
 test('execTxDynamic returns the callback value as result', async (t) => {
@@ -438,9 +485,15 @@ test('execTxDynamic defers exec rejection to the done event, not the query() pro
 		return Promise.resolve()
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
-	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
 
 	let doneFired = false
+	let rollbackCalled = false
+	let rollbackBeforeDone = false
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => {
+		rollbackCalled = true
+		rollbackBeforeDone = !doneFired
+		return Promise.resolve()
+	})
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
 		return new Promise((_resolve, reject) => {
 			// Error event first, then the promise rejects (a release whose promise rejects
@@ -457,17 +510,22 @@ test('execTxDynamic defers exec rejection to the done event, not the query() pro
 	})
 
 	const adapter = new MssqlAdapter(conn)
+	let execRejected = false
 	let rejectedBeforeDone = false
 	const r = await adapter.execTxDynamic(async (exec) => {
 		try {
 			await exec('SELECT 1', [])
 		} catch {
+			execRejected = true
 			rejectedBeforeDone = !doneFired
 			throw new Error('callback rethrow')
 		}
 	})
 
+	assert.equal(execRejected, true, 'the catch inside the callback must actually run')
 	assert.equal(rejectedBeforeDone, false, 'exec must reject only after the done event frees the connection')
+	assert.equal(rollbackCalled, true, 'the failed callback must trigger a rollback')
+	assert.equal(rollbackBeforeDone, false, 'rollback must run only after done, not while the failed request holds the connection')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'user')
 })
@@ -515,8 +573,18 @@ test('execTxDynamic rejects via fallback when done never follows the stream erro
 	})
 
 	const adapter = new MssqlAdapter(conn)
+	// Signal from the callback's finally: p settling alone does not prove the callback
+	// finished — the driver-level query() promise never settles — so wait for this signal
+	// (with an independent bound) and for the watchdog timers to drain before the mocks
+	// are restored below.
+	let callbackDone!: () => void
+	const callbackDoneP = new Promise<void>((resolve) => { callbackDone = resolve })
 	const p = adapter.execTxDynamic(async (exec) => {
-		await exec('SELECT 1', [])
+		try {
+			await exec('SELECT 1', [])
+		} finally {
+			callbackDone()
+		}
 	})
 	await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
 	const sendHandle = armed[0]
@@ -526,12 +594,18 @@ test('execTxDynamic rejects via fallback when done never follows the stream erro
 	assert.equal(armed.length, 1, 'the error must re-arm, leaving exactly one active handle')
 	assert.ok(!armed.includes(sendHandle), 'the send-time handle must be cleared by the re-arm')
 	assert.notEqual(armed[0], sendHandle, 'a fresh handle must be armed in place of the send-time one')
-	armed[0].fn() // fire the currently-armed fallback
+	// Fire the currently-armed fallback; a fired timer is no longer active, so model that
+	// before invoking it and assert nothing re-arms afterwards.
+	const active = armed[0]
+	armed.splice(0, 1)
+	active.fn()
 	const r = await bounded(p, 'the fallback to settle the exec')
 
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'query')
 	assert.equal(destroyed, 1, 'the fallback must rip the socket so pool.close() can free it')
+	await bounded(callbackDoneP, 'the callback to finish after the fallback')
+	assert.equal(armed.length, 0, 'no watchdog timer may remain after the fallback settles')
 
 	setT.mock.restore()
 	clearT.mock.restore()
@@ -663,29 +737,58 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	})
 
 	const adapter = new MssqlAdapter(conn)
+	const controller = new AbortController()
 	const p = adapter.execTxDynamic(async (exec) => {
 		await exec('UPDATE t SET x = 1; SELECT 1', [])
-	})
+	}, undefined, controller.signal)
 
-	// After send the watchdog is armed once (no 'done' yet).
-	await waitFor(() => active.size === 1, 'the watchdog to be armed at statement send')
-	let prevActive = active.values().next().value as unknown
+	// Drive the event stream and assert the active timer after every event. Any failure
+	// must unblock the generator and cancel the transaction, or the generator parks on
+	// advanceP[i] and query() never settles while the mocked watchdog cannot fire alone.
+	let caught: unknown
+	try {
+		// After send the watchdog is armed once (no 'done' yet).
+		await waitFor(() => active.size === 1, 'the watchdog to be armed at statement send')
+		let prevActive = active.values().next().value as unknown
 
-	// After EACH event the active timer must be replaced: the previous one cleared and a
-	// fresh one armed — assert per-event, not once after 'done'.
-	for (let i = 0; i < order.length - 1; i++) {
-		await bounded(emittedP[i], `the ${order[i]} event to be emitted`)
-		assert.equal(active.size, 1, `after ${order[i]}: exactly one active watchdog handle must remain`)
-		const current = active.values().next().value as unknown
-		assert.notEqual(current, prevActive, `after ${order[i]}: a fresh handle must be armed in place of the previous one`)
-		assert.equal(clearedAll[i], prevActive, `after ${order[i]}: the previously active handle must be the one cleared`)
-		prevActive = current
-		advance[i]()
+		// After EACH event the active timer must be replaced: the previous one cleared and a
+		// fresh one armed — assert per-event, not once after 'done'.
+		for (let i = 0; i < order.length - 1; i++) {
+			await bounded(emittedP[i], `the ${order[i]} event to be emitted`)
+			assert.equal(active.size, 1, `after ${order[i]}: exactly one active watchdog handle must remain`)
+			const current = active.values().next().value as unknown
+			assert.notEqual(current, prevActive, `after ${order[i]}: a fresh handle must be armed in place of the previous one`)
+			assert.equal(clearedAll[i], prevActive, `after ${order[i]}: the previously active handle must be the one cleared`)
+			prevActive = current
+			advance[i]()
+		}
+
+		// 'done' must clear the last timer so none outlives the exec.
+		await bounded(emittedP[order.length - 1], 'the done event to be emitted')
+		assert.equal(active.size, 0, 'after done: no active watchdog timer may remain')
+		// Arm at send + re-arm on error, recordset, row and rowsaffected = 5 arms. Each
+		// re-arm clears the previous handle, and 'done' clears the last: cleared must
+		// mirror armed exactly (no active timer remains). Assert HERE, before the
+		// transaction settles: boundedRollback arms its own timer afterwards, which is a
+		// rollback bound, not the watchdog, and must not be counted as a liveness re-arm.
+		assert.equal(armedAll.length, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armedAll.length}`)
+		assert.deepEqual(clearedAll, armedAll, 'each re-arm must clear the previous timer and done must clear the last')
+	} catch (err) {
+		caught = err
+	} finally {
+		// Unblock the generator on every path, so a failed per-event assertion never
+		// leaves query() unsettled. On the success path the generator has already emitted
+		// 'done' and resolved query(), so this is a no-op there.
+		for (const a of advance) a()
 	}
 
-	// 'done' must clear the last timer so none outlives the exec.
-	await bounded(emittedP[order.length - 1], 'the done event to be emitted')
-	assert.equal(active.size, 0, 'after done: no active watchdog timer may remain')
+	if (caught !== undefined) {
+		// Cancel the transaction only on failure: on success 'done' must settle it with
+		// the recorded statement error (kind 'query'), not an abort.
+		controller.abort(new Error('cancel'))
+		await bounded(p, 'the aborted transaction to settle').catch(() => {})
+		throw caught
+	}
 
 	const r = await bounded(p, 'the transaction to settle after done')
 	// The statement error is still reported, but the connection must not be torn down:
@@ -693,11 +796,6 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'query')
 	assert.equal(destroyed, 0, 'the watchdog must not fire while the batch keeps emitting liveness events')
-	// Arm at send + re-arm on error, recordset, row and rowsaffected = 5 arms. Each
-	// re-arm clears the previous handle, and 'done' clears the last: cleared must mirror
-	// armed exactly (no active timer remains).
-	assert.equal(armedAll.length, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armedAll.length}`)
-	assert.deepEqual(clearedAll, armedAll, 'each re-arm must clear the previous timer and done must clear the last')
 
 	setT.mock.restore()
 	clearT.mock.restore()
@@ -809,12 +907,18 @@ test('execTxDynamic surfaces the watchdog error when the callback swallows it', 
 	// transaction result is proven to carry that error's message and code (not just kind).
 	let exec1Error: unknown
 	let exec2Error: unknown
+	let callbackDone!: () => void
+	const callbackDoneP = new Promise<void>((resolve) => { callbackDone = resolve })
 	const p = adapter.execTxDynamic(async (exec) => {
-		try { await exec('SELECT 1', []) } catch (err) { exec1Error = err }
-		// A second exec after the watchdog tore the socket down must reject with the
-		// same error without running a statement on the dead connection.
-		try { await exec('SELECT 2', []) } catch (err) { exec2Error = err }
-		return 'recovered'
+		try {
+			try { await exec('SELECT 1', []) } catch (err) { exec1Error = err }
+			// A second exec after the watchdog tore the socket down must reject with the
+			// same error without running a statement on the dead connection.
+			try { await exec('SELECT 2', []) } catch (err) { exec2Error = err }
+			return 'recovered'
+		} finally {
+			callbackDone()
+		}
 	})
 
 	await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
@@ -822,7 +926,11 @@ test('execTxDynamic surfaces the watchdog error when the callback swallows it', 
 	savedReq.emit('error', Object.assign(new Error('constraint violated'), { number: 2627 }))
 	assert.equal(armed.length, 1, 'the error must re-arm the watchdog, leaving one active handle')
 	assert.ok(!armed.includes(sendHandle), 'the send-time handle must be cleared by the re-arm')
-	armed[0].fn() // fire the active watchdog: the first exec rejects, the callback swallows it
+	// Fire the active watchdog; a fired timer is no longer active, so model that before
+	// invoking it and assert nothing re-arms afterwards.
+	const active = armed[0]
+	armed.splice(0, 1)
+	active.fn() // the first exec rejects, the callback swallows it
 
 	const r = await bounded(p, 'the watchdog to settle the exec')
 	assert.equal(r.ok, false)
@@ -836,6 +944,8 @@ test('execTxDynamic surfaces the watchdog error when the callback swallows it', 
 	assert.equal(destroyed, 1, 'the watchdog must rip the socket')
 	assert.equal(commits, 0, 'the transaction must not commit after the watchdog tore the socket down')
 	assert.equal(queryCalls, 1, 'the second exec must reject before reaching the driver')
+	await bounded(callbackDoneP, 'the callback to finish after the watchdog')
+	assert.equal(armed.length, 0, 'no watchdog timer may remain after the watchdog tears the socket down')
 
 	setT.mock.restore()
 	clearT.mock.restore()

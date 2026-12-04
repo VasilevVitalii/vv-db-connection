@@ -224,7 +224,7 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 // lands used to hang release before the bounded waits for the stream/DML, so a stuck
 // statement could never be released and repeated cancels exhausted the pool. The wait is
 // now bounded, and a timed-out break() drops the session instead of pooling a busy one.
-test('ora: a hung break() drops the connection instead of hanging release', async (t) => {
+test('ora: a hung break() drops the connection instead of hanging release', { timeout: 10000 }, async (t) => {
 	let dropped = 0
 	let closed = 0
 	const fakeConn = {
@@ -795,6 +795,8 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 	assert.deepEqual(rows[0]!.row, { A: 1 })
 	assert.deepEqual(rows[2]!.row, { B: 'y' })
 	assert.equal(events[events.length - 1]!.kind, 'finish')
+	assert.equal(events.filter((e) => e.kind === 'finish').length, 1, 'exactly one finish')
+	assert.equal((events.find((e) => e.kind === 'finish') as FinishEvent).error, undefined, 'the finish must carry no error')
 	assert.equal(closed, 2, 'every implicit ResultSet must be closed')
 })
 
@@ -878,9 +880,13 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 	const rows = events.filter((e): e is RowEvent => e.kind === 'row')
 	assert.deepEqual(rows.map((e) => e.row), [{ A: 1 }, { A: 2 }, { A: 3 }])
 	assert.ok(chunks.length >= 3, 'the set must be fetched in more than one bounded chunk')
-	assert.ok(chunks.every((n) => typeof n === 'number' && n > 0), 'every getRows must be bounded (a number > 0), never unbounded')
+	// Every getRows must be bounded: a positive integer no larger than the adapter's
+	// ORA_READ_CHUNK (100). A raw `n > 0` would also accept Infinity or a whole-set fetch.
+	assert.ok(chunks.every((n) => Number.isInteger(n) && n > 0 && n <= 100), 'every getRows must be a bounded positive integer, never unbounded')
 	assert.equal(closed, 1)
 	assert.equal(events[events.length - 1]!.kind, 'finish')
+	assert.equal(events.filter((e) => e.kind === 'finish').length, 1, 'exactly one finish')
+	assert.equal((events.find((e) => e.kind === 'finish') as FinishEvent).error, undefined, 'the finish must carry no error')
 })
 
 
@@ -934,14 +940,22 @@ test('ora: DML commits only after its result sets are read', async (t) => {
 
 test('ora: a failed result read leaves the block uncommitted (retry-safe)', async (t) => {
 	let committed = 0
+	let closed = 0
+	let dropped = 0
+	let cursorClosed = 0
 	const fakeConn = {
 		break: () => Promise.resolve(),
-		close: () => Promise.resolve(),
+		// close() without drop models the normal return to the pool, which rolls back the
+		// uncommitted work; a plain read failure must not need a session drop.
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropped += 1 } else { closed += 1 }
+			return Promise.resolve()
+		},
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async () => ({
 			rowsAffected: undefined,
 			implicitResults: [
-				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => { throw new Error('read failed') }, close: async () => {} },
+				{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: async () => { throw new Error('read failed') }, close: async () => { cursorClosed += 1 } },
 			],
 		}),
 		commit: () => { committed += 1; return Promise.resolve() },
@@ -953,6 +967,9 @@ test('ora: a failed result read leaves the block uncommitted (retry-safe)', asyn
 	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
 
 	assert.equal(committed, 0, 'a failed read must not commit - a retry is safe')
+	assert.equal(cursorClosed, 1, 'the failed cursor must be closed before the connection is released')
+	assert.equal(closed, 1, 'the connection must be released exactly once, rolled back on return to the pool')
+	assert.equal(dropped, 0, 'a plain read failure must not drop the session')
 	const finish = events[events.length - 1] as FinishEvent
 	assert.equal(finish.kind, 'finish')
 	assert.equal(finish.error?.kind, 'query', 'the read failure must surface as a retriable query error')
@@ -1131,6 +1148,9 @@ test('ora: outParams come before implicit result sets and keep the block rowsAff
 	assert.ok(implicitSchemaIdx > events.indexOf(rowsAffectedEvent), 'rowsAffected must precede the implicit set')
 	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 1, 'the block rowsAffected is kept, not dropped')
 	assert.equal(events.filter((e) => e.kind === 'schema' && e.schema.length === 0).length, 1, 'one empty-schema block result')
+	const finishes = events.filter((e): e is FinishEvent => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish')
+	assert.equal(finishes[0]!.error, undefined, 'the finish must carry no error')
 })
 
 // review3 §2.8: live - a PL/SQL block that returns several implicit result sets must
@@ -1674,23 +1694,42 @@ test('ora: execTxDynamic close() waits for an aborted commit before releasing (n
 	for (let i = 0; i < 100 && !commitPending; i++) {
 		await new Promise((resolve) => setImmediate(resolve))
 	}
-	assert.ok(commitPending, 'the commit must be in flight')
 
-	controller.abort(new Error('cancel'))
-	breakResolve() // let release() get past the break() await and reach the commit wait
+	// Any check failure below must still settle the in-flight commit and await p, or the
+	// pending commit() keeps release() blocked while node:test restores its mocks.
+	let checkError: unknown
+	try {
+		assert.ok(commitPending, 'the commit must be in flight')
 
-	for (let i = 0; i < 100; i++) {
-		await new Promise((resolve) => setImmediate(resolve))
+		controller.abort(new Error('cancel'))
+		breakResolve() // let release() get past the break() await and reach the commit wait
+
+		for (let i = 0; i < 100; i++) {
+			await new Promise((resolve) => setImmediate(resolve))
+		}
+		// close() must not have run yet: the commit is still in flight and must be awaited.
+		assert.equal(closeAttempts, 0, 'close() must not even be attempted while the commit is in flight')
+		assert.equal(closed, 0)
+		assert.equal(dropped, 0)
+	} catch (err) {
+		checkError = err
 	}
-	// close() must not have run yet: the commit is still in flight and must be awaited.
-	assert.equal(closeAttempts, 0, 'close() must not even be attempted while the commit is in flight')
-	assert.equal(closed, 0)
-	assert.equal(dropped, 0)
 
 	commitResolve() // commit settles → release() may now close() clean
-	const r = await p
+	let timer!: ReturnType<typeof setTimeout>
+	const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('execTxDynamic never settled after the commit was released')), 5000) })
+	let r: Awaited<typeof p>
+	try {
+		r = await Promise.race([p, deadline])
+	} catch (err) {
+		clearTimeout(timer)
+		if (checkError !== undefined) throw checkError // a check failure wins over a cleanup hang
+		throw err
+	}
+	clearTimeout(timer)
 	await new Promise((resolve) => setImmediate(resolve))
 
+	if (checkError !== undefined) throw checkError
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'aborted')
 	assert.equal(closed, 1, 'close must return the connection to the pool, not drop it')

@@ -336,17 +336,33 @@ export function maskBlockComments(
 		masked: out,
 		sep,
 		restore: (s: string): string => {
-			// Restore every comment in one pass: split on the unique sep (each `<sep><idx><sep>`
-			// token lands at an odd slot) and swap its integer index for the comment text.
-			// split/join, not replace: a comment may contain `$` (e.g. `$tag$`, `$1`), which
-			// replace() would treat as a special pattern. A single pass keeps restore O(n)
-			// instead of re-scanning the whole string once per comment (O(n·m)).
-			const parts = s.split(sep)
-			for (let k = 1; k < parts.length; k += 2) {
-				const idx = Number(parts[k])
-				if (Number.isInteger(idx) && idx >= 0 && idx < comments.length) parts[k] = comments[idx]!
+			// Restore every comment in one pass, positionally. Only a genuine `<sep><idx><sep>`
+			// token whose index is a valid integer in comments[] is swapped for its comment
+			// text; any other occurrence of sep is copied verbatim. This is what keeps restore
+			// correct when the caller's rewritten text (mapPlaceholders' output) contains the
+			// separator itself: split() would silently drop such a copy and misalign the odd
+			// slots, splicing the wrong comment (or none) into the result. A single pass stays
+			// O(n); no regex replace, since a comment may contain `$` (`$tag$`, `$1`).
+			let out = ''
+			let i = 0
+			const sepChar = sep.charCodeAt(0)
+			while (i < s.length) {
+				if (s.charCodeAt(i) === sepChar) {
+					let j = i + 1
+					while (j < s.length && s.charCodeAt(j) >= 0x30 && s.charCodeAt(j) <= 0x39) j++
+					if (j > i + 1 && s.charCodeAt(j) === sepChar) {
+						const idx = Number(s.slice(i + 1, j))
+						if (Number.isInteger(idx) && idx >= 0 && idx < comments.length) {
+							out += comments[idx]!
+							i = j + 1
+							continue
+						}
+					}
+				}
+				out += s.charAt(i)
+				i++
 			}
-			return parts.join('')
+			return out
 		},
 		// Skip one masked-comment token at `i`, closed over the exact separator this call
 		// picked AND the comments it recorded: only a token whose index actually exists in

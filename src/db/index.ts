@@ -1,7 +1,7 @@
 import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
-import type { IDbAdapterInternal, TDbError, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
+import type { IDbAdapterInternal, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
 import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort, onAbort } from './helpers'
 import { DbMeta } from '../meta'
 
@@ -338,7 +338,7 @@ export class DbConnection {
 	// query is the best proof there is, and relying only on the ping would loop forever on
 	// slow-but-healthy connections. A query error does neither: the server answered, but a
 	// failed statement is not proof the socket is fine.
-	private _markUsed(error?: TDbError, startEpoch?: number): void {
+	private _markUsed(error?: { kind?: TDbErrorKind; code?: string }, startEpoch?: number): void {
 		const kind = error?.kind
 		// COMMIT_TIMEOUT (kind 'tx') means the COMMIT got no confirmation, so the connection
 		// is as suspect as after a timeout/abort. COMMIT_ABORTED (also 'tx') is the same: an
@@ -375,8 +375,14 @@ export class DbConnection {
 		// error and must reject from exec() too. execStream already validates its own
 		// deadlines, but with an 'execStream:' prefix; exec re-checks up front so the
 		// TypeError carries its own 'exec:' prefix.
-		assertTimeoutMs('exec: firstDataTimeoutMs', options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS)
-		assertTimeoutMs('exec: idleTimeoutMs', options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS)
+		// Read the silence deadlines once: a getter answering a valid value to this
+		// validation and a different one to execStream's re-read would escape it. Snapshot
+		// the validated values and hand execStream that snapshot.
+		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
+		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		assertTimeoutMs('exec: firstDataTimeoutMs', firstTimeout)
+		assertTimeoutMs('exec: idleTimeoutMs', idleTimeout)
+		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		try {
 			await this.execStream(query, params, (event) => {
 				if (event.kind === 'schema') {
@@ -392,7 +398,7 @@ export class DbConnection {
 				} else if (event.kind === 'finish') {
 					execError = event.error
 				}
-			}, options)
+			}, opts)
 		} catch (err) {
 			return { ok: false, error: toDbError(err, 'query') }
 		}
@@ -470,6 +476,10 @@ export class DbConnection {
 		// every other publication path: exactly one finish, whatever throws on any path.
 		let settled = false
 		let endError: TDbError | undefined
+	// The finish handler receives the SAME error object _markUsed inspects below: a consumer
+	// mutating error.kind/error.code would otherwise change how the connection's health is
+	// judged after the call. Snapshot the two fields _markUsed keys on at each assignment.
+	let endMark: { kind?: TDbErrorKind; code?: string } | undefined
 		let orphanTimer: ReturnType<typeof setTimeout> | undefined
 		// Idempotent and throw-free by construction: it only guards on two booleans and
 		// decrements a counter, so the surrounding finally can rely on it never breaking
@@ -535,6 +545,7 @@ export class DbConnection {
 				settled = true
 				clearTimeout(timer)
 				endError = error
+				endMark = error && { kind: error.kind, code: error.code }
 				// The signal carries the very error that is reported here (StreamAbort), not a
 				// bare Error around its message: an adapter - or any other subscriber - that maps
 				// the reason back through abortError() gets this error with its own kind and code,
@@ -629,6 +640,7 @@ export class DbConnection {
 						settled = true
 						clearTimeout(timer)
 						endError = event.error
+						endMark = endError && { kind: endError.kind, code: endError.code }
 						// The finish is the terminal event and ends the caller's wait on its own:
 						// the adapter must not strand the caller by resolving late (or never) in
 						// its own teardown after the finish was already delivered.
@@ -682,6 +694,7 @@ export class DbConnection {
 					settled = true
 					const contractError = toDbError(new Error('adapter resolved without emitting a finish event'), 'query')
 					endError = committing ? commitFailedError(contractError) : contractError
+					endMark = endError && { kind: endError.kind, code: endError.code }
 					invokeConsumer(callback, { kind: 'finish', error: endError }, () => {})
 				}
 			} catch (err) {
@@ -699,7 +712,7 @@ export class DbConnection {
 				// A rejection/sync throw after onCommitting() means the COMMIT may already have
 				// applied: remap to the ambiguous outcome. finishEarly() only remaps an 'aborted'
 				// error itself, so the 'query' kinds are remapped here.
-				if (committing && e.kind !== 'aborted') e = commitFailedError(e)
+				if (committing) e = commitFailedError(e)
 				finishEarly(e)
 			} finally {
 				clearTimeout(timer)
@@ -707,7 +720,7 @@ export class DbConnection {
 				// A throw from _markUsed must not break the structural slot guarantee below;
 				// it only reads/writes instance state, so a failure there never changes the
 				// public outcome either way.
-				try { this._markUsed(endError, startEpoch) } catch { /* never break the structural slot guarantee */ }
+				try { this._markUsed(endMark, startEpoch) } catch { /* never break the structural slot guarantee */ }
 				// The outcome is now visible to the next caller (suspicion, idle clock). Only
 				// then may the slot go: releaseSlot needs both this and the adapter call having
 				// settled, so a concurrent ping can never read a stale suspicion or probe a
@@ -755,8 +768,11 @@ export class DbConnection {
 		// Validate the silence deadlines before loading the adapter: an unknown `kind`
 		// together with a bad timeout must fail as the programming error it is (TypeError),
 		// not as a 'connect' error from a driver that never should have been loaded.
-		assertTimeoutMs('version: firstDataTimeoutMs', options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS)
-		assertTimeoutMs('version: idleTimeoutMs', options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS)
+		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
+		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		assertTimeoutMs('version: firstDataTimeoutMs', firstTimeout)
+		assertTimeoutMs('version: idleTimeoutMs', idleTimeout)
+		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
@@ -769,7 +785,7 @@ export class DbConnection {
 		} catch (err) {
 			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
 		}
-		const res = await this.exec(adapter.versionQuery(), [], options)
+		const res = await this.exec(adapter.versionQuery(), [], opts)
 		if (res.ok) {
 			const firstRow = res.result[0]?.rows[0]
 			if (firstRow) {
@@ -793,7 +809,7 @@ export class DbConnection {
 			// the fallback: it would come back 'aborted' and get folded into the primary
 			// 'query' error as a confusing "fallback also failed" message. Report it directly.
 			if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
-			const fb = await this.exec(adapter.versionFallbackQuery(), [], options)
+			const fb = await this.exec(adapter.versionFallbackQuery(), [], opts)
 			if (fb.ok) {
 				const firstRow = fb.result[0]?.rows[0]
 				if (firstRow) {
@@ -920,8 +936,11 @@ export class DbConnection {
 	public async ping(options?: TExecOptions): Promise<TResult<null, TDbError>> {
 		// Same as version(): a bad timeout must fail as a TypeError before any driver is
 		// loaded, not surface as a 'connect' error.
-		assertTimeoutMs('ping: firstDataTimeoutMs', options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS)
-		assertTimeoutMs('ping: idleTimeoutMs', options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS)
+		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
+		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		assertTimeoutMs('ping: firstDataTimeoutMs', firstTimeout)
+		assertTimeoutMs('ping: idleTimeoutMs', idleTimeout)
+		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
 		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
@@ -933,7 +952,7 @@ export class DbConnection {
 		} catch (err) {
 			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
 		}
-		const res = await this.exec(adapter.pingQuery(), [], options)
+		const res = await this.exec(adapter.pingQuery(), [], opts)
 		if (!res.ok) return { ok: false, error: res.error }
 		return { ok: true, result: null }
 	}

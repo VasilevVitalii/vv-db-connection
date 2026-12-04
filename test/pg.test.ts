@@ -152,6 +152,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const rPromise = adapter.execTxDynamic(async () => { bodyEntered = true; throw new Error('body must not run') }, 50)
 	let r: Awaited<typeof rPromise>
+	let failure: unknown
 	try {
 		await connectP // connect() is in flight; the client-issue barrier is still closed
 		await t.mock.timers.tick(50) // the deadline fires while connect() hangs
@@ -161,16 +162,26 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 		r = await boundedReal(rPromise, 'the deadline to settle the transaction before connect() returns')
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+	} catch (err) {
+		failure = err
 	} finally {
 		// Always unblock the late connect() so the healthy client it delivers is returned
 		// and released, even if an assertion above throws - otherwise nothing dangles.
 		releaseGate()
+		// Wait (bounded) for the late client to be released IN the cleanup path: if this
+		// sat below the try, an assertion failure would skip it and the test could finish
+		// while the adapter is still handling the late client. If cleanup also fails, the
+		// original assertion failure still wins.
+		try {
+			await boundedReal(releasedP, 'the late-arriving client to be released')
+		} catch (cleanupErr) {
+			if (failure === undefined) throw cleanupErr
+		}
 	}
+	if (failure !== undefined) throw failure
 
-	// Let connect() finish: the body resumes on an already-aborted signal and must
-	// return the healthy client to the pool, since the abort event will not fire again.
-	await boundedReal(releasedP, 'the late-arriving client to be released')
-
+	// The body resumed on an already-aborted signal and returned the healthy client to
+	// the pool (the abort event will not fire again).
 	assert.equal(released, 1)
 	assert.equal(destroyed, 0)
 	// The healthy client is returned, not dropped: release() must not carry the deletion
@@ -226,10 +237,11 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 	const r = await rPromise
 
 	// The outer call settles at the deadline; the cb's continuation and the adapter's
-	// post-cb commit decision still run asynchronously. bodyDone marks the cb's end and
-	// the teardown's release() is the adapter's signal that its internal work finished -
-	// wait for both before counting COMMIT/ROLLBACK.
+	// post-cb commit decision still run asynchronously. bodyDone marks the cb's end; give
+	// the adapter's post-callback microtask chain one real event-loop turn so its
+	// COMMIT/ROLLBACK decision is final, then wait for release() before counting.
 	await bodyDoneP
+	await new Promise<void>((resolve) => { realSetTimeout(resolve, 0) })
 	await releasedP
 
 	assert.equal(r.ok, false)
@@ -287,8 +299,9 @@ test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'timeout')
 	// The late exec() must have rejected before reaching the driver: only BEGIN ran, and
-	// the user's post-deadline statement never went out (no COMMIT/ROLLBACK either).
-	assert.ok(!queries.includes('SELECT 1'), 'the late user query must not reach the driver')
+	// the user's post-deadline statement never went out. Compare the whole log (not just
+	// a SELECT 1 absence) so an unexpected COMMIT/ROLLBACK is caught too.
+	assert.deepEqual(queries, ['BEGIN'], 'only BEGIN may reach the driver; the late exec and any commit/rollback must not')
 })
 
 // review3 follow-up (MaxListenersExceededWarning): the pool reuses the same PoolClient,
@@ -304,6 +317,10 @@ test('pg: execStream removes its error listener before returning the client to t
 			// after the whole loop: record the count at the moment of each release.
 			listenerCounts.push(fakeClient.listenerCount('error'))
 		},
+		// A real pg Client exposes the ReadyForQuery transaction status; execStream reads
+		// it before a graceful release (see finding #18). The mock reports idle so the
+		// client is released rather than rolled back.
+		getTransactionStatus: (): 'I' => 'I',
 		query: (arg: unknown): unknown => {
 			// A single parameterless statement must take the stream path: the driver
 			// receives a Query with a 'row' listener, never a buffered text call.
@@ -373,10 +390,11 @@ test('pg: execStream returns a healthy client to the pool when abort fires durin
 	const events: { kind: string; error?: { kind?: string } }[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => events.push(e), abort.signal)
 
+	let failure: unknown
 	try {
-		// Bound every wait: connect() entry, the aborted run, and the late client's return
-		// to the pool. within() clears its own timer in finally, and the gate is opened on
-		// the way out so no late connect() dangles even if an assertion below throws.
+		// Bound every wait: connect() entry and the aborted run. within() clears its own
+		// timer in finally, and the gate is opened on the way out so no late connect()
+		// dangles even if an assertion below throws.
 		await within(connectP, 5_000, 'connect() entry') // connect() has entered; the client-issue barrier is still closed
 
 		// The aborted call must finish on its own while connect() is still blocked — it
@@ -387,11 +405,21 @@ test('pg: execStream returns a healthy client to the pool when abort fires durin
 		const finishes = events.filter((e) => e.kind === 'finish')
 		assert.equal(finishes.length, 1, 'exactly one finish must be emitted')
 		assert.equal(finishes[0]!.error?.kind, 'aborted', 'the finish reports the abort')
+	} catch (err) {
+		failure = err
 	} finally {
 		// Now issue the client: it must be returned to the pool fire-and-forget without a query.
 		releaseGate()
+		// Wait (bounded) for the client's return IN the cleanup path: an assertion failure
+		// above must not skip it and let the test finish while the adapter still holds the
+		// late client. If cleanup also fails, the original failure wins.
+		try {
+			await within(releasedP, 5_000, 'the client must be returned to the pool')
+		} catch (cleanupErr) {
+			if (failure === undefined) throw cleanupErr
+		}
 	}
-	await within(releasedP, 5_000, 'the client must be returned to the pool')
+	if (failure !== undefined) throw failure
 
 	assert.equal(queried, 0, 'the query must not run after an abort during connect')
 	assert.equal(released, 1, 'the healthy client is returned to the pool')
@@ -419,7 +447,7 @@ test('pg: execStream stops delivering rows after abort (direct adapter)', async 
 	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	const events: { kind: string; error?: { kind?: string } }[] = []
+	const events: { kind: string; row?: Record<string, unknown>; error?: { kind?: string } }[] = []
 	const abort = new AbortController()
 	const run = adapter.execStream('SELECT :p AS n', [{ name: 'p', value: 1 }], (e) => events.push(e), abort.signal)
 
@@ -433,7 +461,15 @@ test('pg: execStream stops delivering rows after abort (direct adapter)', async 
 	stream!.emit('error', new Error('socket torn down'))
 	await run
 
-	assert.equal(events.filter((e) => e.kind === 'row').length, 1, 'only the row delivered before abort reaches the consumer')
+	// The row delivered BEFORE the abort is the only one that reaches the consumer; the
+	// post-abort row must be dropped. Assert its content, not just the count: a regression
+	// that lost the first row and surfaced the second would pass a count-only check.
+	const rows = events.filter((e) => e.kind === 'row')
+	assert.equal(rows.length, 1, 'only the row delivered before abort reaches the consumer')
+	assert.deepEqual(rows[0]!.row, { n: 1 }, 'the delivered row is the pre-abort one, not the post-abort row')
+	// Pin the exact stream shape: schema → row → finish, nothing more (no second row, no
+	// stray rowsAffected/outParams).
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'], 'the stream must be exactly schema, row, finish')
 	assert.equal(destroyed, 1, 'the socket is torn down on abort')
 	const finishes = events.filter((e) => e.kind === 'finish')
 	assert.equal(finishes.length, 1, 'exactly one finish must be emitted')
@@ -562,9 +598,11 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	let resolveQuery!: (value: unknown) => void
 	const gate = new Promise((resolve) => { resolveQuery = resolve })
 	let released = 0
+	let releasedSig!: () => void
+	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
 	let destroyed = 0
 	const fakeClient = Object.assign(new EventEmitter(), {
-		release: (): void => { released += 1 },
+		release: (): void => { released += 1; releasedSig() },
 		query: (): unknown => gate,
 		connection: { stream: { destroy(): void { destroyed += 1 } } },
 	})
@@ -578,6 +616,12 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	abort.abort(new Error('timeout'))
 	resolveQuery({ fields: [], rows: [], rowCount: null, command: 'SELECT' })
 	await run
+
+	// run settling does not prove the background cleanup (drop + release + listener
+	// rewiring) finished: wait for release() and give it one real turn, so the late error
+	// is emitted against the dropped client's no-op listener, not the active query's.
+	await boundedReal(releasedP, 'the dropped client to be released')
+	await new Promise<void>((resolve) => realSetTimeout(resolve, 0))
 
 	assert.equal(destroyed, 1)
 	assert.equal(released, 1)
@@ -622,4 +666,121 @@ test('pg: a multi-statement tx exec keeps only the first set with columns', asyn
 	})
 
 	assert.equal(r.ok, true)
+})
+
+// Duplicate aliases in the result must be rejected up front, not silently collapsed by
+// pg's object mode. Two streaming shapes exercise the two check sites (first 'row' and
+// the 'end' metadata), and the tx path proves a swallowed validation error still blocks
+// COMMIT.
+test('pg: execStream rejects duplicate aliases from the end metadata of an empty result', async (t) => {
+	let stream: Query | undefined
+	let releasedHealthy = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release: (err?: boolean | Error): void => { if (!err) releasedHealthy += 1 },
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) { stream = arg; return arg }
+			return Promise.resolve({ rows: [], rowCount: null, command: 'SELECT' })
+		},
+		connection: { stream: { destroy(): void {} } },
+		getTransactionStatus: (): 'I' => 'I',
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const events: { kind: string; error?: { kind?: string; code?: string } }[] = []
+	const run = adapter.execStream('SELECT :p AS x, :q AS x', [{ name: 'p', value: 1 }, { name: 'q', value: 2 }], (e) => events.push(e))
+
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.ok(stream, 'a parameterized query must take the stream path')
+
+	// A zero-row result never fires 'row', so the duplicate check must run on the 'end'
+	// metadata too (`SELECT 1 AS x, 2 AS x WHERE false`).
+	stream!.emit('end', { fields: [{ name: 'x' }, { name: 'x' }], rowCount: 0, command: 'SELECT' })
+	await run
+
+	assert.deepEqual(events.map((e) => e.kind), ['finish'], 'no schema or rows: exactly one finish')
+	assert.equal(events[0]!.error?.kind, 'query', 'the finish reports a query error')
+	assert.equal(events[0]!.error?.code, 'DUPLICATE_COLUMN', 'the synthetic duplicate-column code is reported')
+	assert.equal(releasedHealthy, 1, 'the healthy client is still returned to the pool (the connection is fine)')
+})
+
+test('pg: execStream rejects duplicate aliases in the first row and drops the active query', async (t) => {
+	let stream: Query | undefined
+	let destroyed = 0
+	let releasedHealthy = 0
+	let releasedDrop = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release: (err?: boolean | Error): void => { if (err) releasedDrop += 1; else releasedHealthy += 1 },
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) { stream = arg; return arg }
+			return Promise.resolve({ rows: [], rowCount: null, command: 'SELECT' })
+		},
+		connection: { stream: { destroy(): void { destroyed += 1 } } },
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const events: { kind: string; error?: { kind?: string; code?: string } }[] = []
+	const run = adapter.execStream('SELECT :p AS x, :q AS x', [{ name: 'p', value: 1 }, { name: 'q', value: 2 }], (e) => events.push(e))
+
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.ok(stream, 'a parameterized query must take the stream path')
+
+	// The first row's metadata carries duplicate aliases: reject before any schema/row is
+	// delivered, cancel the still-streaming query, and drop the client so the next
+	// borrower never queues behind it.
+	stream!.emit('row', { x: 1 }, { fields: [{ name: 'x' }, { name: 'x' }] })
+	await run
+
+	assert.deepEqual(events.map((e) => e.kind), ['finish'], 'no schema or rows: exactly one finish')
+	assert.equal(events[0]!.error?.kind, 'query', 'the finish reports a query error')
+	assert.equal(events[0]!.error?.code, 'DUPLICATE_COLUMN', 'the synthetic duplicate-column code is reported')
+	assert.equal(destroyed, 1, 'the still-streaming query is cancelled (socket destroyed)')
+	assert.equal(releasedDrop, 1, 'the client is dropped, not returned to the pool healthy')
+	assert.equal(releasedHealthy, 0, 'the client must not be returned as healthy')
+})
+
+test('pg: a swallowed duplicate-alias error from exec() still blocks COMMIT', async (t) => {
+	let commitCount = 0
+	let rollbackCount = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitCount += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') { rollbackCount += 1; return { rows: [], rowCount: null, command: 'ROLLBACK' } }
+			// The INSERT..RETURNING succeeds on the server, but its result carries two
+			// same-named columns: the success handler must reject it before it is returned.
+			return { rows: [{ x: 1 }], fields: [{ name: 'x' }, { name: 'x' }], rowCount: 1, command: 'INSERT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let caughtCode: string | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		try {
+			await exec('INSERT INTO t (a, b) VALUES (1, 2) RETURNING a AS x, b AS x', [])
+		} catch (err) {
+			caughtCode = (err as { code?: string }).code
+		}
+		return undefined
+	})
+
+	assert.equal(caughtCode, 'DUPLICATE_COLUMN', 'the callback saw the duplicate-column rejection')
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query', 'the transaction reports the query error')
+		assert.equal(r.error.code, 'DUPLICATE_COLUMN', 'the duplicate-column code survives the rollback path')
+	}
+	assert.equal(commitCount, 0, 'a swallowed validation error must still block COMMIT')
+	assert.equal(rollbackCount, 1, 'the transaction rolls back instead of committing')
 })

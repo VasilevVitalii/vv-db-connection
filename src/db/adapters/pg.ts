@@ -3,7 +3,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TD
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, awaitWithSignal, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, awaitWithSignal, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
 
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
 // scalar and array types to their canonical names so `kind` is readable instead of a
@@ -92,6 +92,34 @@ function isSingleStatement(sql: string): boolean {
 	return !parts.join('').replace(/[\s;]+$/, '').includes(';')
 }
 
+// A transaction-control statement (COMMIT, ROLLBACK, BEGIN, END, START TRANSACTION, ...)
+// that would end or replace the transaction execTxDynamic manages. Matched on the leading
+// keyword of each top-level statement, in code only - strings, quoted identifiers,
+// dollar-quotes and comments are atoms, so a keyword inside them is never a hit. Returns
+// the offending keyword (upper-cased) or undefined when every statement is safe.
+const TX_CONTROL_KEYWORD = /^(?:COMMIT|ROLLBACK|END|ABORT|BEGIN|START\s+TRANSACTION|PREPARE\s+TRANSACTION)\b/i
+function txControlStatement(sql: string): string | undefined {
+	const { masked } = maskPgBlockComments(sql)
+	PG_ATOM_SCAN.lastIndex = 0
+	const code: string[] = []
+	let pos = 0
+	let m: RegExpExecArray | null
+	while ((m = PG_ATOM_SCAN.exec(masked)) !== null) {
+		code.push(masked.slice(pos, m.index))
+		pos = m.index + m[0].length
+	}
+	code.push(masked.slice(pos))
+	for (const rawStmt of code.join('').split(';')) {
+		const stmt = rawStmt.replace(/^\s+/, '')
+		const m2 = TX_CONTROL_KEYWORD.exec(stmt)
+		if (m2 === null) continue
+		// ROLLBACK TO SAVEPOINT keeps the transaction open - not a control statement.
+		if (/^ROLLBACK\s+TO\b/i.test(stmt)) continue
+		return m2[1]!.toUpperCase()
+	}
+	return undefined
+}
+
 // Converts :name placeholders to $1, $2, ... and collects values.
 // Same :name used multiple times maps to the same $N. A colon inside a string literal, a
 // quoted identifier or a comment is left as it is.
@@ -158,6 +186,22 @@ const rejected = (err: TDbError): Promise<never> => {
 function dropClient(client: PoolClient): void {
 	client.on('error', () => {})
 	client.release(true)
+}
+
+// A ROLLBACK issued only to clear a leftover transaction before returning a client to the
+// pool should be a single quick round-trip; a server that has stopped answering must not
+// hold the release forever behind a graceful ROLLBACK that never completes. Resolves true
+// when the ROLLBACK settled in time, false on timeout, and rejects when the driver rejected
+// the ROLLBACK (the call site drops the client on either false or rejection).
+const PG_ROLLBACK_TIMEOUT_MS = 15_000
+async function rollbackBounded(client: PoolClient): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const fallback = new Promise<boolean>((res) => { timer = setTimeout(() => res(false), PG_ROLLBACK_TIMEOUT_MS) })
+	try {
+		return await Promise.race([client.query('ROLLBACK').then(() => true), fallback])
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
 }
 
 export class PgAdapter implements IDbAdapterInternal {
@@ -425,6 +469,24 @@ export class PgAdapter implements IDbAdapterInternal {
 		} finally {
 			// Idempotent safety net for any throw between the paths above and here.
 			disposeAbort?.()
+			// Decide the release mode first, while the 'error' listener is still attached:
+			// a connection-level error during the rollback below must still be captured by
+			// onError (the listener is removed only right before the final release/drop).
+			let releaseGracefully = true
+			if (broken || done || dropped) {
+				releaseGracefully = false
+			} else {
+				// execStream sends the caller's SQL verbatim, so a batch like `BEGIN; <stmt that
+				// errors>` can leave the session in a failed (or open) transaction. ReadyForQuery
+				// reports the transaction status: only an idle session may return to the pool. An
+				// open/failed/unknown one gets a bounded ROLLBACK, and a stuck or rejected rollback
+				// drops the client - the next borrower would otherwise hit 25P02 on a poisoned
+				// session left behind by the previous query.
+				const status = client.getTransactionStatus()
+				if (status !== 'I') {
+					releaseGracefully = await rollbackBounded(client).catch(() => false)
+				}
+			}
 			// Remove the error listener before handing the client back: the pool reuses the
 			// same PoolClient, so an un-removed listener accumulates one per query and trips
 			// MaxListeners (and each stale closure would keep a dead `broken` alive).
@@ -434,8 +496,8 @@ export class PgAdapter implements IDbAdapterInternal {
 			// client healthy and is released back normally. A dropped client keeps a no-op
 			// 'error' listener (dropClient): the torn-down socket emits 'error' later, and
 			// an 'error' on a released, listener-less client would throw.
-			if (broken || done || dropped) dropClient(client)
-			else client.release(false)
+			if (releaseGracefully) client.release(false)
+			else dropClient(client)
 		}
 	}
 
@@ -564,6 +626,20 @@ export class PgAdapter implements IDbAdapterInternal {
 						if (firstExecError === undefined) firstExecError = e
 						return rejected(e)
 					}
+					// Forbid statements that end or replace the managed transaction (COMMIT,
+					// ROLLBACK, BEGIN, END, START TRANSACTION, ...): a callback running its own
+					// COMMIT and then throwing would make the adapter's later ROLLBACK a no-op
+					// while the change was already applied - the reported callback error would no
+					// longer match what the server did. Block before send (checking the response
+					// command tag is too late), on the rewritten text so a keyword inside a string,
+					// quoted identifier, dollar-quote or comment is never a hit. Recorded in
+					// firstExecError so a callback that swallows the rejection still cannot commit.
+					const offending = txControlStatement(q.text)
+					if (offending !== undefined) {
+						const e = toDbError(new Error(`pg: exec() received a transaction-control statement (${offending}) that would end or replace the managed transaction; COMMIT/ROLLBACK/BEGIN/END and START TRANSACTION are owned by the adapter - run them outside the transaction callback`), 'tx')
+						if (firstExecError === undefined) firstExecError = e
+						return rejected(e)
+					}
 					const p = client.query({ text: q.text, values: q.values }).then(
 						(res) => {
 							// A parameterless multi-statement query runs the simple protocol,
@@ -672,6 +748,14 @@ export class PgAdapter implements IDbAdapterInternal {
 					await rollback()
 					return { ok: false, error: firstExecError }
 				}
+				// Whether COMMIT has actually been handed to the driver. The local abort
+				// classification below must distinguish "aborted before COMMIT was sent"
+				// (guaranteed not committed -> ABORTED) from "aborted after it was sent"
+				// (the server may already have applied it -> COMMIT_ABORTED), even though
+				// withTxTimeout's own commitPhase normally settles first and shadows this
+				// catch. Keeping the classification correct here makes the two racing paths
+				// agree instead of one of them downgrading to a plain abort.
+				let commitSent = false
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
@@ -683,6 +767,7 @@ export class PgAdapter implements IDbAdapterInternal {
 					// server may already have committed, so a plain timeout would make a
 					// retry double-apply. The external abort still applies.
 					armCommitDeadline()
+					commitSent = true
 					const commit = await client.query('COMMIT')
 					// pg answers COMMIT with the ROLLBACK tag when the transaction is already
 					// in a failed state (an earlier statement errored but the callback swallowed
@@ -691,7 +776,31 @@ export class PgAdapter implements IDbAdapterInternal {
 						return { ok: false, error: { message: 'pg: COMMIT was answered with ROLLBACK - the transaction was in a failed state and nothing was applied', kind: 'tx', code: 'COMMIT_ROLLED_BACK' } }
 					}
 				} catch (err) {
-					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					if (signal.aborted) {
+						// Aborted while (or right after) the COMMIT was in flight: the server may
+						// already have committed, so this is an ambiguous outcome, not a plain
+						// abort that a retry can safely re-run. Drop the client (the teardown has
+						// usually already done so) and report COMMIT_ABORTED.
+						if (commitSent) {
+							broken = true
+							return { ok: false, error: commitAbortedError(signal.reason) }
+						}
+						return { ok: false, error: abortError(signal.reason) }
+					}
+					// A COMMIT answered with an ERROR usually means the server evaluated it and
+					// refused (e.g. a deferred constraint violation) - nothing was applied, so roll
+					// back and surface the server's own error. But two SQLSTATEs mean the server
+					// could NOT confirm the outcome (08007 transaction_resolution_unknown, 40003
+					// statement_completion_unknown): the transaction may or may not have been
+					// committed - exactly the ambiguous case. Report COMMIT_ABORTED and drop the
+					// client instead of rolling back, since a ROLLBACK cannot clarify the outcome
+					// and only delays the error.
+					const sqlstate = (err as { code?: unknown }).code
+					if (typeof sqlstate === 'string' && (sqlstate === '08007' || sqlstate === '40003')) {
+						broken = true
+						const msg = err instanceof Error ? err.message : String(err)
+						return { ok: false, error: { message: `pg: COMMIT outcome unknown (${sqlstate}); the server could not confirm whether the transaction was committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
+					}
 					// 'severity' alone does not prove the server refused COMMIT: a FATAL/PANIC
 					// (the session was terminated before the ack arrived) also carries a severity, and
 					// its COMMIT outcome is just as ambiguous as a lost socket. Only an ERROR severity

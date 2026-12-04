@@ -20,6 +20,7 @@ const conn: TConnMssql = {
 class FakeRequest {
 	stream = false
 	private handlers = new Map<string, (...args: any[]) => void>()
+	private thrown: Error[] = []
 	constructor(private readonly onCancel?: () => void) {}
 	input(_name: string, _value: unknown): void {}
 	on(event: string, cb: (...args: any[]) => void): void { this.handlers.set(event, cb) }
@@ -27,18 +28,39 @@ class FakeRequest {
 	query(_q: string): void {
 		// Emit a row and then finish synchronously, exactly as tedious does inside its
 		// own event handlers.
-		this.handlers.get('row')?.({ id: 1 })
-		this.handlers.get('done')?.()
+		const rowHandler = this.handlers.get('row')
+		if (rowHandler) {
+			try {
+				rowHandler({ id: 1 })
+			} catch (err) {
+				this.thrown.push(err as Error)
+			}
+		}
+		const doneHandler = this.handlers.get('done')
+		if (doneHandler) {
+			try {
+				doneHandler()
+			} catch (err) {
+				this.thrown.push(err as Error)
+			}
+		}
+	}
+	
+	// Expose the thrown errors for testing
+	getThrown(): Error[] {
+		return this.thrown
 	}
 }
 
 test('a throw from the row callback becomes a finish error, not an uncaughtException', async (t) => {
 	let canceled = 0
+	let fakeRequest!: FakeRequest
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		return new FakeRequest(() => { canceled += 1 }) as unknown as sql.Request
+		fakeRequest = new FakeRequest(() => { canceled += 1 })
+		return fakeRequest as unknown as sql.Request
 	})
 
 	const db = new DbConnection(conn)
@@ -53,6 +75,11 @@ test('a throw from the row callback becomes a finish error, not an uncaughtExcep
 	assert.equal(finishes[0]?.error?.message, 'consumer boom')
 	assert.equal(finishes[0]?.error?.kind, 'query')
 	assert.equal(canceled, 1, 'the abort must cancel the in-flight request')
+
+	// The consumer's throw must be contained before it reaches the driver's event
+	// handler: the fake request records any exception thrown out of a handler, and none
+	// may have escaped.
+	assert.equal(fakeRequest.getThrown().length, 0, 'no exception may escape a request handler into the driver')
 })
 
 test('a throw from the finish callback itself is dropped, not re-thrown', async (t) => {

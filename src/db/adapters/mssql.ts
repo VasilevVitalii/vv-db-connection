@@ -13,6 +13,11 @@ import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, await
 // 'done'. When a deadline is set it overrides this value — see the exec closure.
 const MSSQL_TX_DONE_WATCHDOG_FALLBACK_MS = 15_000
 
+// Upper bound for a rollback on the transaction's own connection: rollback should be a
+// single quick round-trip, so a server that has stopped answering must not hold the
+// transaction (and its caller) forever behind a graceful ROLLBACK that never completes.
+const MSSQL_ROLLBACK_TIMEOUT_MS = 15_000
+
 // Server error numbers that unambiguously mean SQL Server refused the COMMIT: it evaluated
 // the COMMIT and answered "no", so nothing was applied and a rollback is safe. A positive
 // `number` NOT in this set does not prove the COMMIT itself was refused — a session kill or
@@ -406,7 +411,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// query() can throw synchronously (not just return a rejecting promise); the
 				// catch chain above would miss that, skipping settle() and leaving the abort
 				// listener dangling with no finish.
-				settle(toDbError(err, 'query'))
+				try {
+					callback({ kind: 'finish', error: toDbError(err, 'query') })
+				} catch {
+					// If the finish callback itself throws, we must not let it escape
+				}
+				resolve()
 			}
 		})
 	}
@@ -424,6 +434,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// catches below must also be skipped (they would run on a dead socket and — with no
 			// deadline to bound them — hang).
 			let tornDown: TDbError | undefined
+			// Resolved the moment the watchdog forces the teardown, so the callback can be raced
+			// against it: a callback that swallows an exec() rejection and then waits on its own
+			// signal (or any other never-settling promise) must not hang the transaction forever
+			// after the socket is already gone.
+			let onTornDown!: (error: TDbError) => void
+			const tornDownPromise = new Promise<TDbError>((resolve) => { onTornDown = resolve })
 			// True once the commit is acknowledged and the pool's release has been handed to
 			// the background (see the success path below); the finally must not close() it a
 			// second time. Declared OUTSIDE the try so it is in scope in the finally.
@@ -470,6 +486,27 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				forceReleaseTx()
 				void pool.close().catch(() => {})
 			}
+			// Bounds a rollback on the transaction's own connection: a graceful ROLLBACK against a
+			// stalled server would hang forever. Races it against a timer; a refusal or timeout
+			// force-releases (teardown) so the finally skips pool.close() on the never-released
+			// connection, and the caller still gets the original transaction error.
+			const boundedRollback = async (rollback: () => Promise<void>): Promise<void> => {
+				if (signal.aborted || tornDown) return
+				let timer: ReturnType<typeof setTimeout> | undefined
+				try {
+					await Promise.race([
+						rollback(),
+						new Promise<never>((_, reject) => {
+							timer = setTimeout(() => reject(new Error(`mssql: rollback did not finish within ${MSSQL_ROLLBACK_TIMEOUT_MS}ms`)), MSSQL_ROLLBACK_TIMEOUT_MS)
+							timer.unref?.()
+						}),
+					])
+					if (timer !== undefined) clearTimeout(timer)
+				} catch {
+					tornDown = toDbError(new Error('mssql: forced release after rollback refused or hung on a busy connection'), 'tx')
+					teardown()
+				}
+			}
 			// A caller that aborted while connect() was in flight fired the event before this
 			// listener could be registered; adding it now would pin it to an already-aborted
 			// signal forever ({ once: true } never fires). Check first and short-circuit.
@@ -477,7 +514,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				teardown()
 				return { ok: false, error: abortError(signal.reason) }
 			}
-			signal.addEventListener('abort', teardown, { once: true })
+			const disposeTeardown = addAbortListener(signal, teardown)
 			try {
 				tx = new sql.Transaction(pool)
 				await tx.begin()
@@ -500,13 +537,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// busy or dead connection), force the release so the finally skips
 				// pool.close() and the caller still gets the original transaction error
 				// instead of hanging on the close.
-				const rollbackSafe = async (): Promise<void> => {
-					if (signal.aborted || tornDown) return
-					try { await transaction.rollback() } catch {
-						tornDown = toDbError(new Error('mssql: forced release after rollback refused on a busy connection'), 'tx')
-						teardown()
-					}
-				}
+				const rollbackSafe = async (): Promise<void> => boundedRollback(() => transaction.rollback())
 				let closed = false
 				// Every exec() promise is tracked so a fire-and-forget call (exec() without
 				// awaiting) is detected at COMMIT time and fails the transaction instead of
@@ -601,11 +632,11 @@ export class MssqlAdapter implements IDbAdapterInternal {
 							if (watchdog !== undefined) { clearTimeout(watchdog); watchdog = undefined }
 							reject(abortError(signal.reason))
 						}
-						signal.addEventListener('abort', onAbort, { once: true })
+						const disposeOnAbort = addAbortListener(signal, onAbort)
 						const settleDone = (): void => {
 							if (settled) return
 							settled = true
-							signal.removeEventListener('abort', onAbort)
+							disposeOnAbort()
 							if (watchdog !== undefined) { clearTimeout(watchdog); watchdog = undefined }
 							if (dupError) reject(toDbError(dupError, 'query'))
 							else if (error.err) reject(toDbError(error.err, 'query'))
@@ -634,8 +665,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 								watchdog = undefined
 								if (settled) return
 								settled = true
-								signal.removeEventListener('abort', onAbort)
+								disposeOnAbort()
 								tornDown = toDbError(error.err ?? new Error(`mssql: no activity from the driver within ${windowMs}ms`), 'query')
+								onTornDown(tornDown)
 								teardown()
 								reject(tornDown)
 							}, windowMs)
@@ -688,9 +720,21 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// "assigned before every fall-through" assertion, not a suppressed init bug.
 				let result!: T
 				try {
-					result = await cb(trackedExec, signal)
+					// Race the callback against the forced teardown: a callback that swallows an
+					// exec() rejection and then waits on its own signal (or any never-settling promise)
+					// must not hang the transaction after the watchdog already tore the socket down.
+					// Promise.race keeps a rejection handler on the loser, so a late callback rejection
+					// is still observed (no unhandledRejection).
+					result = await Promise.race([
+						Promise.resolve().then(() => cb(trackedExec, signal)),
+						tornDownPromise.then((error: TDbError): never => { throw error }),
+					])
 				} catch (err) {
 					closed = true
+					// The watchdog forced the teardown while cb was still running: surface that error
+					// instead of the callback's own (this return skips the COMMIT below; a late callback
+					// exec() observes tornDown and rejects).
+					if (tornDown) return { ok: false, error: tornDown }
 					if (!signal.aborted && !tornDown) {
 						// A callback throw while exec()s are still streaming: rollback() would
 						// race the active requests and reject, and pool.close() in the finally
@@ -771,7 +815,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// COMMIT acknowledged: deliver success now and release the pool in the
 				// background so a hang in pool.close() can neither report COMMIT_TIMEOUT nor
 				// block the caller's result.
-				signal.removeEventListener('abort', teardown)
+				disposeTeardown()
 				released = true
 				void pool.close().catch(() => {})
 				return { ok: true, result }
@@ -779,10 +823,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// begin() failing is the only thing that reaches here now. If the abort fired
 				// mid-acquire and begin() rejected on the torn-down socket, the abort wins.
 				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-				if (tx) { try { await tx.rollback() } catch {} }
+				if (tx) { await boundedRollback(tx.rollback.bind(tx)) }
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
-				signal.removeEventListener('abort', teardown)
+				disposeTeardown()
 				// teardown() (abort or watchdog) already handed pool.close() to the background;
 				// do not close a second time, and do not wait for a graceful close that may never
 				// finish on a connection the driver never releases (the watchdog path has no

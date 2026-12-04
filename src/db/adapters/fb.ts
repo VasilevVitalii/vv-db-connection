@@ -454,7 +454,7 @@ export class FbAdapter implements IDbAdapterInternal {
 		})
 	}
 
-	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal): Promise<void> {
+	async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, signal?: AbortSignal, onCommitting?: () => void): Promise<void> {
 		let sql: string
 		let values: unknown[]
 		try {
@@ -516,7 +516,7 @@ export class FbAdapter implements IDbAdapterInternal {
 						void this._execStream(attached, sql, values, signal, (event) => {
 							if (done) return
 							callback(event)
-						}, () => { committing = true }).then(
+						}, () => { committing = true; onCommitting?.() }).then(
 							() => { dropConnection(attached); finish() },
 							(err) => { dropConnection(attached); finish(err) },
 						)
@@ -805,13 +805,11 @@ export class FbAdapter implements IDbAdapterInternal {
 					// Connection loss wins over whatever the callback did: a callback that rejects
 					// in response to the abort must not surface its own error as the outcome.
 					if (connLost) return { ok: false, error: connLost }
-					// connLost already dropped the socket: rollback would hang on the dead
-					// socket (the driver never answers it), the same class as mssql tornDown.
-					// A callback throw while an exec() is still running cannot be rolled back
-					// either: the ROLLBACK would queue behind the running statement and hang
-					// on a server that never finishes it. Drop the connection (the finally
-					// does so) and preserve the callback's exception.
-					if (!signal.aborted && inFlightExecs.size === 0) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
+					// A rollback here (even with no statement in flight) waits unbounded for a
+					// server that may have stalled: the driver never answers a dead ROLLBACK and
+					// the finally below would never run. The transaction owns a dedicated
+					// connection, so drop the socket (the finally does so) and let the server
+					// roll back on disconnect, preserving the callback's exception.
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
@@ -836,7 +834,9 @@ export class FbAdapter implements IDbAdapterInternal {
 				// that never ran. The aborted case falls through to the signal check inside
 				// the try, so an abort always wins over this.
 				if (firstExecError !== undefined && !signal.aborted) {
-					try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {}
+					// Same hazard as the callback-throw path: a ROLLBACK here would wait
+					// unbounded for a stalled server; the finally drops the dedicated
+					// connection and the server rolls back on disconnect.
 					return { ok: false, error: firstExecError }
 				}
 				try {
@@ -869,10 +869,10 @@ export class FbAdapter implements IDbAdapterInternal {
 				}
 				return { ok: true, result }
 			} catch (err) {
-				// db.transaction() failing is the only thing that reaches here now.
-				if (tx && !signal.aborted) {
-					try { await new Promise<void>((resolve) => { tx!.rollback(() => resolve()) }) } catch {}
-				}
+				// db.transaction() failing is the only thing that reaches here now. If a
+				// transaction did start, do not wait for its ROLLBACK (same stalled-server
+				// hazard as above); the finally drops the connection and the server rolls
+				// back on disconnect.
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				unwatch()

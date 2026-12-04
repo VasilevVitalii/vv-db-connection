@@ -35,6 +35,7 @@ async function sslOf(t: TestContext, cfg: TConnPg): Promise<SslProbe> {
 		captured = (this as unknown as { options: { ssl: Ssl } }).options.ssl
 		const fakeClient = Object.assign(new EventEmitter(), {
 			release: (): void => {},
+			getTransactionStatus: (): 'I' => 'I',
 			query: (arg: unknown): unknown => {
 				if (arg instanceof Query) {
 					queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))

@@ -220,7 +220,11 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 
 	const adapter = new OraAdapter(oraConn())
 	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
-	await adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string }))
+	await withWatchdog(
+		adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string })),
+		2_000,
+		'the ResultSet read+commit did not settle in time',
+	)
 
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'row', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')

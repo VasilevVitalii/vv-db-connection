@@ -468,6 +468,8 @@ export const mssqlCatalog: CatalogAdapter = {
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
 				kind: type === 'P' || type === 'PC' ? 'procedure' : 'function',
+				// T-SQL не допускает перегрузку процедур/функций — сигнатура не нужна.
+				argTypes: null,
 			})
 		}
 		return { ok: true, result: out }

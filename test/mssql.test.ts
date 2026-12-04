@@ -291,8 +291,8 @@ test('mssql: a mixed SELECT; UPDATE batch keeps the DML result', async () => {
 		input(): void {}
 		query(): void {
 			setImmediate(() => {
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
 				this.emit('rowsaffected', 1) // SELECT: returned 1 row
 				this.emit('rowsaffected', 3) // UPDATE: affected 3
 				this.emit('done', { rowsAffected: [1, 3] })
@@ -318,8 +318,8 @@ test('mssql: a NOCOUNT-suppressed SELECT does not eat the following DML count', 
 		input(): void {}
 		query(): void {
 			setImmediate(() => {
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
 				// SELECT's rowsaffected suppressed by SET NOCOUNT ON — only the UPDATE emits one
 				this.emit('rowsaffected', 3)
 				this.emit('done', { rowsAffected: [3] })
@@ -349,8 +349,8 @@ test('mssql: a NOCOUNT SELECT whose row count equals the following DML resolves 
 		input(): void {}
 		query(): void {
 			setImmediate(() => {
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
 				// SET NOCOUNT ON suppressed the SELECT's rowsaffected; the UPDATE affects
 				// exactly one row, the same count the SELECT returned.
 				this.emit('rowsaffected', 1)
@@ -377,8 +377,8 @@ test('mssql: a lone SELECT emits no DML result', async () => {
 		input(): void {}
 		query(): void {
 			setImmediate(() => {
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
 				this.emit('rowsaffected', 1) // SELECT: returned 1 row
 				this.emit('done', { rowsAffected: [1] })
 			})
@@ -404,9 +404,9 @@ test('mssql: UPDATE; SELECT with equal counts keeps both results in order', asyn
 		query(): void {
 			setImmediate(() => {
 				this.emit('rowsaffected', 2) // UPDATE: affected 2, no recordset
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
-				this.emit('row', { v: 2 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
+				this.emit('row', [2])
 				this.emit('rowsaffected', 2) // SELECT: returned 2 rows
 				this.emit('done', { rowsAffected: [2, 2] })
 			})
@@ -431,12 +431,12 @@ test('mssql: SELECT; UPDATE; SELECT keeps the DML result in statement order', as
 		input(): void {}
 		query(): void {
 			setImmediate(() => {
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 1 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
 				this.emit('rowsaffected', 1) // SELECT 1
 				this.emit('rowsaffected', 2) // UPDATE
-				this.emit('recordset', { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } })
-				this.emit('row', { v: 9 })
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [9])
 				this.emit('rowsaffected', 1) // SELECT 2
 				this.emit('done', { rowsAffected: [1, 2, 1] })
 			})
@@ -537,9 +537,21 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 	let enteredConnect!: () => void
 	const connectEntered = new Promise<void>((resolve) => { enteredConnect = resolve })
 	let connected = 0
+	let requests = 0
+	let resolveConnectDone!: () => void
+	const connectDone = new Promise<void>((resolve) => { resolveConnectDone = resolve })
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = {
-		connect: async () => { connected += 1; enteredConnect(); await gate; return { request: () => ({}) } },
+		connect: async () => {
+			connected += 1
+			enteredConnect()
+			await gate
+			try {
+				return { request: () => { requests += 1; return {} } }
+			} finally {
+				resolveConnectDone()
+			}
+		},
 	}
 	const controller = new AbortController()
 	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
@@ -567,8 +579,18 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 		assert.equal(events[0]!.kind, 'finish')
 		assert.equal(events[0]!.error?.kind, 'aborted')
 		assert.equal(events[0]!.error?.message, 'cancelled')
+		assert.equal(requests, 0, 'no request() may be issued before the abort settles')
+
+		// Now open the barrier so the still-blocked connect() resolves and its result is
+		// processed. The aborted run must swallow the late connection: no request() call
+		// and no second finish may appear once the late pool value lands.
+		releaseConnect()
+		await within(connectDone, 5_000, 'the late connect() to settle')
+		await new Promise<void>((resolve) => setImmediate(resolve))
+		assert.equal(requests, 0, 'the late connect() result must not issue a request()')
+		assert.equal(events.length, 1, 'no second finish after the late connect() settles')
 	} finally {
-		releaseConnect() // unblock the connect so nothing dangles, even on assertion failure
+		releaseConnect() // idempotent: unblocks the connect if an assertion failed before this point
 	}
 })
 
@@ -580,7 +602,9 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 // drops back to 0) and a plain query still works afterwards.
 test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { skip }, async (t) => {
 	const adapter = new MssqlAdapter(conn as TConnMssql)
-	t.after(async () => { await adapter.close() })
+	// Bound the close too: a round that never tore its connection down (a stream hung
+	// before the first row) would otherwise leave close() waiting on the busy slot.
+	t.after(async () => { await within(adapter.close(), 15_000, 'adapter.close() after hard-closes') })
 
 	// Streams rows for a while, so aborting on the first 'row' is guaranteed to tear a
 	// borrowed connection down mid-flight: by then the request has borrowed a connection and
@@ -624,7 +648,14 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 		// Bound the stream itself, not just the borrowed() poll below: a stream that never
 		// settles must fail the round instead of hanging the suite. The same helper bounds
 		// the final query, and clears its timer in finally.
-		await within(run, 30_000, `round ${round}: execStream`)
+		try {
+			await within(run, 30_000, `round ${round}: execStream`)
+		} catch (err) {
+			// A stream that hung before the first row never fired its own abort; cancel it
+			// so the borrowed connection is torn down and close() does not wait on it.
+			controller.abort()
+			throw err
+		}
 
 		// The first row must actually have triggered the abort (not just a slot that
 		// happened to be free), and the stream must end with exactly one aborted finish.

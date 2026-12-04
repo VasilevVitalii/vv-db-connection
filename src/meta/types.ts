@@ -86,6 +86,14 @@ export interface RoutineRef {
 	schema: string | null
 	name: string
 	kind: 'procedure' | 'function'
+	/**
+	 * Типы входных аргументов в порядке объявления (сигнатура). Различает перегрузки
+	 * одного имени там, где они возможны (PostgreSQL: `public.f(integer)` и
+	 * `public.f(text)` — разные объекты каталога). `null` — когда СУБД не различает
+	 * перегрузки по сигнатуре (Oracle standalone / mssql / firebird), тогда
+	 * (schema, name, kind) уже однозначно идентифицирует рутину.
+	 */
+	argTypes: string[] | null
 }
 
 export interface TriggerInfo {

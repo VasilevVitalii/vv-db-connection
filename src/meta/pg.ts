@@ -256,7 +256,15 @@ export const pgCatalog: CatalogAdapter = {
 			filters.push('(c1.relname = :table OR c2.relname = :table)')
 			params.push(p('table', o.table))
 		}
-		const fkWhere = `con.contype = 'f' AND NOT (con.conparentid <> 0 AND c2.relispartition)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
+		// A partitioned referencing table clones the FK onto each child partition
+		// (conparentid <> 0, same confrelid as the parent) - those clones are the real,
+		// enforced key on the child and must be KEPT. A partitioned referenced table adds
+		// per-partition "clone" constraints whose confrelid differs from the parent's: those
+		// are catalog implementation details, not distinct user FKs, and must be EXCLUDED.
+		// Distinguish by comparing confrelid with the parent constraint's confrelid;
+		// relispartition alone cannot, since a source-side copy may also point at a leaf
+		// partition and would then be wrongly dropped.
+		const fkWhere = `con.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.confrelid <> con.confrelid)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
 
 		const [meta, cols] = await Promise.all([
 			queryRows(
@@ -372,9 +380,11 @@ export const pgCatalog: CatalogAdapter = {
 				 FROM pg_constraint con
 				 JOIN pg_class t ON t.oid = con.conrelid
 				 JOIN pg_namespace n ON n.oid = t.relnamespace
+				 JOIN pg_index i ON i.indexrelid = con.conindid
 				 CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(col, ord)
 				 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.col
 				 WHERE t.relname = :table AND n.nspname = :schema AND con.contype IN ('p','u')
+				   AND u.ord <= i.indnkeyatts
 				 ORDER BY con.conname, u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -432,7 +442,8 @@ export const pgCatalog: CatalogAdapter = {
 		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
-			`SELECT n.nspname AS schema_name, p.proname AS name, p.prokind AS prokind
+			`SELECT n.nspname AS schema_name, p.proname AS name, p.prokind AS prokind,
+			        pg_get_function_identity_arguments(p.oid) AS arg_types
 			 FROM pg_proc p
 			 JOIN pg_namespace n ON n.oid = p.pronamespace
 			 WHERE 1=1 ${kindClause} ${schemaClause}`,
@@ -440,18 +451,19 @@ export const pgCatalog: CatalogAdapter = {
 			o,
 		)
 		if (!rows.ok) return rows
-		const seen = new Set<string>()
 		const out: RoutineRef[] = []
 		for (const r of rows.result) {
-			// Перегрузки одного имени неразличимы в RoutineRef (без сигнатуры) — по одной
-			// записи на (схема, имя, вид), чтобы дубликаты не плодились.
-			const key = gkey(S(r, 'schema_name'), String(r.name), String(r.prokind))
-			if (seen.has(key)) continue
-			seen.add(key)
+			// Перегрузки одного имени различимы по сигнатуре: identity-аргументы дают типы
+			// входных (IN/INOUT) параметров без OUT-only, в порядке объявления. Пустая
+			// строка — рутина без аргументов. Дубликаты не сливаются, т.к. сигнатуры
+			// перегрузок различны по построению.
+			const argTypesStr = S(r, 'arg_types')
+			const argTypes = argTypesStr == null ? null : argTypesStr === '' ? [] : argTypesStr.split(', ')
 			out.push({
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
 				kind: String(r.prokind) === 'p' ? 'procedure' : 'function',
+				argTypes,
 			})
 		}
 		return { ok: true, result: out }

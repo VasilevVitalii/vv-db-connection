@@ -1,13 +1,14 @@
 // A query/transaction parameter. The driver infers the SQL type from `value` unless
 // `type` forces a driver-native type name (mssql: 'DateTime2', 'NVarChar', ...; oracle:
 // 'NUMBER', 'VARCHAR2', 'DATE', 'CLOB', ...). Forcing it pins the exact bind type - e.g.
-// a Date would otherwise arrive as mssql DateTime (losing sub-second precision) and a
+// a Date would otherwise arrive as mssql DateTime (which rounds to ~3.33 ms ticks and so
+// loses millisecond precision) and a
 // long string as NVarChar. firebird and postgres infer from the JS value and ignore `type`.
 export type TDbParam =
 	// The default direction is 'in': value may be omitted (e.g. a bare NULL), and type is
 	// optional because the driver infers it from the value (mssql/oracle) or ignores it
 	// (firebird/postgres).
-	| { name: string; direction?: 'in'; value?: unknown; type?: string }
+	| { name: string; direction?: 'in'; value?: unknown; type?: string; maxSize?: never }
 	// A pure out parameter sends no input value; type is required so the driver has a type
 	// to allocate the output buffer with. value must be omitted (never on an OUT bind).
 	| { name: string; direction: 'out'; type: string; value?: never; maxSize?: number }
