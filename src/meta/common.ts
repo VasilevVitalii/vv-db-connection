@@ -23,13 +23,19 @@ export async function queryRows(
 	if (!r.ok) return r
 	return { ok: true, result: r.result[0]?.rows ?? [] }
 }
-/** Родное имя типа: обрезка пробелов, нижний регистр и срез только распознанного
- * модификатора длины/точности встроенного типа. */
+/** Встроенные типы, у которых суффикс (n)/(n,m)/(max) — модификатор длины/точности,
+ * а не часть имени типа. */
+const MSSQL_BUILTIN_WITH_MODIFIER = new Set([
+	'char', 'varchar', 'nchar', 'nvarchar', 'binary', 'varbinary',
+	'decimal', 'numeric', 'float', 'datetime2', 'datetimeoffset', 'time',
+])
+/** Родное имя типа: обрезка пробелов, нижний регистр. Модификатор длины/точности
+ * срезается только у встроенных типов; имя пользовательского alias-типа может само
+ * оканчиваться на числовой суффикс в скобках (Code(20)) и сохраняется целиком. */
 export function baseTypeName(raw: string): string {
-	// Срез только (n), (n,m) или (max): имя пользовательского alias-типа может само
-	// содержать скобки (например `Code(v2)`), и их нельзя терять как «модификатор».
-	// Финальный trim: `VARCHAR (20)` после среза модификатора оставляет пробел перед ним.
-	return raw.trim().toLowerCase().replace(/\(\s*(?:\d+(?:\s*,\s*\d+)?|max)\s*\)$/, '').trim()
+	const t = raw.trim().toLowerCase()
+	const base = t.replace(/\(\s*(?:\d+(?:\s*,\s*\d+)?|max)\s*\)$/, '').trim()
+	return MSSQL_BUILTIN_WITH_MODIFIER.has(base) ? base : t
 }
 
 /** Единая классификация типов. */
@@ -93,7 +99,7 @@ function oraCategory(t: string, scale?: number | null): TypeCategory {
 	if (['raw', 'blob', 'bfile', 'long raw'].includes(t)) return 'binary'
 	if (t === 'boolean') return 'boolean'
 	// Oracle DATE содержит время; INTERVAL описывает длительность, а не момент времени.
-	if (t === 'date' || t.startsWith('timestamp')) return 'timestamp'
+	if (t === 'date' || /^timestamp(?:\s*\(\d+\))?(?:\s+with(?:\s+local)?\s+time\s+zone)?$/.test(t)) return 'timestamp'
 	return 'other'
 }
 

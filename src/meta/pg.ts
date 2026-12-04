@@ -23,7 +23,7 @@ const N = (r: Record<string, unknown>, k: string): number | null => (r[k] == nul
 // разные объекты, чьи quoted identifiers содержат '.' или '|'.
 const gkey = (...parts: Array<string | null>): string => JSON.stringify(parts)
 
-const NON_SYSTEM = `(n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg[_]%')`
+const NON_SYSTEM = `(n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_'))`
 
 function refAction(code: string | null): ReferentialAction {
 	switch (code) {
@@ -114,6 +114,7 @@ export const pgCatalog: CatalogAdapter = {
 				`SELECT a.attnum AS position, a.attname AS name,
 				        CASE
 				          WHEN t.typcategory = 'A' THEN 'ARRAY'
+				          WHEN t.typnamespace <> 'pg_catalog'::regnamespace THEN 'USER-DEFINED'
 				          WHEN t.typtype IN ('d', 'e') OR t.typcategory = 'C' THEN 'USER-DEFINED'
 				          ELSE CASE t.typname
 				                 WHEN 'varchar' THEN 'character varying'
@@ -169,8 +170,8 @@ export const pgCatalog: CatalogAdapter = {
 				     WHERE bt.typtype = 'd'
 				   )
 				   SELECT b.oid, b.typname,
-				          COALESCE((SELECT m.typtypmod FROM bt m WHERE m.typtypmod <> -1 ORDER BY m.lvl LIMIT 1), -1) AS eff_typmod,
-				          (SELECT pg_get_expr(m.typdefaultbin, 0) FROM bt m WHERE m.typtype = 'd' AND m.typdefaultbin IS NOT NULL ORDER BY m.lvl LIMIT 1) AS dom_default
+				          CASE WHEN a.atttypmod <> -1 THEN a.atttypmod ELSE COALESCE((SELECT m.typtypmod FROM bt m WHERE m.typtypmod <> -1 ORDER BY m.lvl LIMIT 1), -1) END AS eff_typmod,
+				          (SELECT pg_get_expr(m.typdefaultbin, 0) FROM bt m WHERE m.lvl = 0 AND m.typtype = 'd' AND m.typdefaultbin IS NOT NULL) AS dom_default
 				   FROM bt b WHERE b.typtype <> 'd' LIMIT 1
 				 ) bt ON true
 				 WHERE c.relname = :table AND n.nspname = :schema AND a.attnum > 0 AND NOT a.attisdropped

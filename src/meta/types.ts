@@ -112,8 +112,10 @@ export interface SequenceRef {
  * владельцев (дефолтной схемы нет) и возвращает владельца, найденного в каталоге;
  * Firebird под `null` читает все объекты (схем нет) и возвращает `null`.
  *
- * Каждый метод возвращает TResult — ошибка не бросается, а приходит как
- * `{ ok: false, error: TDbError }`, консистентно с exec/version/ping.
+ * Каждый метод возвращает TResult — ошибка выполнения не бросается, а приходит как
+ * `{ ok: false, error: TDbError }`, консистентно с exec/version/ping. TResult покрывает
+ * только ошибки выполнения: неверные или отсутствующие обязательные аргументы бросают
+ * TypeError до отправки запроса.
  */
 export interface CatalogAdapter {
 	listSchemas(db: DbConnection, o: MetaOpts): Promise<TResult<string[], TDbError>>

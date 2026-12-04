@@ -50,6 +50,12 @@ function oraLength(dataType: string, cat: string, charLen: number | null, dataLe
 	return null
 }
 
+// Бинарное сравнение идентификатора, независимое от NLS_COMP/NLS_SORT сессии: под
+// LINGUISTIC/BINARY_CI оператор `=` сравнивает без учёта регистра, и «точный» поиск
+// слил бы FOO и "Foo". NLSSORT с явным BINARY даёт побайтовое сравнение; резервные
+// ветки (UPPER(x) = UPPER(:y)) остаются нечувствительными к регистру намеренно.
+const bin = (col: string, bind: string): string => `NLSSORT(${col}, 'NLS_SORT=BINARY') = NLSSORT(${bind}, 'NLS_SORT=BINARY')`
+
 // Resolves a schema+table (or table-only) request to exactly ONE catalog object: the
 // exact passed name components first, a case-insensitive fallback only when the exact
 // match is empty (quoted identifiers keep their case). The result is the resolved head
@@ -63,7 +69,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 		 FROM all_objects o
 		 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-		 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')
+		 WHERE (${bin('o.owner', ':schema')} OR :schema IS NULL) AND ${bin('o.object_name', ':table_name')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)
 		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE t.owner = o.owner AND t.table_name = o.object_name AND t.dropped = 'NO'))`,
 		[p('schema', o.schema ?? null), p('table_name', o.table)],
@@ -123,7 +129,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 async function resolveOraSchema(db: DbConnection, o: MetaOpts, schema: string): Promise<TResult<string | null, TDbError>> {
 	const exact = await queryRows(
 		db,
-		`SELECT username AS name FROM all_users WHERE username = :schema AND oracle_maintained = 'N'`,
+		`SELECT username AS name FROM all_users WHERE ${bin('username', ':schema')} AND oracle_maintained = 'N'`,
 		[p('schema', schema)],
 		o,
 	)
@@ -170,7 +176,7 @@ export const oraCatalog: CatalogAdapter = {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			schemaClause = 'AND t.owner = :schema'
+			schemaClause = `AND ${bin('t.owner', ':schema')}`
 			params.push(p('schema', owner.result))
 		}
 		const rows = await queryRows(
@@ -198,7 +204,7 @@ export const oraCatalog: CatalogAdapter = {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			schemaClause = 'AND v.owner = :schema'
+			schemaClause = `AND ${bin('v.owner', ':schema')}`
 			params.push(p('schema', owner.result))
 		}
 		const rows = await queryRows(
@@ -230,14 +236,14 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.column_name AS name,
-				        c.data_type AS data_type, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
+				        c.data_type AS data_type, c.data_type_owner AS data_type_owner, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
 				        c.nullable AS nullable, c.data_default AS default_value,
 				        cc.comments AS obj_comment
 				 FROM all_tab_columns c
 				 LEFT JOIN all_col_comments cc
 				   ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name
-				 WHERE c.owner = :schema AND c.table_name = :table_name
+				 WHERE ${bin('c.owner', ':schema')} AND ${bin('c.table_name', ':table_name')}
 				 ORDER BY c.column_id`,
 				[p('schema', owner), p('table_name', objectName)],
 				o,
@@ -247,7 +253,7 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT col.column_name AS name
 				 FROM all_constraints con
 				 JOIN all_cons_columns col ON col.owner = con.owner AND col.constraint_name = con.constraint_name
-				 WHERE con.owner = :schema AND con.table_name = :table_name AND con.constraint_type = 'P'
+				 WHERE ${bin('con.owner', ':schema')} AND ${bin('con.table_name', ':table_name')} AND con.constraint_type = 'P'
 				 ORDER BY col.position`,
 				[p('schema', owner), p('table_name', objectName)],
 				o,
@@ -261,7 +267,12 @@ export const oraCatalog: CatalogAdapter = {
 		const pkNames = pk.result.map((r) => S(r, 'name')!)
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
-			const dataType = (S(r, 'data_type') ?? '').toLowerCase()
+			const rawType = S(r, 'data_type') ?? ''
+			const typeOwner = S(r, 'data_type_owner')
+			// Пользовательский тип (DATA_TYPE_OWNER не NULL): сохраняем владельца и исходное
+			// написание, чтобы A."Money" и B."Money" не сливались в один "money". Встроенный
+			// тип — в нижнем регистре; классификация ниже опирается на этот нормализованный вид.
+			const dataType = typeOwner != null ? (typeOwner ? `${typeOwner}.${rawType}` : rawType) : rawType.toLowerCase()
 			const scale = N(r, 'num_scale')
 			const cat = typeCategory('ora', dataType, scale)
 			const charUsed = S(r, 'char_used')
@@ -307,14 +318,14 @@ export const oraCatalog: CatalogAdapter = {
 			const owner = S(obj.result, 'schema_name')!
 			const tableName = S(obj.result, 'object_name')!
 			filters.push(
-				'((con.owner = :owner AND con.table_name = :table_name) OR (rcon.owner = :owner AND rcon.table_name = :table_name))',
+				`((${bin('con.owner', ':owner')} AND ${bin('con.table_name', ':table_name')}) OR (${bin('rcon.owner', ':owner')} AND ${bin('rcon.table_name', ':table_name')}))`,
 			)
 			params.push(p('owner', owner), p('table_name', tableName))
 		} else if (o.schema !== undefined) {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			filters.push('(con.owner = :owner OR rcon.owner = :owner)')
+			filters.push(`(${bin('con.owner', ':owner')} OR ${bin('rcon.owner', ':owner')})`)
 			params.push(p('owner', owner.result))
 		}
 		const where = filters.length > 0 ? `AND ${filters.join(' AND ')}` : ''
@@ -323,11 +334,11 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT con.constraint_name AS name, con.owner AS schema_name, con.table_name AS table_name,
-				        rcon.owner AS referenced_schema, rcon.table_name AS referenced_table,
+				        con.r_owner AS referenced_schema, rcon.table_name AS referenced_table,
 				        con.delete_rule AS on_delete
 				 FROM all_constraints con
 				 JOIN all_users u ON u.username = con.owner AND u.oracle_maintained = 'N'
-				 JOIN all_constraints rcon ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
+				 LEFT JOIN all_constraints rcon ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
 				 WHERE con.constraint_type = 'R' ${where}`,
 				params,
 				o,
@@ -338,7 +349,7 @@ export const oraCatalog: CatalogAdapter = {
 				        cc.column_name AS column_name, rcc.column_name AS referenced_column
 				 FROM all_constraints con
 				 JOIN all_users u ON u.username = con.owner AND u.oracle_maintained = 'N'
-				 JOIN all_constraints rcon ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
+				 LEFT JOIN all_constraints rcon ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
 				 JOIN all_cons_columns cc ON cc.owner = con.owner AND cc.constraint_name = con.constraint_name
 				 JOIN all_cons_columns rcc
 				   ON rcc.owner = con.r_owner AND rcc.constraint_name = con.r_constraint_name AND rcc.position = cc.position
@@ -361,6 +372,21 @@ export const oraCatalog: CatalogAdapter = {
 			}
 			e.columns.push(S(r, 'column_name')!)
 			e.referencedColumns.push(S(r, 'referenced_column')!)
+		}
+
+		// FK с недоступным родительским ограничением (SELECT только на дочерней таблице)
+		// не отбрасываем молча: полная цель ссылки обязательна в результате, поэтому
+		// возвращаем явную ошибку неполных метаданных вместо частичной записи.
+		for (const r of meta.result) {
+			if (S(r, 'referenced_table') == null) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${S(r, 'schema_name')}.${S(r, 'name')} references a parent constraint in ${S(r, 'referenced_schema') ?? '?'} that is not visible (missing privileges on the referenced table)`,
+						kind: 'query',
+					},
+				}
+			}
 		}
 
 		const out: ForeignKey[] = []
@@ -400,7 +426,7 @@ export const oraCatalog: CatalogAdapter = {
 				 JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
 				 LEFT JOIN all_ind_expressions ie
 				   ON ie.index_owner = i.owner AND ie.index_name = i.index_name AND ie.column_position = ic.column_position
-				 WHERE i.table_owner = :owner AND i.table_name = :table_name
+				 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')}
 				 ORDER BY i.index_name, ic.column_position`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
@@ -408,7 +434,7 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.index_owner AS owner, c.index_name AS index_name FROM all_constraints c
-				 WHERE c.owner = :owner AND c.table_name = :table_name
+				 WHERE ${bin('c.owner', ':owner')} AND ${bin('c.table_name', ':table_name')}
 				   AND c.constraint_type = 'P' AND c.index_name IS NOT NULL`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
@@ -465,7 +491,7 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT con.owner AS owner, con.constraint_name AS name, con.constraint_type AS type, col.column_name AS column_name
 				 FROM all_constraints con
 				 JOIN all_cons_columns col ON col.owner = con.owner AND col.constraint_name = con.constraint_name
-				 WHERE con.owner = :owner AND con.table_name = :table_name AND con.constraint_type IN ('P','U')
+				 WHERE ${bin('con.owner', ':owner')} AND ${bin('con.table_name', ':table_name')} AND con.constraint_type IN ('P','U')
 				 ORDER BY con.owner, con.constraint_name, col.position`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
@@ -494,7 +520,7 @@ export const oraCatalog: CatalogAdapter = {
 				db,
 				`SELECT con.constraint_name AS name, con.search_condition AS expression
 				 FROM all_constraints con
-				 WHERE con.owner = :owner AND con.table_name = :table_name AND con.constraint_type = 'C'
+				 WHERE ${bin('con.owner', ':owner')} AND ${bin('con.table_name', ':table_name')} AND con.constraint_type = 'C'
 				 ORDER BY con.constraint_name`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
@@ -521,7 +547,7 @@ export const oraCatalog: CatalogAdapter = {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			schemaClause = 'AND o.owner = :schema'
+			schemaClause = `AND ${bin('o.owner', ':schema')}`
 			params.push(p('schema', owner.result))
 		}
 		const rows = await queryRows(
@@ -554,13 +580,13 @@ export const oraCatalog: CatalogAdapter = {
 		if (o.table !== undefined) {
 			const obj = await resolveOraObject(db, { signal: o.signal, schema: o.schema ?? null, table: o.table })
 			if (!obj.ok) return obj
-			filters.push('t.table_owner = :owner AND t.table_name = :table_name')
+			filters.push(`${bin('t.table_owner', ':owner')} AND ${bin('t.table_name', ':table_name')}`)
 			params.push(p('owner', S(obj.result, 'schema_name')!), p('table_name', S(obj.result, 'object_name')!))
 		} else if (o.schema !== undefined) {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			filters.push('t.owner = :owner')
+			filters.push(`${bin('t.owner', ':owner')}`)
 			params.push(p('owner', owner.result))
 		}
 		const where = filters.length > 0 ? `AND ${filters.join(' AND ')}` : ''
@@ -614,7 +640,7 @@ export const oraCatalog: CatalogAdapter = {
 			const owner = await resolveOraSchema(db, o, o.schema)
 			if (!owner.ok) return owner
 			if (owner.result === null) return { ok: true, result: [] }
-			schemaClause = 'AND s.sequence_owner = :schema'
+			schemaClause = `AND ${bin('s.sequence_owner', ':schema')}`
 			params.push(p('schema', owner.result))
 		}
 		const rows = await queryRows(

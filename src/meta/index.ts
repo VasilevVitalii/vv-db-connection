@@ -74,9 +74,10 @@ function getCatalog(kind: TDbKind): CatalogAdapter {
 	// Own-property check: a plain lookup like catalogs['constructor'] finds
 	// Object.prototype's member and would return it as if it were a catalog, so an unknown
 	// kind named after a prototype member threw a TypeError instead of answering TResult.
-	// String guard: property-key coercion of a bigint/object does not throw (bigint
-	// stringifies, an object becomes "[object Object]"); the thrower is JSON.stringify
-	// in unsupportedCatalog below. The guard keeps non-strings off both paths.
+	// String guard: property-key coercion is not side-effect-free — an object coerces via
+	// Symbol.toPrimitive/toString/valueOf (which may throw), a bigint stringifies, and a
+	// Symbol throws outright. The guard keeps non-strings off both paths; the separate
+	// thrower is JSON.stringify in unsupportedCatalog below.
 	const catalog = typeof kind === 'string' && Object.hasOwn(catalogs, kind)
 		? (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
 		: undefined
@@ -107,8 +108,10 @@ const bySchemaNameKind = <T extends { schema: string | null; name: string; kind:
 
 /**
  * Каталог метаданных, привязанный к одному DbConnection. Методы повторяют API каталога
- * из vv-db-mcp (без resolveName/nameContains/limit), возвращают TResult — ошибка не
- * бросается, а приходит как `{ ok: false, error: TDbError }`, консистентно с exec.
+ * из vv-db-mcp (без resolveName/nameContains/limit), возвращают TResult — ошибка
+ * выполнения каталога не бросается, а приходит как `{ ok: false, error: TDbError }`,
+ * консистентно с exec. TResult покрывает только ошибки выполнения: неверные или
+ * отсутствующие обязательные аргументы бросают TypeError до отправки запроса.
  */
 export class DbMeta {
 	private readonly _db: DbConnection

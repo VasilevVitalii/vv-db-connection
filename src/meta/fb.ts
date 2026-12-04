@@ -159,8 +159,8 @@ function fbDataType(fieldType: number | null, subType: number | null): string {
  * в DDL (BEFORE UPDATE OR INSERT ≠ BEFORE INSERT OR UPDATE), поэтому таблица не
  * покрывает все комбинации — декодируем по формуле.
  *
- * Экспортируется для unit-тестов: значения 11 (BEFORE INSERT OR UPDATE) и 17
- * (BEFORE UPDATE OR INSERT) различаются порядком событий, хотя состав совпадает.
+ * Экспортируется для unit-тестов: значения 11 (BEFORE UPDATE OR INSERT) и 17
+ * (BEFORE INSERT OR UPDATE) различаются порядком событий, хотя состав совпадает.
  */
 export function fbTrigger(type: number): { timing: 'before' | 'after'; events: Array<'insert' | 'update' | 'delete'> } {
 	const v = type + 1
@@ -184,6 +184,48 @@ function refAction(rule: string | null): ReferentialAction {
 	if (r === 'SET DEFAULT') return 'SET DEFAULT'
 	if (r === 'RESTRICT') return 'RESTRICT'
 	return 'NO ACTION'
+}
+
+// CHECK-ограничение хранится в RDB$TRIGGER_SOURCE как `CHECK (<predicate>)`. Отдаём
+// только предикат, сохраняя вложенные скобки, строковые литералы ('' — экранированная
+// кавычка) и комментарии (-- до конца строки, /* ... */).
+function checkPredicate(source: string): string {
+	const s = source.trim()
+	const m = /^check\s*\(/i.exec(s)
+	if (!m) return s
+	const open = m.index + m[0].length - 1
+	let i = open + 1
+	let depth = 1
+	while (i < s.length && depth > 0) {
+		const ch = s[i]!
+		if (ch === "'") {
+			i++
+			while (i < s.length) {
+				if (s[i] === "'") {
+					if (s[i + 1] === "'") { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if (ch === '-' && s[i + 1] === '-') {
+			while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++
+		} else if (ch === '/' && s[i + 1] === '*') {
+			i += 2
+			while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
+			i += 2
+		} else if (ch === '(') {
+			depth++
+			i++
+		} else if (ch === ')') {
+			depth--
+			i++
+		} else {
+			i++
+		}
+	}
+	if (depth !== 0) return s
+	return s.slice(open + 1, i - 1).trim()
 }
 
 export const fbCatalog: CatalogAdapter = {
@@ -570,7 +612,8 @@ export const fbCatalog: CatalogAdapter = {
 				const name = FSN(r, 'name')
 				if (name === null || seen.has(name)) continue
 				seen.add(name)
-				out.push({ name, type: 'check', columns: [], expression: FS(r, 'expression') })
+				const expression = FS(r, 'expression')
+				out.push({ name, type: 'check', columns: [], expression: expression === null ? null : checkPredicate(expression) })
 			}
 		}
 
@@ -597,7 +640,7 @@ export const fbCatalog: CatalogAdapter = {
 			const rows = await queryRows(
 				db,
 				`SELECT f.RDB$FUNCTION_NAME AS name FROM RDB$FUNCTIONS f
-				 WHERE f.RDB$PACKAGE_NAME IS NULL AND f.RDB$MODULE_NAME IS NULL
+				 WHERE f.RDB$PACKAGE_NAME IS NULL
 				   AND (f.RDB$SYSTEM_FLAG IS NULL OR f.RDB$SYSTEM_FLAG = 0)`,
 				[],
 				o,

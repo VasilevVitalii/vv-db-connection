@@ -55,7 +55,7 @@ function refAction(desc: string | null): ReferentialAction {
 function defaultExpression(def: string): string {
 	let i = 0
 	const n = def.length
-	const isWord = (ch: string | undefined): boolean => ch !== undefined && /[\w$#@]/.test(ch)
+	const isWord = (ch: string | undefined): boolean => ch !== undefined && /[\p{L}\p{N}_$#@]/u.test(ch)
 	while (i < n) {
 		const ch = def[i]!
 		if (ch === "'") {
@@ -83,8 +83,12 @@ function defaultExpression(def: string): string {
 			while (i < n && def[i] !== '\n' && def[i] !== '\r') i++
 		} else if (ch === '/' && def[i + 1] === '*') {
 			i += 2
-			while (i < n && !(def[i] === '*' && def[i + 1] === '/')) i++
-			i += 2
+			let depth = 1
+			while (i < n && depth > 0) {
+				if (def[i] === '/' && def[i + 1] === '*') { depth++; i += 2 }
+				else if (def[i] === '*' && def[i + 1] === '/') { depth--; i += 2 }
+				else { i++ }
+			}
 		} else if ((ch === 'A' || ch === 'a') && def.slice(i, i + 2).toUpperCase() === 'AS' && !isWord(def[i - 1]) && !isWord(def[i + 2])) {
 			return def.slice(i + 2).trim()
 		} else {
@@ -174,7 +178,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				`SELECT c.column_id AS position, c.name AS name, ty.name AS data_type,
 				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
-				        c.is_nullable AS is_nullable, dc.definition AS inline_default, sm.definition AS standalone_default,
+				        c.is_nullable AS is_nullable, COALESCE(dc.definition, tydc.definition) AS inline_default, COALESCE(sm.definition, tysm.definition) AS standalone_default,
 				        CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
@@ -183,6 +187,8 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
 				 LEFT JOIN sys.sql_modules sm ON sm.object_id = c.default_object_id
+				 LEFT JOIN sys.default_constraints tydc ON tydc.object_id = ty.default_object_id
+				 LEFT JOIN sys.sql_modules tysm ON tysm.object_id = ty.default_object_id
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
@@ -354,7 +360,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
 			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR ic.is_included_column = 0)
-			 ORDER BY i.name, ic.key_ordinal`,
+			 ORDER BY i.name, ic.key_ordinal, ic.index_column_id`,
 			[p('table', o.table), p('schema', schema)],
 			o,
 		)
