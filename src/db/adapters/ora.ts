@@ -3,7 +3,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbRes, TDbStreamE
 import type { TConnOra } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, SQL_ATOM_ORA } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, assertOraPool, awaitWithSignal } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, assertOraPool, awaitWithSignal, onAbort as addAbortListener, commitAbortedError } from '../helpers'
 
 type OraMetadata = { name: string; dbTypeName: string; byteSize?: number; scale?: number; precision?: number }
 type OraBindValue = oracledb.BindParameter | string | number | bigint | Date | Buffer | null | undefined
@@ -63,20 +63,14 @@ function toSchema(meta: OraMetadata[]): TDbCol[] {
 // bound on a genuinely stuck statement, not a normal wait.
 const ORA_CLOSE_WAIT_FALLBACK_MS = 1000
 
-// ORA codes that mean the session/transport was lost rather than the server answering a
-// statement: a COMMIT that fails with one of these is ambiguous (the server may have applied
-// it before the answer was lost), so it is reported COMMIT_ABORTED and the connection dropped,
-// not rolled back as if the server had refused. A normal ORA code (the server answered and
-// refused) is the unambiguous case.
-const COMMIT_AMBIGUOUS_ORA_CODES = new Set<number>([
-	3113, // ORA-03113: end-of-file on communication channel
-	3114, // ORA-03114: not connected to ORACLE
-	3135, // ORA-03135: connection lost contact
-	3136, // ORA-03136: inbound connection timed out
-	25401, // ORA-25401: cannot continue fetches (transaction state lost)
-	12570, // ORA-12570: TNS packet reader failure
-	12571, // ORA-12571: TNS packet writer failure
-	12170, // ORA-12170: TNS connect timeout occurred
+// ORA codes that unambiguously mean the server refused the COMMIT (it evaluated the COMMIT
+// and answered "no", so nothing was applied and a rollback is safe). A positive errorNum NOT
+// in this set does not prove the server rejected the COMMIT itself — a killed session
+// (ORA-00028), a shutdown, or any other server error leaves the outcome unknown — so it is
+// reported COMMIT_ABORTED and the connection dropped, never rolled back.
+const COMMIT_REFUSED_ORA_CODES = new Set<number>([
+	2091, // ORA-02091: transaction rolled back (a deferred constraint failed at COMMIT)
+	2089, // ORA-02089: COMMIT not allowed in a subordinate session
 ])
 
 // Await a promise that must settle before close() (an interrupted statement, a stream's
@@ -267,7 +261,9 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// tokens folded to upper (Oracle folds unquoted identifiers). A single set is what makes
 	// REFERENCING NEW AS "FOO" match an unquoted :foo (folded to FOO), while a quoted "Foo"
 	// stays a distinct value only :"Foo" can reach.
-	const correlationNames = new Set<string>(['NEW', 'OLD'])
+	// NEW/OLD are the standard trigger correlation names; PARENT is the implicit name of
+	// the parent row in a nested-table trigger (no REFERENCING PARENT AS ... clause).
+	const correlationNames = new Set<string>(['NEW', 'OLD', 'PARENT'])
 	if (isTrigger) {
 		const ref = oracleReferencingNames(header)
 		for (const name of ref.quoted) correlationNames.add(name)
@@ -490,13 +486,18 @@ export class OraAdapter implements IDbAdapterInternal {
 		// driver call, cleared once its rows are read / it settles, so an abort from a consumer
 		// callback between operations does not poison the pooled session.
 		let operationInFlight = false
+		// True once COMMIT is about to be sent / has been sent but not yet acknowledged: an abort
+		// from here on has an ambiguous outcome, so onAbort reports COMMIT_ABORTED instead of a
+		// plain ABORTED (which a caller might retry).
+		let committing = false
 		try {
 			await new Promise<void>((resolve) => {
 				let done = false
+				let disposeAbort: (() => void) | undefined
 				const finish = (error?: TDbError): void => {
-					if (done) return
-					done = true
-					signal?.removeEventListener('abort', onAbort)
+				if (done) return
+				done = true
+				disposeAbort?.()
 					// A throw from the consumer's finish handler must not skip resolve()
 					// (the stream contract is one finish + one resolve) nor reach the driver.
 					try { callback({ kind: 'finish', error }) } catch { /* the consumer's finish handler threw */ }
@@ -508,13 +509,16 @@ export class OraAdapter implements IDbAdapterInternal {
 				// to skip this, so a slow UPDATE/PL-SQL block kept its connection past the
 				// abort until it finished on its own.
 				const onAbort = (): void => {
-					// Only interrupt a statement that is actually running (see the flag's comment):
-					// an abort from a schema/row/rowsAffected handler lands after the rows are read
-					// and before COMMIT is sent, when the connection is idle, and a break() there
-					// would leave the pooled session cancelled for its next statement.
-					if (operationInFlight) interrupt = conn.break().catch(() => {})
-					stream?.destroy()
-					finish(abortError(signal?.reason))
+				// Only interrupt a statement that is actually running (see the flag's comment):
+				// an abort from a schema/row/rowsAffected handler lands after the rows are read
+				// and before COMMIT is sent, when the connection is idle, and a break() there
+				// would leave the pooled session cancelled for its next statement.
+				if (operationInFlight) interrupt = conn.break().catch(() => {})
+				stream?.destroy()
+				// After COMMIT is sent the outcome is ambiguous (the server may already have applied
+				// the block), so an abort from here on reports COMMIT_ABORTED, not a plain ABORTED a
+				// caller might retry.
+				finish(committing ? commitAbortedError(signal?.reason) : abortError(signal?.reason))
 				}
 				// getConnection() may have resolved after the deadline already fired (the
 				// listener above was never registered in time). Nothing is executing on this
@@ -526,7 +530,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					finish(abortError(signal?.reason))
 					return
 				}
-				signal?.addEventListener('abort', onAbort)
+				if (signal) disposeAbort = addAbortListener(signal, onAbort)
 
 				// queryStream only runs a query that returns rows; DML and PL/SQL have to go
 				// through execute(). execStream is not a transaction, but the block's work is
@@ -655,6 +659,7 @@ export class OraAdapter implements IDbAdapterInternal {
 								// from here on has an ambiguous outcome (the server may already apply the block),
 								// so the facade reports COMMIT_ABORTED / COMMIT_TIMEOUT instead of a plain ABORTED
 								// or TIMEOUT that a caller might retry.
+								committing = true
 								onCommitting?.()
 								// The committing handler may itself abort synchronously (finish() published
 								// the outcome and onAbort may have broken the session); do not issue COMMIT
@@ -665,13 +670,12 @@ export class OraAdapter implements IDbAdapterInternal {
 									await conn.commit()
 								} catch (err) {
 									if (!done) {
-										// A positive errorNum is an unambiguous refusal only when it is not a
-										// session-loss/transport code (COMMIT_AMBIGUOUS_ORA_CODES): those mean the
-										// answer may have been lost after the server applied the commit. Report the
-										// ambiguous case as COMMIT_ABORTED and drop the session (no rollback over a
-										// dead socket).
+										// Only a whitelisted COMMIT-refusal code proves the server evaluated the COMMIT
+										// and answered "no"; any other positive errorNum (a killed session, a shutdown,
+										// or any other server error) leaves the outcome unknown. Report the ambiguous
+										// case as COMMIT_ABORTED and drop the session (no rollback over a dead socket).
 										const errorNum = (err as { errorNum?: unknown }).errorNum
-										if (typeof errorNum === 'number' && errorNum > 0 && !COMMIT_AMBIGUOUS_ORA_CODES.has(errorNum)) {
+										if (typeof errorNum === 'number' && COMMIT_REFUSED_ORA_CODES.has(errorNum)) {
 											finish(toDbError(err, 'tx'))
 										} else {
 											finish({ message: `ora: COMMIT lost the connection before the server answered; the transaction may or may not have been committed (${err instanceof Error ? err.message : String(err)})`, kind: 'tx', code: 'COMMIT_ABORTED' })
@@ -812,7 +816,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			// returning it — the same race execStream guards against via dmlDone. A Set (not a
 			// single "latest" slot) so a still-running earlier execute() cannot be hidden by a
 			// later one settling first (review17 2.3). The REAL promises are kept (not mirrors)
-			// so the pre-COMMIT check can inspect each exec's outcome; drain() settles them via
+			// so the pre-COMMIT check can inspect each exec's outcome; release() settles them via
 			// allSettled so a rejection cannot escape a cleanup block.
 			const inFlightExecs = new Set<Promise<unknown>>()
 			// The first exec() that failed outright (buildQuery threw, or execute() rejected).
@@ -825,44 +829,55 @@ export class OraAdapter implements IDbAdapterInternal {
 			// would not be visible to the finally (they are separate lexical scopes).
 			let released = false
 			// True once the connection was dropped (drop:true) because a bounded in-flight wait
-			// timed out or a COMMIT lost the connection before the server answered: drain() must
-			// not close() it a second time, the finally must not drain() it, and the rollback that
+			// timed out or a COMMIT lost the connection before the server answered: release() must
+			// not close() it a second time, the finally must not close() it, and the rollback that
 			// would otherwise queue behind the still-running statement is skipped.
 			let dropped = false
-			// Wait out any in-flight execute() calls, then close. close() can hang (the
-			// driver is stuck) or reject; either way the connection must not go back to the
-			// pool half-dead, so both the timeout (boundedWait false) and the rejection path
-			// fall through to a hard close({drop:true}). Shared by release() and the
-			// post-COMMIT background release so neither leaks on a close() failure.
-			const drain = async (): Promise<void> => {
-				// A lost-connection COMMIT or a timed-out in-flight wait already dropped the
-				// connection (drop:true); a concurrent release() (abort teardown) must not
-				// close it a second time.
-				if (dropped) return
-				// Wait out any in-flight execute() calls, bounded. A timeout means an
-				// execute() is still running on the server: skip the graceful close() (it
-				// would race the in-flight statement and answer NJS-032) and drop the session
-				// directly instead of closing over it.
-				if (inFlightExecs.size > 0 && !(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
-					try { await boundedWait(conn.close({ drop: true })) } catch {}
-					return
+			let disposeAbort: (() => void) | undefined
+			// One idempotent release: every path that hands the connection back (abort teardown,
+			// a fire-and-forget timeout, a lost-connection COMMIT, normal completion) funnels
+			// through here, so two racing paths can never close()/drop the same connection twice.
+			// A single shared promise is the guard; the drop-vs-close decision is made inside,
+			// from the flags visible when the close actually runs. close() can hang or reject;
+			// either way the connection must not go back to the pool half-dead, so both the
+			// timeout (boundedWait false) and the rejection path fall through to a hard
+			// close({drop:true}).
+			let releasePromise: Promise<void> | undefined
+			const release = (): Promise<void> => {
+				if (releasePromise === undefined) {
+					releasePromise = (async () => {
+						// Wait for break() to land first: close() must not race an interrupted
+						// statement (the driver would answer NJS-032 and drop the slot).
+						let interruptTimedOut = false
+						if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
+						// A lost-connection path already marked the connection lost (drop:true):
+						// drop it without waiting on in-flight execs that will never settle on a
+						// dead socket.
+						if (dropped) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							return
+						}
+						// Wait out any in-flight execute() calls, bounded. A timeout means an
+						// execute() is still running on the server: skip the graceful close() (it
+						// would race the in-flight statement and answer NJS-032) and drop the session
+						// directly instead of closing over it.
+						if (inFlightExecs.size > 0 && !(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							return
+						}
+						// break() never landed: the statement may still run server-side, so drop
+						// the session rather than return a busy connection to the pool.
+						if (interruptTimedOut) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							return
+						}
+						try {
+							if (await boundedWait(conn.close())) return
+						} catch { /* close() rejected - drop below */ }
+						try { await boundedWait(conn.close({ drop: true })) } catch {}
+					})()
 				}
-				try {
-					if (await boundedWait(conn.close())) return
-				} catch { /* close() rejected - drop below */ }
-				try { await boundedWait(conn.close({ drop: true })) } catch {}
-			}
-			const release = async (): Promise<void> => {
-				let interruptTimedOut = false
-				if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
-				if (interruptTimedOut) {
-					// break() never landed: the statement may still run server-side, so drop
-					// the session rather than return a busy connection to the pool. Bounded:
-					// a stuck close() must not hang release() either.
-					try { await boundedWait(conn.close({ drop: true })) } catch {}
-					return
-				}
-				await drain()
+				return releasePromise
 			}
 			const teardown = (): void => {
 				// Only interrupt a statement that is actually running; break() on an idle
@@ -882,31 +897,34 @@ export class OraAdapter implements IDbAdapterInternal {
 				await release()
 				return { ok: false, error: abortError(signal.reason) }
 			}
-			signal.addEventListener('abort', teardown, { once: true })
+			disposeAbort = addAbortListener(signal, teardown)
 			try {
 				let closed = false
 				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// ora's exec is not async, so the abort rejection is explicit.
-					if (closed) return Promise.reject(toDbError(new Error('ora: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
-					if (signal.aborted) return Promise.reject(abortError(signal.reason))
+					// Every early rejection goes through this helper: it attaches a no-op catch so a
+					// fire-and-forgot exec (never awaited, or awaited after the callback returned)
+					// cannot surface as an unhandledRejection; the returned promise still rejects, so
+					// an awaiting caller sees the error.
+					const rejectGuarded = (e: TDbError): Promise<TDbTxResult> => {
+						const p = Promise.reject(e)
+						p.catch(() => {})
+						return p
+					}
+					if (closed) return rejectGuarded(toDbError(new Error('ora: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
+					if (signal.aborted) return rejectGuarded(abortError(signal.reason))
 					let q: ReturnType<typeof buildQuery>
 					try {
 						q = buildQuery(query, params)
 					} catch (err) {
-						// buildQuery throws synchronously on a missing param; the async
-						// wrapper turns it into a rejection so exec(...).catch(...) sees it,
-						// and tagging it 'query' keeps it from being misreported as 'user'.
-						// Recorded even though the promise is rejected before joining inFlightExecs:
-						// a fire-and-forgot call must not leak it into an unhandledRejection, and the
-						// COMMIT below must not proceed over it.
+						// buildQuery throws synchronously on a missing param; the async wrapper turns it
+						// into a rejection so exec(...).catch(...) sees it, and tagging it 'query' keeps it
+						// from being misreported as 'user'. Recorded even though the promise is rejected
+						// before joining inFlightExecs: a fire-and-forgot call must not leak it into an
+						// unhandledRejection, and the COMMIT below must not proceed over it.
 						const e = toDbError(err, 'query')
 						if (firstExecError === undefined) firstExecError = e
-						const rejected = Promise.reject(e)
-						// Attach a no-op handler now so a fire-and-forgot exec (never awaited) cannot
-						// surface as an unhandledRejection; the returned promise still rejects, so an
-						// awaiting caller sees the error.
-						rejected.catch(() => {})
-						return rejected
+						return rejectGuarded(e)
 					}
 					// A statement is in flight from execute() until the whole exec settles
 					// (row reads + implicit-result reads + result-set closes), so the abort
@@ -967,16 +985,21 @@ export class OraAdapter implements IDbAdapterInternal {
 					if (signal.aborted) return
 					operationsInFlight += 1
 					// The rollback's promise joins inFlightExecs (a never-rejecting mirror) so
-					// release()/drain() wait for the rollback to settle before close() — otherwise
-					// close() races a rollback that has not reacted to break() into NJS-032 and
-					// drops the slot.
-					const rb = conn.rollback().catch(() => {})
-					inFlightExecs.add(rb)
+					// release() waits for the rollback to settle before close() — otherwise close()
+					// races a rollback that has not reacted to break() into NJS-032 and drops the slot.
+					const rollbackP = conn.rollback()
+					const mirror = rollbackP.catch(() => {})
+					inFlightExecs.add(mirror)
 					try {
-						await rb
+						// A rollback with no deadline can hang, and a rejected rollback leaves the session
+						// in an unknown state: bound the wait and drop the connection from the pool on
+						// either timeout or failure, never close() it.
+						if (!(await boundedWait(rollbackP))) dropped = true
+					} catch {
+						dropped = true
 					} finally {
 						operationsInFlight -= 1
-						inFlightExecs.delete(rb)
+						inFlightExecs.delete(mirror)
 					}
 				}
 				let result!: T
@@ -994,7 +1017,7 @@ export class OraAdapter implements IDbAdapterInternal {
 						// the still-running statement would hang, and a graceful close() would race it into NJS-032.
 						if (!(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
 							dropped = true
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							await release()
 						}
 					}
 					// On an abort the teardown already owns the connection (break + close in
@@ -1015,7 +1038,7 @@ export class OraAdapter implements IDbAdapterInternal {
 					// rollback that would queue behind the still-running statement.
 					if (!(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
 						dropped = true
-						try { await boundedWait(conn.close({ drop: true })) } catch {}
+						await release()
 					}
 					if (!dropped) await rollback()
 					return { ok: false, error: { message: 'ora: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
@@ -1068,41 +1091,40 @@ export class OraAdapter implements IDbAdapterInternal {
 				} catch (err) {
 					// Distinguish a server-acknowledged COMMIT refusal from a lost connection: a
 					// server error carries a positive oracledb errorNum (an ORA code), while a transport
-					// failure (socket dropped, connection reset) carries none. Some positive codes are
-					// themselves session loss (COMMIT_AMBIGUOUS_ORA_CODES), not a refusal. A refusal is
-					// unambiguous — nothing was applied — so roll back (idempotent) and return the
-					// server's own error. A lost connection means the COMMIT may or may not have
-					// applied: rolling back on a dead socket proves nothing and only delays the
-					// error, so report COMMIT_ABORTED and drop the connection (drop:true).
+					// failure (socket dropped, connection reset) carries none. Only a whitelisted
+					// COMMIT-refusal code is unambiguous — nothing was applied — so roll back
+					// (idempotent) and return the server's own error. Any other positive errorNum (a
+					// killed session, a shutdown) leaves the outcome unknown, so report COMMIT_ABORTED
+					// and drop the connection (drop:true) without a rollback over a dead socket.
 					const errorNum = (err as { errorNum?: unknown }).errorNum
-					if (typeof errorNum === 'number' && errorNum > 0 && !COMMIT_AMBIGUOUS_ORA_CODES.has(errorNum)) {
+					if (typeof errorNum === 'number' && COMMIT_REFUSED_ORA_CODES.has(errorNum)) {
 						await rollback()
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
 					const msg = err instanceof Error ? err.message : String(err)
 					dropped = true
-					try { await boundedWait(conn.close({ drop: true })) } catch {}
+					await release()
 					return { ok: false, error: { message: `ora: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				// COMMIT acknowledged: deliver success now and release the connection in the
 				// background (bounded), so a hang in close() can neither report COMMIT_TIMEOUT
 				// nor block the caller's result.
-				signal.removeEventListener('abort', teardown)
+				disposeAbort?.()
 				released = true
 				void (async () => {
 					try {
-						await drain()
+						await release()
 					} catch { /* best-effort release */ }
 				})()
 				return { ok: true, result }
 			} finally {
-				signal.removeEventListener('abort', teardown)
+				disposeAbort?.()
 				if (!signal.aborted && !released && !dropped) {
 					// A callback that did not await its last exec (fire-and-forget) leaves the
-					// execute() in flight here. drain() waits for every one (bounded) and closes
+					// execute() in flight here. release() waits for every one (bounded) and closes
 					// (bounded, dropping on a hang or rejection) — the same race execStream guards
 					// via dmlDone, so close() never answers NJS-032 nor hangs release.
-					await drain()
+					await release()
 				}
 			}
 		}, external)

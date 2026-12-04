@@ -13,6 +13,17 @@ import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, await
 // 'done'. When a deadline is set it overrides this value — see the exec closure.
 const MSSQL_TX_DONE_WATCHDOG_FALLBACK_MS = 15_000
 
+// Server error numbers that unambiguously mean SQL Server refused the COMMIT: it evaluated
+// the COMMIT and answered "no", so nothing was applied and a rollback is safe. A positive
+// `number` NOT in this set does not prove the COMMIT itself was refused — a session kill or
+// a shutdown is also a positive server error — so its outcome stays unknown and is reported
+// COMMIT_ABORTED with a force-release instead.
+const MSSQL_COMMIT_REFUSED_CODES = new Set<number>([
+	266, // transaction count mismatch — the transaction was already finished by an earlier statement
+	3902, // COMMIT has no matching BEGIN TRANSACTION — nothing was applied
+	3930, // the transaction log cannot be written (read-only DB) — COMMIT refused
+])
+
 // Converts :name placeholders to @name for mssql named parameters. A colon inside a
 // string literal, a quoted identifier or a comment is left as it is, and a bracket-quoted
 // identifier ([a:b]) is one identifier - SQL_ATOM_MSSQL keeps the brackets an atom. A
@@ -123,8 +134,8 @@ export function buildPoolConfig(p: TConnMssql): sql.config {
 		server:   p.server,
 		port:     p.port ?? 1433,
 		...(p.database ? { database: p.database } : {}),
-		...(p.connectTimeout ? { connectionTimeout: p.connectTimeout } : {}),
-		...(p.connectTimeout ? { pool: { acquireTimeoutMillis: p.connectTimeout, createTimeoutMillis: p.connectTimeout } } : {}),
+		...(p.connectTimeout !== undefined ? { connectionTimeout: p.connectTimeout } : {}),
+		...(p.connectTimeout !== undefined ? { pool: { acquireTimeoutMillis: p.connectTimeout, createTimeoutMillis: p.connectTimeout } } : {}),
 		// The driver's own requestTimeout (tedious default 15s) cuts a long-running
 		// statement off long before this package's silence deadline does. Deadlines here
 		// are owned by execStream/execTxDynamic (firstDataTimeoutMs / idleTimeoutMs), so
@@ -735,17 +746,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// caller's result no longer waits on the pool release below.
 					commitConfirmed(result)
 				} catch (err) {
-					// Distinguish a server-acknowledged COMMIT refusal from a lost connection.
-					// A RequestError carries a numeric `number` AND a severity `class`: only a
-					// non-fatal server error (severity < 20) is a CONFIRMED refusal - the
-					// server answered and rejected the commit, so nothing was applied and a
-					// rollback is safe. Severity >= 20 kills the session, so the commit may
-					// already have been applied before the answer was lost - report
-					// COMMIT_ABORTED instead. A transport failure (socket closed, reset)
+					// Distinguish a server-acknowledged COMMIT refusal from a lost connection:
+					// only a whitelisted server error number proves the server evaluated the COMMIT
+					// and answered "no" (nothing applied, rollback safe). Any other positive number
+					// is a server error that does not confirm the COMMIT itself was refused (a
+					// session kill or a shutdown), so the outcome stays unknown — report
+					// COMMIT_ABORTED and force-release. A transport failure (socket closed, reset)
 					// carries no server number at all.
 					const num = (err as { number?: unknown }).number
-					const cls = (err as { class?: unknown }).class
-					const confirmedRefusal = typeof num === 'number' && !(typeof cls === 'number' && cls >= 20)
+					const confirmedRefusal = typeof num === 'number' && MSSQL_COMMIT_REFUSED_CODES.has(num)
 					if (confirmedRefusal) {
 						await rollbackSafe()
 						return { ok: false, error: toDbError(err, 'tx') }

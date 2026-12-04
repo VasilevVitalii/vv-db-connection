@@ -585,6 +585,17 @@ export class DbConnection {
 				kind: 'tx',
 				code: 'COMMIT_TIMEOUT',
 			}
+			// An adapter that rejects (or resolves without a finish) AFTER signalling COMMIT
+			// (onCommitting) may already have applied the changes: the commit outcome is unknown,
+			// so a plain 'query' error here would let a retry loop re-run them. Report the
+			// ambiguous outcome (kind 'tx' + code COMMIT_ABORTED, like commitTimeoutError) with
+			// the original cause preserved, and let _markUsed flag the connection suspect.
+			const commitFailedError = (cause: TDbError): TDbError => ({
+				...cause,
+				kind: 'tx',
+				code: 'COMMIT_ABORTED',
+				message: `${cause.message} (COMMIT outcome unknown)`,
+			})
 			arm(firstTimeout, firstError)
 
 			// Forward the external signal to the internal controller, which is what the adapter
@@ -669,7 +680,8 @@ export class DbConnection {
 				// error finish, not a successful empty finish.
 				if (!settled) {
 					settled = true
-					endError = toDbError(new Error('adapter resolved without emitting a finish event'), 'query')
+					const contractError = toDbError(new Error('adapter resolved without emitting a finish event'), 'query')
+					endError = committing ? commitFailedError(contractError) : contractError
 					invokeConsumer(callback, { kind: 'finish', error: endError }, () => {})
 				}
 			} catch (err) {
@@ -684,6 +696,10 @@ export class DbConnection {
 				// on an exotic value cannot leave the finally's _markUsed() with an empty endError.
 				let e: TDbError
 				try { e = toDbError(err, 'query') } catch { e = { message: 'unknown error', kind: 'query' } }
+				// A rejection/sync throw after onCommitting() means the COMMIT may already have
+				// applied: remap to the ambiguous outcome. finishEarly() only remaps an 'aborted'
+				// error itself, so the 'query' kinds are remapped here.
+				if (committing && e.kind !== 'aborted') e = commitFailedError(e)
 				finishEarly(e)
 			} finally {
 				clearTimeout(timer)

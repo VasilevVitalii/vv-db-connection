@@ -46,7 +46,9 @@ export type TDbRes = {
 // abort after the COMMIT was sent - the outcome is unknown), 'COMMIT_TIMEOUT' (the commit
 // deadline fired and the outcome is unknown), 'COMMIT_ROLLED_BACK' (pg answered COMMIT
 // with the ROLLBACK tag: the transaction was in a failed state and nothing was applied),
-// 'FB_CONN_LOST' (a firebird connection died mid-work), 'NO_SUCH_TABLE' (describeTable
+// 'FB_CONN_LOST' (a firebird connection died mid-work), 'CONNECTION_LOST' (a pg
+// connection died mid-transaction before COMMIT was sent, so nothing was committed),
+// 'NO_SUCH_TABLE' (describeTable
 // found no such table/view), 'AMBIGUOUS_OBJECT' (describeTable matched the same object
 // name in several schemas) and 'NO_VERSION' (version() got no row back). In a transaction:
 // 'tx' is the begin/commit itself failing, 'query' is a statement failing, 'user' is the

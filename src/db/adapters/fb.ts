@@ -109,15 +109,22 @@ function qQuoteEnd(sql: string, i: number): number {
 	if ((q !== 'q' && q !== 'Q') || sql[i + 1] !== "'" || /[\w$\u{80}-\u{10FFFF}]/u.test(sql[i - 1] ?? '')) return -1
 	const open = sql[i + 2]
 	if (open === undefined) return -1
-	let close: string
-	if (open === '[') close = ']'
-	else if (open === '{') close = '}'
-	else if (open === '(') close = ')'
-	else if (open === '<') close = '>'
-	else close = open // single delimiter: the same character closes, followed by the quote
-	let j = i + 3
+	// A paired bracket closes on its mirror; any other single-character delimiter closes
+	// on that same character. The delimiter is one whole code point, so an astral char
+	// (a UTF-16 surrogate pair) is read as a unit and never leaves a half-unit that would
+	// fail to line up with the closing quote (matching the u-flag Q_QUOTE_FB used by the
+	// mask and map passes).
+	let closeCp: number
+	if (open === '[') closeCp = 0x5d // ']'
+	else if (open === '{') closeCp = 0x7d // '}'
+	else if (open === '(') closeCp = 0x29 // ')'
+	else if (open === '<') closeCp = 0x3e // '>'
+	else closeCp = sql.codePointAt(i + 2) ?? -1
+	if (closeCp < 0) return -1
+	const close = String.fromCodePoint(closeCp)
+	let j = i + 2 + close.length
 	while (j < sql.length) {
-		if (sql[j] === close && sql[j + 1] === "'") return j + 2
+		if (sql.codePointAt(j) === closeCp && sql[j + close.length] === "'") return j + close.length + 1
 		j++
 	}
 	return sql.length // unterminated: swallow the rest so nothing after it is misparsed
@@ -303,6 +310,32 @@ function dropConnection(db: Firebird.Database): void {
 	conn._isDetach = true
 	clearTimeout(conn._retry_connection_id)
 	try { conn._socket?.destroy() } catch { }
+}
+
+// Wraps a raw error into a TDbError for finish()/TResult without ever throwing: a
+// hostile reason (throwing getters, a toString() that throws) must not leave the
+// stream unsettled - the facade would wait for a finish that never comes. The
+// fallback reads nothing from the original value.
+function toFinishError(err: unknown, kind: TDbError['kind']): TDbError {
+	try { return toDbError(err, kind) } catch { return { message: `fb: ${kind} failed`, kind, code: 'UNKNOWN' } }
+}
+
+// A one-line detail from a driver error that can never throw (a hostile message
+// getter or toString() must not turn COMMIT classification itself into a failure).
+function safeErrorDetail(err: unknown): string {
+	try { return err instanceof Error && typeof err.message === 'string' ? err.message : String(err) } catch { return 'unknown' }
+}
+
+// node-firebird keys each asObject row by the column alias; two columns sharing a key
+// would silently overwrite one value while the schema still lists both. Reject the
+// duplicate before the execute instead of a lossy result.
+function assertNoDuplicateAliases(output: readonly { alias?: string }[]): void {
+	const seen = new Set<string>()
+	for (const m of output) {
+		const key = m.alias ?? ''
+		if (seen.has(key)) throw new Error(`fb: duplicate output column name: ${key}`)
+		seen.add(key)
+	}
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -492,12 +525,13 @@ export class FbAdapter implements IDbAdapterInternal {
 						// start: drop the just-attached connection and settle the stream so the
 						// outer promise never rejects unhandled and the socket does not leak.
 						dropConnection(attached)
-						finish(toDbError(err, 'query'))
+						finish(toFinishError(err, 'query'))
 					}
 				},
 				(attachErr) => {
-					try { finish(toDbError(attachErr, 'connect')) }
-					catch { finish({ message: String(attachErr), kind: 'connect', code: 'UNKNOWN' }) }
+					// toFinishError never throws, so finish is always reached - a hostile attach
+					// error must not leave the stream unsettled.
+					finish(toFinishError(attachErr, 'connect'))
 				},
 			).catch(() => {
 				// Both handlers settle the stream and never reject; this guard swallows any
@@ -542,56 +576,45 @@ export class FbAdapter implements IDbAdapterInternal {
 				// DEFAULT_LOWERCASE_KEYS is off and the adapter never opts in); two columns
 				// sharing a key would silently overwrite one value while the schema still lists
 				// both. Reject the duplicate before the execute instead of a lossy result.
-				if (hasOutput) {
-					const seen = new Set<string>()
-					for (const m of output) {
-						const key = m.alias ?? ''
-						if (seen.has(key)) throw new Error(`fb: duplicate output column name: ${key}`)
-						seen.add(key)
-					}
-				}
+				if (hasOutput) assertNoDuplicateAliases(output)
 				callback({ kind: 'schema', schema: hasOutput ? fbSchema(output) : [] })
 				// An abort from the schema handler already dropped the socket; do not issue
 				// the execute on a dead connection (see onAbort).
 				if (signal?.aborted) throw abortError(signal.reason)
-				const ret = (await statement.executeAsync(transaction, values, { asObject: true })) as { data?: unknown[] } | undefined
+				const ret = (await statement.executeAsync(transaction, values, { asObject: true })) as { data?: unknown[]; fetched?: boolean } | undefined
 				if (hasOutput) {
-					// A statement that returns rows directly on execute - EXECUTE PROCEDURE
-					// with RETURNS, or INSERT ... RETURNING - delivers them in the execute
-					// reply; only a cursor (SELECT/WITH) streams one fetch at a time. Reading
-					// ret.data only for exec_procedure dropped the INSERT ... RETURNING row and
-					// then fetched a cursor that was never opened.
+					// A statement with output columns delivers rows either directly in the
+					// execute reply (EXECUTE PROCEDURE with RETURNS, single-row INSERT ...
+					// RETURNING) or through a cursor (SELECT/WITH). Firebird 5 also turns a
+					// multi-row INSERT ... SELECT ... RETURNING into a cursor while the
+					// statement kind still reports insert - so keep fetching whenever the
+					// driver's own `fetched` flag says more rows are pending, not only for
+					// SELECT / SELECT FOR UPDATE. Direct replies report fetched === true and
+					// need no fetch; a SELECT execute reply carries no rows (fetched is
+					// undefined), and those rows arrive on the first fetch.
 					const t = statement.type
-					// Decide the read path by statement kind, never by how many rows this call
-					// happened to return. Only SELECT / SELECT FOR UPDATE open a cursor; every
-					// other verb with output columns - EXECUTE PROCEDURE (op_execute2 →
-					// op_sql_response) and INSERT/UPDATE/DELETE ... RETURNING - delivers rows
-					// directly in the execute reply, and may legitimately return zero of them.
-					// Treating an empty EXECUTE PROCEDURE reply as a cursor fetched a cursor
-					// the driver never opened.
 					const isCursor =
 						t === Const.isc_info_sql_stmt_select ||
 						t === Const.isc_info_sql_stmt_select_for_upd
-					if (!isCursor) {
-						const data = ret?.data ?? []
-						if (data.length > 0) {
-							await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, ret, (err?: unknown) => (err ? reject(err) : resolve())))
-							for (const row of data) callback({ kind: 'row', row: row as Record<string, unknown> })
-						}
-					} else {
-						for (;;) {
-							// An abort from a row handler must stop the cursor before the next
-							// fetch, not rely on the dropped socket alone.
-							if (signal?.aborted) throw abortError(signal.reason)
-							const fret = (await statement.fetchAsync(transaction, Const.DEFAULT_FETCHSIZE)) as { data?: unknown[]; fetched?: boolean }
-							const rows = fret?.data ?? []
-							if (rows.length > 0) {
-								await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, fret, (err?: unknown) => (err ? reject(err) : resolve())))
-								for (const row of rows) callback({ kind: 'row', row: row as Record<string, unknown> })
-							}
-							// fetched === true means the cursor is exhausted (fetch status 100).
-							if (fret?.fetched) break
-						}
+					const emit = async (batch: { data?: unknown[] } | undefined): Promise<void> => {
+						const rows = batch?.data ?? []
+						if (rows.length === 0) return
+						await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, batch, (err?: unknown) => (err ? reject(err) : resolve())))
+						for (const row of rows) callback({ kind: 'row', row: row as Record<string, unknown> })
+					}
+					await emit(ret)
+					let fetched = ret?.fetched
+					// A false flag is a partially delivered cursor (Firebird 5 multi-row
+					// INSERT ... SELECT ... RETURNING); an undefined flag with a SELECT-kind
+					// statement is a cursor whose rows have not been fetched yet.
+					while (fetched === false || (fetched === undefined && isCursor)) {
+						// An abort from a row handler must stop the cursor before the next
+						// fetch, not rely on the dropped socket alone.
+						if (signal?.aborted) throw abortError(signal.reason)
+						const fret = (await statement.fetchAsync(transaction, Const.DEFAULT_FETCHSIZE)) as { data?: unknown[]; fetched?: boolean }
+						await emit(fret)
+						// fetched === true means the cursor is exhausted (fetch status 100).
+						fetched = fret?.fetched
 					}
 				} else {
 					// No output columns: DML/DDL. Only the data-changing verbs report a
@@ -627,7 +650,7 @@ export class FbAdapter implements IDbAdapterInternal {
 			try {
 				await transaction.commitAsync()
 			} catch (err) {
-				const detail = err instanceof Error ? err.message : String(err)
+				const detail = safeErrorDetail(err)
 				throw { message: `fb: COMMIT outcome unknown (${detail})`, kind: 'tx', code: 'COMMIT_ABORTED' }
 			}
 		} catch (err) {
@@ -667,7 +690,12 @@ export class FbAdapter implements IDbAdapterInternal {
 			// cancels that reconnect; the next statement / commit then fails loudly instead
 			// of reattaching in the background.
 			let connLost: TDbError | undefined
-			const unwatch = watchConnection(db, (error) => { connLost = error; dropConnection(db); cbController.abort(error) })
+			// Resolved the moment the connection dies, so the callback can be raced against
+			// loss instead of waiting for a callback that may never observe the abort (no
+			// deadline) or surfacing the callback's own rejection.
+			let onConnLost!: (error: TDbError) => void
+			const connLostPromise = new Promise<TDbError>((resolve) => { onConnLost = resolve })
+			const unwatch = watchConnection(db, (error) => { connLost = error; dropConnection(db); cbController.abort(error); onConnLost(error) })
 			// attach() may have resolved after the deadline already fired: the listener
 			// above was added too late to ever run, and the finally below skips detach() on
 			// an aborted signal. Drop the socket here instead of leaking it.
@@ -717,7 +745,18 @@ export class FbAdapter implements IDbAdapterInternal {
 						throw toDbError(err, 'query')
 					}
 					try {
-						// withMeta requests the per-verb DML counts (one lightweight
+						// queryAsync() builds rows as objects keyed by column alias, so a
+					// duplicate alias would silently overwrite one value before res.rows is ever
+					// returned. Prepare the statement to check its output metadata (the same check
+					// execStream applies), then release it back to the statement cache so
+					// queryAsync() reuses the prepared handle.
+					const stmt = await transaction.newStatementAsync(q.sql) as unknown as { output?: { alias?: string }[]; releaseAsync(): Promise<void> }
+					try {
+						assertNoDuplicateAliases(stmt.output ?? [])
+					} finally {
+						await stmt.releaseAsync()
+					}
+					// withMeta requests the per-verb DML counts (one lightweight
 						// statementInfo round-trip) so a DML statement reports rowsAffected
 						// exactly as execStream does. The field is set only when the driver
 						// reports DML counts (recordCounts is absent for a SELECT) AND an actual
@@ -752,16 +791,27 @@ export class FbAdapter implements IDbAdapterInternal {
 				}
 				let result!: T
 				try {
-					result = await cb(trackedExec, cbController.signal)
+					// Race the callback against connection loss: when the connection dies while the
+					// callback is still running, return FB_CONN_LOST immediately instead of waiting
+					// for a callback that may never observe the abort (no deadline). Promise.race
+					// keeps its rejection handler on the loser, so a callback that rejects later is
+					// still observed (no unhandledRejection).
+					result = await Promise.race([
+						Promise.resolve().then(() => cb(trackedExec, cbController.signal)),
+						connLostPromise.then((error: TDbError): never => { throw error }),
+					])
 				} catch (err) {
 					closed = true
+					// Connection loss wins over whatever the callback did: a callback that rejects
+					// in response to the abort must not surface its own error as the outcome.
+					if (connLost) return { ok: false, error: connLost }
 					// connLost already dropped the socket: rollback would hang on the dead
 					// socket (the driver never answers it), the same class as mssql tornDown.
 					// A callback throw while an exec() is still running cannot be rolled back
 					// either: the ROLLBACK would queue behind the running statement and hang
 					// on a server that never finishes it. Drop the connection (the finally
 					// does so) and preserve the callback's exception.
-					if (!signal.aborted && !connLost && inFlightExecs.size === 0) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
+					if (!signal.aborted && inFlightExecs.size === 0) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
@@ -814,7 +864,7 @@ export class FbAdapter implements IDbAdapterInternal {
 					// same connection could hang (the server is in an unknown state) and is
 					// just as ambiguous as the commit itself - report the same non-retryable
 					// COMMIT_ABORTED as the streaming path; the finally below drops the socket.
-					const detail = err instanceof Error ? err.message : String(err)
+					const detail = safeErrorDetail(err)
 					return { ok: false, error: { message: `fb: COMMIT outcome unknown (${detail})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				return { ok: true, result }

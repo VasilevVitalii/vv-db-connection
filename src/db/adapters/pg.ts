@@ -300,6 +300,11 @@ export class PgAdapter implements IDbAdapterInternal {
 		// stop buffered stream rows that a torn-down socket can still deliver before the
 		// query rejects.
 		let done = false
+		// Set when the stream is cancelled mid-flight (a duplicate column in the first
+		// row): the query is still streaming on the server, so the client must be dropped
+		// in the finally, not handed back as healthy for the next borrower to queue behind
+		// the still-running query.
+		let dropped = false
 		const onError = (): void => { broken = true }
 		client.on('error', onError)
 		const onAbort = (): void => {
@@ -330,7 +335,13 @@ export class PgAdapter implements IDbAdapterInternal {
 							const dup = duplicateColumnName(fields)
 							if (dup !== undefined) {
 								failed = true
+								// Reject first, then cancel: the query is still streaming rows on the server,
+								// and a plain reject would leave it running while the finally hands the client
+								// back as healthy. Cancel it and drop the client (the finally checks `dropped`)
+								// so the next borrower never queues behind the still-running query.
 								reject(duplicateColumnError(dup))
+								this._teardownClient(client)
+								dropped = true
 								return
 							}
 							callback({ kind: 'schema', schema: toSchema(fields) })
@@ -343,6 +354,14 @@ export class PgAdapter implements IDbAdapterInternal {
 					stream.on('end', (result: { fields?: FieldDef[]; rowCount?: number | null; command?: string }) => {
 						if (!done) {
 							if (!schemaEmitted) {
+								// A zero-row result never fires 'row', so its duplicate check did not run:
+								// repeat it here, or `SELECT 1 AS x, 2 AS x WHERE false` would publish a
+								// duplicate-name schema and a successful finish.
+								const dup = duplicateColumnName(result.fields ?? [])
+								if (dup !== undefined) {
+									reject(duplicateColumnError(dup))
+									return
+								}
 								callback({ kind: 'schema', schema: toSchema(result.fields ?? []) })
 							}
 							// Report rows changed by a DML (whitelist, so FETCH/COPY/CTAS stay out).
@@ -415,7 +434,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			// client healthy and is released back normally. A dropped client keeps a no-op
 			// 'error' listener (dropClient): the torn-down socket emits 'error' later, and
 			// an 'error' on a released, listener-less client would throw.
-			if (broken || done) dropClient(client)
+			if (broken || done || dropped) dropClient(client)
 			else client.release(false)
 		}
 	}
@@ -444,7 +463,29 @@ export class PgAdapter implements IDbAdapterInternal {
 			// event marks the connection as broken so release() drops it instead of returning
 			// a dead socket to the pool.
 			let broken = false
-			const onError = (): void => { broken = true }
+			// A secondary signal so a connection loss unblocks the callback: the callback must
+			// observe cancellation when the connection dies too (not only on the deadline or
+			// external abort), otherwise a callback that waits on its signal with no deadline
+			// would hang the transaction forever with the client stuck borrowed.
+			const cbController = new AbortController()
+			const disposeLink = addAbortListener(signal, () => cbController.abort(signal.reason))
+			// Resolved the moment the connection dies, so the callback can be raced against
+			// loss instead of waiting for a callback that may never observe the abort (no
+			// deadline), or surfacing the callback's own rejection as the outcome.
+			let connLost: TDbError | undefined
+			let onConnLost!: (error: TDbError) => void
+			const connLostPromise = new Promise<TDbError>((resolve) => { onConnLost = resolve })
+			const onError = (err?: unknown): void => {
+				broken = true
+				// A socket 'error' after a deliberate teardown (the deadline fired and ripped the
+				// socket) is not a spontaneous loss: the abort must win, not a connection error.
+				// Only a spontaneous loss (signal still pending) sets connLost.
+				if (signal.aborted) return
+				const msg = err instanceof Error ? err.message : (err == null ? 'the connection was lost' : String(err))
+				connLost = { message: `pg: the connection was lost while the transaction was running; it was not committed (${msg})`, kind: 'tx', code: 'CONNECTION_LOST' }
+				cbController.abort(connLost)
+				onConnLost(connLost)
+			}
 			client.on('error', onError)
 			// On a timeout a graceful end() would send Terminate, which the backend only
 			// reads after the running query has finished - so a stuck query would outlive
@@ -506,6 +547,9 @@ export class PgAdapter implements IDbAdapterInternal {
 					// promise a fire-and-forget caller could leave unhandled).
 					if (closed) return rejected(toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
 					if (signal.aborted) return rejected(abortError(signal.reason))
+					// A connection already lost has no valid socket: fail now rather than let
+					// client.query() hang on a dead connection.
+					if (connLost) return rejected(connLost)
 					let q: ReturnType<typeof buildQuery>
 					try {
 						q = buildQuery(query, params)
@@ -554,12 +598,20 @@ export class PgAdapter implements IDbAdapterInternal {
 						},
 						// Tag the failure as a DB query error so it stays 'query' even when
 						// it bubbles through the user's callback (which may re-throw it).
-						(err) => {
-						const e = toDbError(err, 'query')
+						// firstExecError is recorded in the common .catch below, which also
+						// catches the success handler's own throws (e.g. duplicateColumnError
+						// after a successful INSERT..RETURNING).
+						(err) => { throw toDbError(err, 'query') },
+					).catch((err) => {
+						// One common catch for BOTH the driver rejection and the success
+						// handler's throws: firstExecError must be recorded so a callback that
+						// swallows exec's rejection cannot commit over a statement that reported
+						// a validation failure (the COMMIT below otherwise proceeds because
+						// firstExecError is still undefined).
+						const e = isDbError(err) ? err : toDbError(err, 'query')
 						if (firstExecError === undefined) firstExecError = e
 						throw e
-					},
-					)
+					})
 					// A callback may fire-and-forget exec() (call it without awaiting). The
 					// never-rejecting mirror keeps a rejection handled so it cannot surface as
 					// an unhandledRejection; the real promise stays in the set so the COMMIT
@@ -571,11 +623,22 @@ export class PgAdapter implements IDbAdapterInternal {
 				}
 				let result!: T
 				try {
-					result = await cb(exec, signal)
+					// Race the callback against connection loss: when the connection dies while the
+					// callback is still running, return the connection error immediately instead of
+					// waiting for a callback that may never observe the abort (no deadline).
+					// Promise.race keeps its rejection handler on the loser, so a callback that
+					// rejects later is still observed (no unhandledRejection).
+					result = await Promise.race([
+						Promise.resolve().then(() => cb(exec, cbController.signal)),
+						connLostPromise.then((error: TDbError): never => { throw error }),
+					])
 				} catch (err) {
 					// A callback that threw may still have saved exec: close it before the
 					// ROLLBACK so a late call cannot reach the driver.
 					closed = true
+					// Connection loss wins over whatever the callback did: a callback that rejects
+					// in response to the abort must not surface its own error as the outcome.
+					if (connLost) return { ok: false, error: connLost }
 					if (inFlightExecs.size > 0) {
 						// An exec() is still in flight: a ROLLBACK would queue behind it and hang (no
 						// deadline bounds a fire-and-forgot query). Cancel the query on the server and
@@ -656,6 +719,7 @@ export class PgAdapter implements IDbAdapterInternal {
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				signal.removeEventListener('abort', teardown)
+				disposeLink()
 				client.removeListener('error', onError)
 				// Same as execStream: a client whose socket was ripped emits 'error' later,
 				// and a released client has no pool listener - the stub from dropClient keeps

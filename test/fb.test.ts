@@ -301,6 +301,7 @@ test('fb: a connection lost in a transaction is classified as query, not user', 
 	fakeDb.connection = fakeDbConn
 	const fakeTx = {
 		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => cb(),
 	}
@@ -337,6 +338,7 @@ test('fb: a driver reattach in a transaction is classified as query', async (t) 
 	fakeDb.connection = fakeDbConn
 	const fakeTx = {
 		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => cb(),
 	}
@@ -371,6 +373,7 @@ test('fb: a socket close in a transaction is classified as query', async (t) => 
 	fakeDb.connection = fakeDbConn
 	const fakeTx = {
 		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => cb(),
 	}
@@ -406,6 +409,7 @@ test('fb: the connection-loss listeners are removed when the transaction ends', 
 	fakeDb.connection = fakeDbConn
 	const fakeTx = {
 		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => cb(),
 	}
@@ -442,6 +446,7 @@ test('fb: a lost connection before a throwing callback skips rollback on the dea
 	fakeDb.connection = fakeDbConn
 	const fakeTx = {
 		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => { rollbacks += 1; cb() },
 	}

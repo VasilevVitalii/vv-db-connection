@@ -200,7 +200,19 @@ export function maskBlockComments(
 	// are not legal SQL, so the first free one is guaranteed unique. The private-use
 	// fallback only covers a degenerate input made entirely of control characters.
 	const CONTROL = '\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000B\u000C\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F'
-	const sep = [...CONTROL].find((c) => !sql.includes(c)) ?? '\uE000'
+	let sep = [...CONTROL].find((c) => !sql.includes(c))
+	if (sep === undefined) {
+		// Degenerate input containing every control character: the old fixed '\uE000' fallback
+		// could itself appear in the input, and restore() would then split a literal copy of it.
+		// Scan the private-use plane for a code point the input does not contain instead.
+		for (let cp = 0xe000; cp <= 0xf8ff; cp++) {
+			const c = String.fromCodePoint(cp)
+			if (!sql.includes(c)) { sep = c; break }
+		}
+		// An input holding every control char AND all 6400 private-use code points is not SQL
+		// text; refuse rather than corrupt it with a colliding separator.
+		if (sep === undefined) throw new Error('maskBlockComments: no free separator in input')
+	}
 	let out = ''
 	let i = 0
 	while (i < sql.length) {
