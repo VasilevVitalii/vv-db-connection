@@ -257,15 +257,17 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 	let executeReject!: (err: Error) => void
 	let closed = 0
 	let closeAttempts = 0
+	let closeDrop = false
 	const fakeConn = {
 		break: () => new Promise<void>((resolve) => { breakResolve = () => { breakDone = true; resolve() } }),
-		close: () => {
+		close: (options?: { drop?: boolean }) => {
 			// Count every attempt on entry, not just the successful one: a close() that
 			// fires before break() lands rejects with NJS-032, and a later retry would
 			// still leave `closed === 1`, masking the race this test must catch.
 			closeAttempts += 1
 			if (!breakDone) return Promise.reject(Object.assign(new Error('NJS-032: connection cannot be released'), { code: 'NJS-032' }))
 			closed += 1
+			closeDrop = options?.drop ?? false
 			return Promise.resolve()
 		},
 		// On a real server break() ends the running statement (ORA-01013); model that so
@@ -294,6 +296,7 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 
 	assert.equal(closeAttempts, 1, 'close() must be attempted exactly once, after break() lands')
 	assert.equal(closed, 1)
+	assert.equal(closeDrop, false, 'close() must return the connection to the pool, not drop it')
 })
 
 // review4 §2.3: an abort that lands while commit() is in flight tears the connection down
@@ -373,15 +376,17 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	// arrived would hang below until the bounded wait expires.
 	await entered
 	controller.abort(new Error('timeout: no data'))
-	let timer!: ReturnType<typeof setTimeout>
-	const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
-	const finished = await Promise.race([run.then(() => true as const), deadline])
-	clearTimeout(timer)
-	assert.equal(finished, true, 'the abort must be reported before the gated getConnection() returns')
 
-	// Open the barrier in a finally: a failure of any early check below must still let
-	// the gated getConnection() settle, or the raced close never runs.
+	// Open the barrier in a finally: a failure of any early check (including the race
+	// result below) must still let the gated getConnection() settle, or the raced close
+	// never runs.
 	try {
+		let timer!: ReturnType<typeof setTimeout>
+		const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
+		const finished = await Promise.race([run.then(() => true as const), deadline])
+		clearTimeout(timer)
+		assert.equal(finished, true, 'the abort must be reported before the gated getConnection() returns')
+
 		assert.equal(broken, 0, 'break() must not poison an idle connection')
 		assert.equal(sqlRan, 0, 'the cancelled call must not run any SQL')
 		const finishes = events.filter((e) => e.kind === 'finish') as FinishEvent[]
@@ -389,6 +394,12 @@ test('ora: execStream early abort closes without break() on an idle connection',
 		assert.equal(finishes[0]!.error?.kind, 'aborted', 'the finish must be kind aborted, not a query error')
 	} finally {
 		release()
+		// The aborted call must still settle once the barrier opens (bounded), so a
+		// regression that deferred the abort report cannot leave a pending promise behind.
+		let runTimer!: ReturnType<typeof setTimeout>
+		const runDeadline = new Promise<false>((resolve) => { runTimer = setTimeout(() => resolve(false), 2000) })
+		await Promise.race([run.catch(() => {}), runDeadline])
+		clearTimeout(runTimer)
 	}
 
 	// Now let the raced getConnection() settle: the connection is returned to the pool
@@ -478,23 +489,30 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 		await exec('SELECT 1 AS p FROM dual', [])
 	})
 
-	// Wait (bounded) for the hold to actually claim its slot, racing the hold's own
-	// completion: if the hold fails before its callback runs (a connect error),
-	// holdClaimed never resolves and an unbounded await would hang the test forever.
-	let timer!: ReturnType<typeof setTimeout>
-	const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000) })
-	const claimed = await Promise.race([holdClaimed.then(() => true as const), hold.then(() => false as const, () => false as const), deadline])
-	clearTimeout(timer)
-	assert.equal(claimed, true, 'slot #1 must be captured by the hold before the second query, not fail before the callback runs')
-
 	let holdRes: Awaited<typeof hold> | undefined
 	try {
+		// Wait (bounded) for the hold to actually claim its slot, racing the hold's own
+		// completion: if the hold fails before its callback runs (a connect error),
+		// holdClaimed never resolves and an unbounded await would hang the test forever.
+		let timer!: ReturnType<typeof setTimeout>
+		const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000) })
+		const claimed = await Promise.race([holdClaimed.then(() => true as const), hold.then(() => false as const, () => false as const), deadline])
+		clearTimeout(timer)
+		assert.equal(claimed, true, 'slot #1 must be captured by the hold before the second query, not fail before the callback runs')
+
 		const r2 = await db.exec('SELECT 1 AS p FROM dual', [])
 		assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
 		if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
 	} finally {
 		releaseHold() // always release slot #1, even if the second query failed
-		holdRes = await hold // and always await the hold so its slot returns to the pool
+		// Always await the hold (bounded) so its slot returns to the pool; a stuck hold
+		// reports instead of hanging the test after the gate opened.
+		let holdTimer!: ReturnType<typeof setTimeout>
+		holdRes = await Promise.race([
+			hold,
+			new Promise<never>((_, reject) => { holdTimer = setTimeout(() => reject(new Error('hold did not settle after its gate opened')), 5000) }),
+		])
+		clearTimeout(holdTimer)
 	}
 	assert.equal(holdRes!.ok, true, holdRes!.ok ? '' : holdRes!.error.message)
 })
@@ -645,10 +663,11 @@ test('ora: oracleReferencingNames folds unquoted and keeps quoted names', () => 
 	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING NEW AS fake" FOR EACH ROW'), { quoted: [], unquoted: [] })
 })
 
-// A quoted correlation name must not be hit by an unquoted reference: for NEW AS "Foo",
-// the reference :Foo is an unquoted identifier and means FOO, not the quoted "Foo", so it
-// stays a bind (and therefore requires a matching param). The converse holds too - a quoted
-// :"NEW" reference is not the unquoted default correlation and must bind instead.
+// A reference resolves to a correlation name only when the two case-normalized forms are equal:
+// unquoted identifiers fold to uppercase, quoted ones keep their case. For NEW AS "Foo" the
+// reference :Foo folds to FOO while the quoted "Foo" keeps Foo, so they differ and :Foo stays
+// a bind (requiring a matching param). A quoted :"NEW" keeps NEW, equal to the folded default
+// NEW correlation, so it is not a bind.
 test('ora: quoted correlation names match unquoted references only when the case aligns', () => {
 	// :Foo is an unquoted reference and folds to FOO; the quoted correlation "Foo" stays
 	// Foo, so FOO != Foo and :Foo remains a bind (a param must be present).
@@ -833,15 +852,18 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 	const started = await Promise.race([secondReadStartedP.then(() => true as const), deadline])
 	clearTimeout(timer)
 
-	// Open the gate in a finally: a failed check below must still let the blocked second
-	// read proceed, or the background read stays unfinished and holds the event loop.
+	// Open the gate and await the run no matter how the checks end: a failed check must
+	// still let the blocked second read proceed and settle, or the background read stays
+	// unfinished and holds the event loop while the test restores its mocks.
+	let checkError: unknown
 	try {
 		assert.equal(started, true, 'the second read must start while the first chunk is being streamed')
 		const delivered = events.filter((e): e is RowEvent => e.kind === 'row').map((e) => e.row)
 		assert.deepEqual(delivered, [{ A: 1 }, { A: 2 }], 'the first chunk rows must be delivered before the second read returns')
-	} finally {
-		releaseSecond()
+	} catch (err) {
+		checkError = err
 	}
+	releaseSecond()
 
 	// Bound the wait for run so a stuck read cannot hang the test: the gate was already
 	// opened above, so run can only stay pending on a real regression.
@@ -849,6 +871,8 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 	const runDeadline = new Promise<false>((resolve) => { runTimer = setTimeout(() => resolve(false), 1000) })
 	const finishedRun = await Promise.race([run.then(() => true as const), runDeadline])
 	clearTimeout(runTimer)
+
+	if (checkError !== undefined) throw checkError // a check failure wins over a cleanup hang
 	assert.equal(finishedRun, true, 'the streaming run must settle after the second read is released')
 
 	const rows = events.filter((e): e is RowEvent => e.kind === 'row')

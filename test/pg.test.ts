@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
 import { Pool, Query, type PoolClient } from 'pg'
 import { DbConnection } from '../src/index'
 import { PgAdapter, toSchema } from '../src/db/adapters/pg'
@@ -33,6 +34,21 @@ async function within(p: Promise<unknown>, ms: number, what: string): Promise<vo
 		await Promise.race([p, deadline])
 	} finally {
 		clearTimeout(timer)
+	}
+}
+
+// Like within(), but returns the awaited value and races against a real wall-clock timer
+// from node:timers (unaffected by t.mock.timers), so it also works inside tests that mock
+// setTimeout to drive a deadline.
+async function boundedReal<T>(p: Promise<T>, what: string, ms = 5_000): Promise<T> {
+	let timer: ReturnType<typeof realSetTimeout> | undefined
+	const deadline = new Promise<never>((_, reject) => {
+		timer = realSetTimeout(() => reject(new Error(`${what} did not settle within ${ms}ms`)), ms)
+	})
+	try {
+		return await Promise.race([p, deadline])
+	} finally {
+		realClearTimeout(timer)
 	}
 }
 
@@ -135,22 +151,25 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const rPromise = adapter.execTxDynamic(async () => { bodyEntered = true; throw new Error('body must not run') }, 50)
+	let r: Awaited<typeof rPromise>
 	try {
 		await connectP // connect() is in flight; the client-issue barrier is still closed
 		await t.mock.timers.tick(50) // the deadline fires while connect() hangs
+		// The deadline alone — not a completed connect() — must settle the transaction, so
+		// await it while the barrier is still closed: a regression that defers the timeout
+		// result until teardown would hang this bounded wait instead of silently passing.
+		r = await boundedReal(rPromise, 'the deadline to settle the transaction before connect() returns')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'timeout')
 	} finally {
 		// Always unblock the late connect() so the healthy client it delivers is returned
-		// and released, even if an assertion below throws - otherwise nothing dangles.
+		// and released, even if an assertion above throws - otherwise nothing dangles.
 		releaseGate()
 	}
-	const r = await rPromise
-
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'timeout')
 
 	// Let connect() finish: the body resumes on an already-aborted signal and must
 	// return the healthy client to the pool, since the abort event will not fire again.
-	await releasedP
+	await boundedReal(releasedP, 'the late-arriving client to be released')
 
 	assert.equal(released, 1)
 	assert.equal(destroyed, 0)

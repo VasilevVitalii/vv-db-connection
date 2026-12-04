@@ -183,9 +183,9 @@ test('pg: a dollar-quoted string with a non-ASCII tag is still one string', () =
 
 // The test above exercises a non-ASCII tag's body, not its boundary: a $ directly after a
 // non-ASCII identifier character must not open a dollar-quote, or the :x after it would be
-// swallowed as dollar-quoted text and stay unbound. The negative lookbehind covers \p{L}, so
-// the first $t$ (after 'а') is code, the trailing lone $t$ is an unterminated opener that
-// falls through, and :x still binds.
+// swallowed as dollar-quoted text and stay unbound. The negative lookbehind covers
+// Unicode identifier boundaries, so the first $t$ (after 'а') is code, the trailing lone $t$
+// is an unterminated opener that falls through, and :x still binds.
 test('pg: a $ right after a non-ASCII identifier char is not a dollar-quote opener', () => {
 	assert.equal(pgRewrite('SELECT цена$t$ :x $t$'), 'SELECT цена$t$ @x $t$')
 })

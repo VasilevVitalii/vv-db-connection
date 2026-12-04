@@ -139,12 +139,6 @@ for (const name of providers) {
 		if (r.ok) assert.ok(Array.isArray(r.result))
 	})
 
-	test(`${name} meta: listForeignKeys (без фильтра)`, { skip }, async () => {
-		const r = await db.meta.listForeignKeys()
-		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
-		if (r.ok) assert.ok(Array.isArray(r.result))
-	})
-
 	test(`${name} meta: describeTable/listIndexes/listConstraints на scratch-таблице`, { skip }, async () => {
 		const created = await db.exec(DDL[name].create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)

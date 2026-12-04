@@ -113,6 +113,7 @@ test('mssql: execStream sets arrayRowMode and decodes the positional row', async
 	assert.equal(rows.length, 1, 'exactly one row is emitted')
 	assert.deepEqual(rows[0]!.row, { id: 1, name: 'a' }, 'the positional row is decoded to an object keyed by column name')
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'], 'the journal is schema, row, finish')
+	assert.equal(events[2]!.error, undefined, 'finish event must not have an error')
 })
 
 // With positional metadata the adapter can see two result columns sharing an alias and

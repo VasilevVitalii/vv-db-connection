@@ -102,7 +102,7 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 // the socket is ripped and the call fails as kind 'connect' promptly. attach() is mocked to
 // never answer and the deadline is driven with mock timers - no real network is involved.
 test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
-	t.mock.timers.enable(['setTimeout'])
+	t.mock.timers.enable({ apis: ['setTimeout'] })
 	guardFbConnection(t)
 	let destroyed = 0
 	let attachStarted!: () => void
@@ -192,7 +192,7 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 	const a = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 	const b = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 
-	const [ra, rb] = await Promise.all([a, b])
+	const [ra, rb] = await bounded(Promise.all([a, b]), 'both attaches to tear down')
 	assert.equal(ra.ok, false)
 	if (!ra.ok) assert.equal(ra.error.kind, 'connect')
 	assert.equal(rb.ok, false)
@@ -209,16 +209,39 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 	guardFbConnection(t)
 	let dropped = 0
 	let savedCb!: (err: unknown, db: unknown) => void
+	let attachStarted!: () => void
+	const attachEntered = new Promise<void>((resolve) => { attachStarted = resolve })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: null as { destroy(): void } | null }
+
+	t.mock.timers.enable({ apis: ['setTimeout'] })
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
 		savedCb = cb
 		fbLive.connection = fakeDbConn
+		attachStarted()
 	})
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
-	const r = await p // waits out the connect timeout (50ms); the attach is now settled
+
+	// Wait for the explicit signal that attach() ran, then flush microtasks so the
+	// connectTimeout timer — armed synchronously inside attach() — is registered before
+	// the clock advances (the same pattern as the stuck-attach test above). The bound
+	// uses the real (unmocked) timer from node:timers so a mock that never runs fails
+	// loudly instead of hanging the suite.
+	let timer: ReturnType<typeof realSetTimeout> | undefined
+	const deadline = new Promise<never>((_, reject) => {
+		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
+	})
+	try {
+		await Promise.race([attachEntered, deadline])
+	} finally {
+		realClearTimeout(timer)
+	}
+	await new Promise<void>((resolve) => process.nextTick(resolve))
+
+	t.mock.timers.tick(50) // the connect timeout fires; the attach is now settled
+	const r = await bounded(p, 'the connect timeout to settle the call')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	// the attach now completes late, with an open socket

@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/db/index'
 import type { TConnectionParam, TConnOra, TConnPg } from '../src/db/connection'
@@ -11,13 +11,20 @@ const unknown = { kind: 'unknown' } as unknown as TConnectionParam
 // is not the contract. Assert both the constructor and the message.
 const typeErrorWith = (msg: RegExp) => (e: unknown): boolean => e instanceof TypeError && msg.test((e as Error).message)
 
-// Flush pending microtasks (and their continuations) without advancing the mocked clock.
-// setImmediate hangs under t.mock.timers.enable(['setTimeout']) (Node 26), so use
-// process.nextTick rounds instead: each round drains the nextTick queue and then the
-// microtask queue, and three rounds cover the deepest settle chain used here
+// Flush pending microtasks (and their continuations) without advancing the mocked clock:
+// process.nextTick is never mocked, so each round drains the nextTick queue and then the
+// microtask queue; three rounds cover the deepest settle chain used here
 // (barrier resolve -> adapter return -> run.then -> slot/probe release).
 const flushMicrotasks = async (): Promise<void> => {
 	for (let i = 0; i < 3; i++) await new Promise((resolve) => process.nextTick(resolve))
+}
+
+// Node 20.11+ takes { apis } to mock only the listed timers; the array form is deprecated
+// there and on Node 26 enables the default set (incl. setImmediate), which hangs. The full
+// suite runs on Node 22 (CI) and 26 (local), both of which have the object form; the cast
+// is only because @types/node 18.19 predates the object signature.
+const enableTimers = (t: TestContext, apis: string[]): void => {
+	;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis })
 }
 
 
@@ -500,7 +507,7 @@ test('an aborted query marks the connection suspect (next query pings)', async (
 test('a ping ends on its finish even if the teardown hangs', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	const hangingTeardown = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -630,7 +637,7 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 test('a never-answering liveness ping is cut off at its deadline', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -816,6 +823,7 @@ test('a cancel while waiting on the ping ends the call as aborted (no query)', a
 test('a timed-out ping does not spawn a second probe over the unfinished one', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -833,8 +841,10 @@ test('a timed-out ping does not spawn a second probe over the unfinished one', a
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	now = 31_000
-	const r1 = await db.exec('SELECT 2', []) // pings, times out at the deadline, the query still runs
-	assert.equal(r1.ok, true)
+	const r1 = db.exec('SELECT 2', []) // idle -> ping; the ping hangs, so its deadline releases the waiter
+	await flushMicrotasks() // let the adapter load and arm the ping deadline
+	t.mock.timers.tick(30) // ping deadline (livenessTimeoutMs) fires, releasing the waiter
+	assert.equal((await r1).ok, true)
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the idle clock fired exactly one ping')
 
 	// The timed-out ping's adapter call is still unfinished (hanging forever): advance the
@@ -891,7 +901,7 @@ test('a success started before the suspicion does not clear it', async (t) => {
 test('a timed-out query holds its slot until the adapter call settles', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	let releaseX!: () => void
 	const gate = new Promise<void>((r) => { releaseX = r })
@@ -1062,7 +1072,7 @@ test('a connect failure publishes suspicion before the slot is released', async 
 test('an orphaned query releases its slot after the grace so liveness is not disabled', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',
@@ -1111,7 +1121,7 @@ test('an orphaned query releases its slot after the grace so liveness is not dis
 test('a late settle of an orphaned probe cannot release the next probe', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	let resolveP1!: () => void
 	let pingCount = 0
@@ -1331,7 +1341,7 @@ test('a cleanup error after a published finish does not re-answer it', async (t)
 test('a throwing _markUsed does not break the orphan grace (H1 regression)', { timeout: 5000 }, async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
-	t.mock.timers.enable(['setTimeout'])
+	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	const adapter = (): IDbAdapter => ({
 		versionQuery: () => 'SELECT 1',

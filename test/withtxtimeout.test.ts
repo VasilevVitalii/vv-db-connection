@@ -6,6 +6,14 @@ import { withTxTimeout } from '../src/db/helpers'
 // TIMEOUT (hiding the real error), and invalid deadlines were accepted silently - a
 // negative timeout fired at once, NaN disabled the timer entirely.
 
+// Flush the microtask queue repeatedly so a timer that fired during tick() has its whole
+// .then chain settled before we assert on `settled` - a single Promise.resolve() drains only
+// one round and can hide a premature firing. process.nextTick is not mocked, so it still
+// works under t.mock.timers.enable(['setTimeout']).
+const flushMicrotasks = async (): Promise<void> => {
+	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => process.nextTick(resolve))
+}
+
 test('withTxTimeout returns the body result when there is no deadline', async () => {
 	const r = await withTxTimeout(undefined, async () => ({ ok: true as const, result: 42 }))
 	assert.deepEqual(r, { ok: true, result: 42 })
@@ -138,10 +146,10 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) =
 		await Promise.resolve()
 		await t.mock.timers.tick(10) // budget spent, armCommitDeadline now runs
 		await t.mock.timers.tick(29) // t=39: a fresh full interval must not have fired
-		await Promise.resolve() // let the promise chain settle without advancing mock time
+		await flushMicrotasks() // let the promise chain settle without advancing mock time
 		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
 		await t.mock.timers.tick(1) // t=40: exactly timeoutMs after arming
-		await Promise.resolve() // the deadline settlement must already be visible after a flush
+		await flushMicrotasks() // the deadline settlement must already be visible after a flush
 		const r = await rPromise
 		assert.equal(settled, true, 'the call must settle at the hard deadline')
 		assert.equal(r.ok, false)

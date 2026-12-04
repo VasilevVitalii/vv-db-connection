@@ -38,7 +38,7 @@ test('ora: poolMin is checked against the effective poolMax default', () => {
 
 test('withTxTimeout: an external abort during the commit phase carries COMMIT_ABORTED', async () => {
 	const ac = new AbortController()
-	const r = await withTxTimeout<unknown>(undefined, async (signal, armCommitDeadline, commitConfirmed) => {
+	const r = await withWatchdog(withTxTimeout<unknown>(undefined, async (signal, armCommitDeadline, commitConfirmed) => {
 		armCommitDeadline()
 		// A synchronous handler of the internal abort re-enters commitConfirmed(): the
 		// COMMIT phase is read and fixed before abort() notifies subscribers, so this
@@ -47,7 +47,7 @@ test('withTxTimeout: an external abort during the commit phase carries COMMIT_AB
 		ac.abort(new Error('cancel mid-commit'))
 		await new Promise<never>(() => {})
 		return { ok: true as const, result: undefined }
-	}, ac.signal)
+	}, ac.signal), 2_000, 'the commit-phase abort did not settle in time')
 	assert.equal(r.ok, false)
 	if (!r.ok) {
 		assert.equal(r.error.kind, 'aborted')
@@ -62,7 +62,7 @@ test('withTxTimeout: an external abort before the commit phase keeps the plain A
 		return { ok: true as const, result: 1 }
 	}, ac.signal)
 	ac.abort(new Error('cancel before commit'))
-	const res = await p
+	const res = await withWatchdog(p, 2_000, 'the pre-commit abort did not settle in time')
 	assert.equal(res.ok, false)
 	if (!res.ok) {
 		assert.equal(res.error.kind, 'aborted')
@@ -99,9 +99,9 @@ test('version/ping/execTxDynamic end as aborted when the signal aborts during th
 		}
 		const ac = new AbortController()
 		const p = call(db, ac.signal)
-		await loadStarted
+		await withWatchdog(loadStarted, 2_000, 'the adapter load never started')
 		ac.abort()
-		const r = await p
+		const r = await withWatchdog(p, 2_000, 'the aborted call did not settle in time')
 		assert.equal(r.ok, false)
 		assert.equal((r.error as TDbError).kind, 'aborted')
 	}
@@ -144,7 +144,7 @@ test('fb: an attach that answers with neither an error nor a connection is rejec
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => { cb(null, undefined) })
 	const adapter = new FbAdapter(fbConn())
 	const events: TDbStreamEvent[] = []
-	await adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e))
+	await withWatchdog(adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e)), 2_000, 'the fb attach did not settle in time')
 	assert.equal(events.length, 1)
 	const fin = events[0] as { kind: 'finish'; error?: TDbError }
 	assert.equal(fin.kind, 'finish')
@@ -164,7 +164,7 @@ test('mssql: a rejected streaming query promise still ends the call with one fin
 	const adapter = new MssqlAdapter(mssqlConn())
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
 	const events: TDbStreamEvent[] = []
-	await adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e))
+	await withWatchdog(adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e)), 2_000, 'the mssql stream did not settle in time')
 	assert.equal(events.length, 1)
 	const fin = events[0] as { kind: 'finish'; error?: TDbError }
 	assert.equal(fin.kind, 'finish')
@@ -525,4 +525,27 @@ test('meta: fb listIndexes resolves the table name by exact match before the UPP
 	assert.equal(tableParam?.value, 'Foo', 'the index query must bind the resolved exact name')
 	// The case-insensitive fallback resolution must not run once the exact match hit.
 	assert.ok(!fb.statements.some((s) => s.includes('UPPER(')), 'no UPPER() fallback may run after an exact match')
+})
+
+test('meta: fb listIndexes binds the case-insensitive resolution result, not the requested name', async () => {
+	// The exact-match query misses ([]), the UPPER() fallback returns a different-case name,
+	// and the index query must bind THAT name. A listIndexes that ignored the resolver and
+	// bound the requested 'foo' straight into the index query would pass the exact-match
+	// test above but fail here, since the mock returns nothing for a raw 'foo' index row.
+	const fb = captureDb((statement) => {
+		if (statement.includes('WHERE r.RDB$RELATION_NAME = :table')) return [] // exact match misses
+		if (statement.includes('UPPER(r.RDB$RELATION_NAME)')) return [{ relation_name: 'FOO' }] // CI fallback returns the stored case
+		if (statement.includes('WHERE idx.RDB$RELATION_NAME = :table')) return [{ name: 'idx_foo', unique_flag: 0, index_type: 0, column_name: 'id' }]
+		return []
+	})
+	const r = await fbCatalog.listIndexes(fb.db, { schema: null, table: 'foo' })
+	assert.equal(r.ok, true)
+	if (r.ok) assert.equal(r.result.length, 1)
+	// The exact match missed, so the case-insensitive fallback must have run.
+	assert.ok(fb.statements.some((s) => s.includes('UPPER(r.RDB$RELATION_NAME)')), 'the UPPER() fallback must run when the exact match misses')
+	// The index query must bind the name the resolver returned, not the raw request.
+	const indexCall = fb.calls.find((c) => c.statement.includes('WHERE idx.RDB$RELATION_NAME = :table'))
+	assert.ok(indexCall, 'the index query must be issued')
+	const tableParam = (indexCall!.params as Array<{ name: string; value: unknown }>).find((p) => p.name === 'table')
+	assert.equal(tableParam?.value, 'FOO', 'the index query must bind the case-insensitive resolution result, not the requested name')
 })

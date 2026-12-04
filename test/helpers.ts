@@ -39,6 +39,28 @@ export async function loadConnections(): Promise<Record<TProvider, TConnectionPa
 		throw err
 	}
 	const c = JSON.parse(raw) as TConnectRaw
+	// Validate the parsed shape so a malformed .connect.json fails loudly with the provider
+	// and field named, instead of surfacing later as a misleading socket error: a string port
+	// would make reachable() reject the promise rather than answer false, and a missing
+	// credential would only surface once a test actually tries to connect.
+	const reqStr = (provider: string, field: string, v: unknown): string => {
+		if (typeof v !== 'string' || v.length === 0) throw new Error(`invalid ${provider}.${field}: expected a non-empty string`)
+		return v
+	}
+	const reqPort = (provider: string, v: unknown): number => {
+		if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 65535) throw new Error(`invalid ${provider}.port: expected an integer in 1..65535`)
+		return v
+	}
+	for (const provider of ['mssql', 'pg', 'ora', 'fb'] as const) {
+		const e = c[provider] as unknown
+		if (e == null || typeof e !== 'object') throw new Error(`invalid ${provider}: expected an object`)
+		const o = e as Record<string, unknown>
+		reqStr(provider, 'host', o.host)
+		reqStr(provider, 'login', o.login)
+		reqStr(provider, 'password', o.password)
+		reqPort(provider, o.port)
+		reqStr(provider, provider === 'ora' ? 'service' : 'base', o[provider === 'ora' ? 'service' : 'base'])
+	}
 	return {
 		mssql: { kind: 'mssql', server: c.mssql.host, port: c.mssql.port, database: c.mssql.base, auth: { kind: 'mssql', user: c.mssql.login, password: c.mssql.password } },
 		pg:    { kind: 'pg', host: c.pg.host, port: c.pg.port, database: c.pg.base, user: c.pg.login, password: c.pg.password },
@@ -128,12 +150,15 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// alive, so without this the test process never exits cleanly.
 	after(async () => { await db.close() })
 
-	// The scratch table gets a run-unique name; the DML factory receives it directly, so no
-	// string search/replace can rewrite an unrelated identifier or literal. The name stays a
-	// dialect-safe identifier of bounded length (Oracle caps unquoted names at 30 chars), and
+	// Each test owns its own scratch table: a stale leftover from one test's failed DROP must
+	// not make the next test's CREATE collide. The DML factory receives the fresh name directly,
+	// so no string search/replace can rewrite an unrelated identifier or literal. The name stays
+	// a dialect-safe identifier of bounded length (Oracle caps unquoted names at 30 chars), and
 	// the factory builds the table WITHOUT IF NOT EXISTS so a collision aborts before any write.
-	const table = scratchName(`vv_ra_${name}`)
-	const { create, insert, update, del, drop } = makeDml(table)
+	const newTable = (): TDmlScenario & { table: string } => {
+		const table = scratchName(`vv_ra_${name}`)
+		return { table, ...makeDml(table) }
+	}
 
 	test(`${name} ping`, { skip }, async () => {
 		const r = await db.ping()
@@ -165,21 +190,25 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		const kinds: string[] = []
 		let schemaLen = -1
 		let rows = 0
+		let row: Record<string, unknown> | null = null
 		await db.execStream(selectOne, [{ name: 'v', value: 'hello' }], (ev) => {
 			if (ev.kind === 'schema') { kinds.push('schema'); schemaLen = ev.schema.length }
-			else if (ev.kind === 'row') { kinds.push('row'); rows++ }
+			else if (ev.kind === 'row') { kinds.push('row'); rows++; row = ev.row }
 			else if (ev.kind === 'rowsAffected') { kinds.push('rowsAffected') }
 			else if (ev.kind === 'finish') { kinds.push('finish'); if (ev.error) kinds.push(`finish(${ev.error.message})`) }
 		})
 		assert.deepEqual(kinds, ['schema', 'row', 'finish'])
 		assert.equal(schemaLen, 1)
 		assert.equal(rows, 1)
+		assert.ok(row, 'the stream must deliver a row event')
+		assert.deepEqual(Object.values(row!), ['hello'], 'the row must carry exactly the bound value')
 	})
 
 	// A committed transaction must actually persist its writes, and a rolled-back one must
 	// discard them - a SELECT-only body proves neither. Both insert into the scratch table
 	// and verify the row count with a SEPARATE query after the transaction settles.
 	test(`${name} execTxDynamic commit persists the row`, { skip }, async () => {
+		const { table, create, insert, drop } = newTable()
 		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
@@ -196,6 +225,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	})
 
 	test(`${name} execTxDynamic rollback on throw discards the row`, { skip }, async () => {
+		const { table, create, insert, drop } = newTable()
 		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
@@ -239,6 +269,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// review2 §2.3: DML streams an empty schema, then a rowsAffected count, then
 	// finish - never a row - and exec() exposes the same count on its buffered result.
 	test(`${name} rowsAffected on DML`, { skip }, async () => {
+		const { table, create, insert, update, del, drop } = newTable()
 		const collect = async (sql: string) => {
 			const kinds: string[] = []
 			let count = -1
@@ -282,6 +313,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// unified the contract across all four dialects: DML reports rowsAffected, a SELECT
 	// leaves it unset (its row count is not a "rows affected" count).
 	test(`${name} execTxDynamic reports rowsAffected for DML and returns the value`, { skip }, async () => {
+		const { table, create, insert, update, del, drop } = newTable()
 		const created = await db.exec(create, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
