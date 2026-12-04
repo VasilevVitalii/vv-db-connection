@@ -175,7 +175,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			),
 			queryRows(
 				db,
-				`SELECT c.column_id AS position, c.name AS name, ty.name AS data_type,
+				`SELECT c.column_id AS position, c.name AS name, CASE WHEN ty.is_user_defined = 1 THEN QUOTENAME(SCHEMA_NAME(ty.schema_id)) + '.' + QUOTENAME(ty.name) ELSE ty.name END AS data_type,
 				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
 				        c.is_nullable AS is_nullable, COALESCE(dc.definition, tydc.definition) AS inline_default, COALESCE(sm.definition, tysm.definition) AS standalone_default,
@@ -221,7 +221,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		}
 
 		const headRow = head.result[0]!
-		const objectType: 'table' | 'view' = S(headRow, 'object_type') === 'V' ? 'view' : 'table'
+		const objectType: 'table' | 'view' = S(headRow, 'object_type')?.trim() === 'V' ? 'view' : 'table'
 		const comment = S(headRow, 'comment')
 		const pkNames = pk.result.map((r) => String(r.name))
 

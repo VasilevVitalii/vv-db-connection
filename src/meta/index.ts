@@ -74,10 +74,13 @@ function getCatalog(kind: TDbKind): CatalogAdapter {
 	// Own-property check: a plain lookup like catalogs['constructor'] finds
 	// Object.prototype's member and would return it as if it were a catalog, so an unknown
 	// kind named after a prototype member threw a TypeError instead of answering TResult.
-	// String guard: property-key coercion is not side-effect-free — an object coerces via
-	// Symbol.toPrimitive/toString/valueOf (which may throw), a bigint stringifies, and a
-	// Symbol throws outright. The guard keeps non-strings off both paths; the separate
-	// thrower is JSON.stringify in unsupportedCatalog below.
+	// String guard: adapters are keyed by string kind only, so non-string kinds are
+	// rejected up front. Property-key coercion is not side-effect-free — an object
+	// coerces via Symbol.toPrimitive/toString/valueOf (which may throw) and a bigint
+	// stringifies — so the guard keeps such coercion off both paths. (A Symbol is a
+	// legal property key in JS, including in Object.hasOwn; it is an unsupported kind
+	// here, not a thrower.) The separate thrower is JSON.stringify in
+	// unsupportedCatalog below.
 	const catalog = typeof kind === 'string' && Object.hasOwn(catalogs, kind)
 		? (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
 		: undefined

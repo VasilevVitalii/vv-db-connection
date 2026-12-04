@@ -115,3 +115,35 @@ function fbCategory(t: string): TypeCategory {
 	if (['timestamp', 'timestamp with time zone'].includes(t)) return 'timestamp'
 	return 'other'
 }
+
+// Классификация pg-типа по OID базового типа (после разворачивания домена). Имя из
+// format_type() зависит от search_path и может выдать встроенное имя (text) для
+// пользовательского типа (app.text); OID встроенных типов фиксирован в каталоге,
+// а пользовательские всегда >= 16384, поэтому классификация по OID однозначна.
+const PG_TYPE_OID: Readonly<Record<number, TypeCategory>> = {
+	16: 'boolean', // bool
+	17: 'binary', // bytea
+	20: 'integer', // int8
+	21: 'integer', // int2
+	23: 'integer', // int4
+	25: 'string', // text
+	700: 'float', // float4 / real
+	701: 'float', // float8 / double precision
+	790: 'decimal', // money
+	1042: 'string', // bpchar / char(n)
+	1043: 'string', // varchar
+	1082: 'date',
+	1083: 'time',
+	1114: 'timestamp',
+	1184: 'timestamp', // timestamptz
+	1266: 'time', // timetz
+	1700: 'decimal', // numeric
+	// Массивы встроенных типов.
+	1000: 'boolean', 1001: 'binary', 1005: 'integer', 1007: 'integer', 1009: 'string',
+	1014: 'string', 1015: 'string', 1016: 'integer', 1021: 'float', 1022: 'float',
+	1115: 'timestamp', 1182: 'date', 1183: 'time', 1185: 'timestamp', 1231: 'decimal',
+	1270: 'time', 791: 'decimal',
+}
+export function pgCategoryByOid(oid: number | null | undefined): TypeCategory {
+	return oid == null ? 'other' : PG_TYPE_OID[oid] ?? 'other'
+}

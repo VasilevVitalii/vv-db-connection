@@ -12,7 +12,7 @@ import type {
 	TableRef,
 	TriggerInfo,
 } from './types'
-import { queryRows, typeCategory } from './common'
+import { queryRows, pgCategoryByOid } from './common'
 
 const p = (name: string, value: unknown): TDbParam => ({ name, value })
 const S = (r: Record<string, unknown>, k: string): string | null => (r[k] == null ? null : String(r[k]))
@@ -134,7 +134,7 @@ export const pgCatalog: CatalogAdapter = {
 				        END AS data_type,
 				        t.typname AS udt_name,
 				        format_type(a.atttypid, a.atttypmod) AS fmt_type,
-				        format_type(bt.oid, NULL) AS base_fmt,
+				        bt.oid AS base_oid,
 				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
 				        information_schema._pg_numeric_precision(bt.oid, bt.eff_typmod) AS num_precision,
 				        information_schema._pg_numeric_scale(bt.oid, bt.eff_typmod) AS num_scale,
@@ -213,7 +213,7 @@ export const pgCatalog: CatalogAdapter = {
 			const dataType = pgDataType(String(r.data_type), S(r, 'udt_name'), S(r, 'fmt_type'))
 			// Категория и размеры — от базового типа (у домена и его имени своих нет);
 			// dataType при этом сохраняет объявленное имя (домен, quoted identifier).
-			const cat = typeCategory('pg', S(r, 'base_fmt') ?? dataType)
+			const cat = pgCategoryByOid(N(r, 'base_oid'))
 			return {
 				position: N(r, 'position') ?? 0,
 				name: String(r.name),
@@ -256,7 +256,7 @@ export const pgCatalog: CatalogAdapter = {
 			filters.push('(c1.relname = :table OR c2.relname = :table)')
 			params.push(p('table', o.table))
 		}
-		const fkWhere = `con.contype = 'f'${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
+		const fkWhere = `con.contype = 'f' AND NOT (con.conparentid <> 0 AND c2.relispartition)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
 
 		const [meta, cols] = await Promise.all([
 			queryRows(

@@ -208,6 +208,24 @@ function checkPredicate(source: string): string {
 				}
 				i++
 			}
+		} else if (ch === '"') {
+			// Идентификатор в двойных кавычках: скобки внутри не меняют depth, "" — экранированная кавычка.
+			i++
+			while (i < s.length) {
+				if (s[i] === '"') {
+					if (s[i + 1] === '"') { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if ((ch === 'q' || ch === 'Q') && s[i + 1] === "'") {
+			// Альтернативная строка Firebird q'...': разделитель — один символ или парная скобка.
+			const d = s[i + 2]
+			const close = d === '{' ? '}' : d === '[' ? ']' : d === '(' ? ')' : d === '<' ? '>' : d
+			i += 3
+			while (i < s.length && !(s[i] === close && s[i + 1] === "'")) i++
+			if (i < s.length) i += 2
 		} else if (ch === '-' && s[i + 1] === '-') {
 			while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++
 		} else if (ch === '/' && s[i + 1] === '*') {
