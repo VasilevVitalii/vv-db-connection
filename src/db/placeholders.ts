@@ -22,20 +22,37 @@ export const SQL_ATOM =
 // rest of the identifier (and a :name right after a ]] pair) as code.
 export const SQL_ATOM_MSSQL = new RegExp(`\\[(?:[^\\]]|\\]\\])*\\]|${SQL_ATOM.source}`)
 
+// A pg unquoted-identifier / dollar-quote-tag character, per the server's byte-level
+// scanner classes (ident_start = [A-Za-z\200-\377_], ident_cont = [A-Za-z\200-\377_0-9\$]):
+// \200-\377 covers every byte >= 0x80, so ANY non-ASCII code point - not only a Unicode
+// letter/mark/digit - continues an identifier (e.g. $🙂$ is a valid tag). Kept as source
+// fragments so the substitution atoms and maskBlockComments share one definition, or the
+// two passes would disagree about where a pg identifier/tag ends.
+const PG_IDENT_START = '[A-Za-z_\\x80-\\u{10FFFF}]'
+const PG_IDENT_CONT = '[A-Za-z0-9_$\\x80-\\u{10FFFF}]'
+// A dollar-quote tag follows unquoted-identifier rules but cannot contain $ (it is the
+// delimiter), so its body drops the $ that PG_IDENT_CONT allows.
+const PG_TAG_BODY = '[A-Za-z0-9_\\x80-\\u{10FFFF}]'
+// Just the OPENING $tag$ (or $$) of a dollar-quote, used by maskBlockComments to find the
+// tag and then locate the closer with indexOf. Shares PG_IDENT_START/PG_TAG_BODY with
+// PG_DOLLAR_QUOTE so the two passes agree on what a tag is.
+const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_BODY}*)?\$`, 'u')
+
 // SQL_ATOM plus pg's escape strings (E'' or e''), the one place where a backslash does
-// escape the next character: E'C:\' holds a single backslash, not the end of the string.
+// escape the next character: E'C:\\' holds a single backslash, not the end of the string.
 // The escape branch is `\\[\s\S]` (not `\\.`) so a backslash immediately before a line
 // break - an escaped newline - is consumed too. The leading E/e must stand alone - a typed
 // literal like date'...' or time'...' ends in 'e' too, so without the lookbehind its
-// leading token would be mistaken for an E-string. The lookbehind excludes Unicode letters
-// and digits too, since pg identifiers allow non-ASCII letters that ASCII `\w` misses.
-const PG_ESCAPE_STRING = /(?<![\p{L}\p{M}\p{N}_$])[Ee]'(?:[^'\\]|\\[\s\S]|'')*'/u
+// leading token would be mistaken for an E-string. The lookbehind excludes identifier
+// characters (PG_IDENT_CONT), so an E after any non-ASCII identifier character is not
+// mistaken for a string start.
+const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'`, 'u')
 // pg's dollar-quoted strings ($tag$...$tag$, or the empty tag $$...$$): the tag is
 // back-referenced so the closer must match the opener, and - like an unquoted identifier -
-// may contain non-ASCII letters and digits. This is pg-only - in mssql, oracle and firebird
+// may contain any non-ASCII character. This is pg-only - in mssql, oracle and firebird
 // a $ is an ordinary character, so $tag$...$tag$ is code and a :name inside it is still a
 // placeholder.
-const PG_DOLLAR_QUOTE = /(?<![\p{L}\p{M}\p{N}_$])\$(?<tag>[\p{L}_][\p{L}\p{M}\p{N}_]*)?\$[\s\S]*?\$\k<tag>\$/u
+const PG_DOLLAR_QUOTE = new RegExp(String.raw`(?<!${PG_IDENT_CONT})\$(?<tag>${PG_IDENT_START}${PG_TAG_BODY}*)?\$[\s\S]*?\$\k<tag>\$`, 'u')
 export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QUOTE.source}|${SQL_ATOM.source}`, 'u')
 
 // Oracle's and Firebird's alternative quoting: q'[text]' for any bracket, or q'XtextX'
@@ -62,15 +79,13 @@ export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE_ORA.source}|${SQL_ATOM.source}
 const Q_QUOTE_FB = /(?<![\p{L}\p{M}\p{N}_$])[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/u
 export const SQL_ATOM_FB = new RegExp(`${Q_QUOTE_FB.source}|${SQL_ATOM.source}`, 'u')
 
-// pg identifiers (and dollar-quote tags) may contain non-ASCII letters/digits and
-// combining marks (a letter-with-diacritic spelled as base + combining mark); JS `\w` is
-// ASCII-only, so an identifier-char test must also accept any Unicode letter, combining
-// mark or digit. `$` is included the same way the atoms' lookbehind excludes it. The test
-// reads the character ENDING at index i as a full code point, so a letter outside the BMP
-// (a surrogate pair) is tested whole - a lone high surrogate would fail `\p{L}` and make
-// the masking pass disagree with the substitution pass about where a pg identifier/tag
-// ends. The `\p{M}` (combining marks) must match the PG_ESCAPE_STRING / PG_DOLLAR_QUOTE /
-// maskBlockComments dollar-quote char sets — keep them in sync.
+// pg identifiers (and dollar-quote tags) may contain ANY non-ASCII code point - the server's
+// scanner classes treat every byte >= 0x80 as an identifier character, so JS `\w` (ASCII-only)
+// and even `\p{L}\p{M}\p{N}` (letters/marks/digits only) both under-match: a symbol like 🙂 or
+// punctuation like · continues an identifier. `$` is included the same way the atoms' lookbehind
+// excludes it. The test reads the character ENDING at index i as a full code point, so a code
+// point outside the BMP (a surrogate pair) is tested whole, keeping the masking pass in
+// agreement with the substitution pass (which shares PG_IDENT_START/PG_IDENT_CONT/PG_TAG_BODY).
 function isIdentifierChar(sql: string, i: number): boolean {
 	const lo = sql.charCodeAt(i - 1)
 	const c =
@@ -79,7 +94,7 @@ function isIdentifierChar(sql: string, i: number): boolean {
 			: sql.charAt(i - 1)
 	if (c === '') return false
 	if (/[\w$]/.test(c)) return true
-	return /[\p{L}\p{M}\p{N}]/u.test(c)
+	return /[^\x00-\x7F]/u.test(c)
 }
 
 // Index just past the end of a line comment that begins with `--` at sql[i]. The comment
@@ -108,11 +123,13 @@ export function lineCommentEnd(sql: string, i: number): number {
 // pg passes SQL_ATOM_PG so its E'' strings are treated as strings, the other dialects use
 // the default SQL_ATOM, where a backslash is an ordinary character.
 // The scan regex is `atom` plus the placeholder alternative; rebuilding it on every call
-// recompiles on each exec (and in a transaction, on every statement). Cache by atom - the
-// atom set is closed (SQL_ATOM, SQL_ATOM_PG, SQL_ATOM_ORA, SQL_ATOM_MSSQL), so the cache
-// stays tiny. String.replace gathers every match of a global regex before it invokes the
-// first callback, so fn may re-enter mapPlaceholders freely: once a callback runs, the
-// outer scan's lastIndex is no longer consulted.
+// recompiles on each exec (and in a transaction, on every statement). String.replace gathers
+// every match of a global regex before it invokes the first callback, so fn may re-enter
+// mapPlaceholders freely: once a callback runs, the outer scan's lastIndex is no longer
+// consulted. Only the closed set of built-in dialect atoms is cached (see BUILTIN_ATOMS): a
+// caller-supplied atom is still compiled and honored, just not stored, so an unbounded stream
+// of arbitrary atoms cannot grow the map for the life of the process.
+const BUILTIN_ATOMS = new Set([SQL_ATOM, SQL_ATOM_PG, SQL_ATOM_ORA, SQL_ATOM_MSSQL, SQL_ATOM_FB])
 const scanCache = new Map<string, RegExp>()
 function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	// The atom is always one of the dialect atoms (SQL_ATOM[_PG|_ORA|_MSSQL|_FB]), which
@@ -123,18 +140,20 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	if (atom.flags !== '' && atom.flags !== 'u') {
 		throw new TypeError(`scanFor: unsupported atom flags "${atom.flags}" (only "u" is allowed)`)
 	}
+	const cacheable = BUILTIN_ATOMS.has(atom)
 	const key = `${quoted ? 'q' : 'n'}:${atom.source}:${atom.flags}`
-	let scan = scanCache.get(key)
-	if (scan === undefined) {
-		// `quoted` adds a quoted bind-name alternative (:"name"). Only Oracle has quoted
-		// bind names: the name may contain spaces and characters a plain identifier cannot,
-		// and the caller matches it case-preserved. It runs after the plain alternative so
-		// the intent stays explicit even though the two cannot overlap (one starts with a
-		// letter/underscore, the other with a quote).
-		const quotedAlt = quoted ? `|(?<!:):(?<ph>"(?:[^"]|"")*")` : ''
-		scan = new RegExp(`${atom.source}|(?<!:):(?<ph>[A-Za-z_]\\w*)${quotedAlt}`, atom.flags.includes('u') ? 'gu' : 'g')
-		scanCache.set(key, scan)
+	if (cacheable) {
+		const cached = scanCache.get(key)
+		if (cached !== undefined) return cached
 	}
+	// `quoted` adds a quoted bind-name alternative (:"name") alongside the plain :name. Only
+	// Oracle has quoted bind names: the name may contain spaces and characters a plain
+	// identifier cannot, and the caller matches it case-preserved. Both variants share ONE
+	// named `ph` group (duplicate names in separate alternatives throw on older engines), and
+	// the two cannot overlap (one starts with a letter/underscore, the other with a quote).
+	const name = quoted ? '[A-Za-z_]\\w*|"(?:[^"]|"")*"' : '[A-Za-z_]\\w*'
+	const scan = new RegExp(`${atom.source}|(?<!:):(?<ph>${name})`, atom.flags.includes('u') ? 'gu' : 'g')
+	if (cacheable) scanCache.set(key, scan)
 	return scan
 }
 
@@ -257,8 +276,8 @@ export function maskBlockComments(
 		if (opts.dollarQuotes && c === '$' && !isIdentifierChar(sql, i)) {
 			// pg dollar-quoted string: $tag$...$tag$ or the empty $$...$$. The closer
 			// must repeat the tag, so a /* inside it is plain text, not a comment. The tag
-			// follows identifier rules, so non-ASCII letters are allowed.
-			const dq = /^\$(?<tag>[\p{L}_][\p{L}\p{M}\p{N}_]*)?\$/u.exec(sql.slice(i))
+			// follows identifier rules and may contain any non-ASCII code point.
+			const dq = PG_DOLLAR_TAG.exec(sql.slice(i))
 			if (dq) {
 				const close = `$${dq.groups!.tag ?? ''}$`
 				const end = sql.indexOf(close, i + dq[0].length)

@@ -1,5 +1,16 @@
+import { EventEmitter } from 'node:events'
 import type { TResult } from '../tresult'
 import { DB_ERROR_KINDS, type TDbError, type TDbErrorKind } from './types'
+
+// Registers an abort listener that cannot be blocked by a previously-registered listener
+// on the same signal calling stopImmediatePropagation() (addEventListener would be). The
+// returned disposer removes the listener; call it to release the subscription. It is safe
+// to call after the signal already fired (addAbortListener registers the listener once).
+// addAbortListener exists since Node 18.18, inside the package's >=18.19 floor.
+export function onAbort(signal: AbortSignal, handler: () => void): () => void {
+	const disposable = EventEmitter.addAbortListener(signal, handler)
+	return () => disposable[Symbol.dispose]()
+}
 
 // Builds a TDbError from whatever a driver throws. Each driver reports its own code in a
 // different field, and the most specific one must win: mssql's `number` (1205, 2627) is
@@ -109,7 +120,7 @@ export function withTxTimeout<T>(
 	body: (
 		signal: AbortSignal,
 		armCommitDeadline: () => void,
-		commitConfirmed: () => void,
+		commitConfirmed: (result: T) => void,
 	) => Promise<TResult<T, TDbError>>,
 	external?: AbortSignal,
 ): Promise<TResult<T, TDbError>> {
@@ -179,20 +190,22 @@ export function withTxTimeout<T>(
 				controller.abort(new CommitTimeout())
 			}, timeoutMs)
 		}
-		// The server ACKNOWLEDGED the COMMIT: the transaction is committed, so the hard
-		// commit timer must not fire during post-commit cleanup (a hang in close() is not
-		// a hanging COMMIT), and a later external abort cannot undo it - the body is
-		// delivering success, so the abort is ignored (see onExternalAbort).
-		const commitConfirmed = (): void => {
+		// The server ACKNOWLEDGED the COMMIT and the body hands over the success result: the
+		// transaction is committed, so the wait ends HERE, with that result, instead of staying
+		// pinned to the body's promise. Post-commit cleanup (close()/pool release) is the
+		// adapter's own concern and must not turn an already-committed transaction into an
+		// unresolved call - a hang in close() is not a hanging COMMIT. The body keeps running
+		// its cleanup; its later settle() is a no-op (settled is already set), and a later
+		// external abort is ignored for the same reason (see onExternalAbort).
+		const commitConfirmed = (result: T): void => {
 			if (settled) return
 			commitPhase = false
 			commitSucceeded = true
-			if (timer) clearTimeout(timer)
-			timer = undefined
+			settle({ ok: true, result })
 		}
 		const cleanup = (): void => {
 			if (timer) clearTimeout(timer)
-			external?.removeEventListener('abort', onExternalAbort)
+			offExternal?.()
 		}
 		const settle = (r: TResult<T, TDbError>): void => {
 			if (settled) return
@@ -223,7 +236,14 @@ export function withTxTimeout<T>(
 				controller.abort(new TxTimeout())
 			}, timeoutMs)
 		}
-		external?.addEventListener('abort', onExternalAbort, { once: true })
+		// The external signal is forwarded through onAbort (addAbortListener), so a previously
+		// registered listener on the same signal cannot block this handler with
+		// stopImmediatePropagation(). The disposer releases the subscription once the race is
+		// over (cleanup()); it is idempotent, so settle() and a late body call it safely.
+		let offExternal: (() => void) | undefined
+		if (external) {
+			offExternal = onAbort(external, onExternalAbort)
+		}
 		// body is called inside .then() so a synchronous throw from a non-async body goes
 		// through settle() (cleanup: timer + abort listener), not out of the Promise executor.
 		Promise.resolve()
@@ -351,14 +371,14 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 	p.catch(() => {})
 	if (signal.aborted) return Promise.reject(abortError(signal.reason))
 	return new Promise<T>((resolve, reject) => {
-		const onAbort = (): void => {
-			signal.removeEventListener('abort', onAbort)
-			reject(abortError(signal.reason))
-		}
-		signal.addEventListener('abort', onAbort, { once: true })
+		// onAbort (addAbortListener) so a previously-registered listener cannot block this
+		// cancellation with stopImmediatePropagation(). The disposer removes the listener
+		// when p settles first; if the signal aborts first, the once-listener fires and the
+		// disposer becomes a no-op, so calling it again from p's handler is harmless.
+		const off = onAbort(signal, () => reject(abortError(signal.reason)))
 		p.then(
-			(value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
-			(err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+			(value) => { off(); resolve(value) },
+			(err) => { off(); reject(err) },
 		)
 	})
 }

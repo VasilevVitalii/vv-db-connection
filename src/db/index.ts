@@ -2,7 +2,7 @@ import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
 import type { IDbAdapterInternal, TDbError, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
-import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort } from './helpers'
+import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort, onAbort } from './helpers'
 import { DbMeta } from '../meta'
 
 // How long a streaming query may stay silent by default: until the first data after it
@@ -50,17 +50,15 @@ function humanMs(ms: number): string {
 // A stream-event consumer is an observer, not control flow: a throw from it must not
 // escape the adapter or the facade. try/catch around the call covers only a synchronous
 // throw - an async handler (or one returning a rejected thenable) would reject unhandled.
-// This helper calls the consumer synchronously and, on a returned thenable, attaches a
-// rejection handler so the consumer's rejection becomes an error instead of crashing the
-// process as an unhandled rejection. Detection checks for a callable `.then` rather than
-// `instanceof Promise`, so a thenable or a promise from another JS realm (worker/vm) - which
-// instanceof misses - is still caught; Promise.resolve assimilates any of them.
+// This helper calls the consumer synchronously and hands its return value straight to
+// Promise.resolve, which assimilates a thenable (or a promise from another JS realm, which
+// `instanceof Promise` misses) and, on rejection, routes it to onThrow instead of crashing
+// the process as an unhandled rejection. The value is NOT pre-checked for a callable
+// `.then`: Promise.resolve reads it exactly once, so a thenable with a throwing or stateful
+// `.then` getter cannot be double-read.
 function invokeConsumer(callback: (event: TDbStreamEvent) => void, event: TDbStreamEvent, onThrow: (err: unknown) => void): void {
 	try {
-		const ret = callback(event) as unknown
-		if (ret !== null && (typeof ret === 'object' || typeof ret === 'function') && typeof (ret as { then?: unknown }).then === 'function') {
-			void Promise.resolve(ret).catch(onThrow)
-		}
+		void Promise.resolve(callback(event) as unknown).catch(onThrow)
 	} catch (err) {
 		onThrow(err)
 	}
@@ -107,19 +105,22 @@ export class DbConnection {
 	private _active = 0
 
 	constructor(connection: TConnectionParam) {
+		// Snapshot first, then validate the snapshot: connectTimeout/kind/pool params may be
+		// getters, and validating the live object while copying a different snapshot would let a
+		// getter return a valid value during the check and an invalid one during the copy (the
+		// copy is what the lazy adapter load and kind()/title()/user() actually consume).
+		// Validate exactly the object that is kept.
+		const snapshot = { ...connection }
 		// A bad connectTimeout is a programming error, the same class as the per-call
 		// silence deadlines (exec/execStream validate those up front). Validating here
 		// makes it reject at construction instead of surfacing later as a 'connect'
 		// error after a driver has already been loaded.
-		assertTimeoutMs('connectTimeout', (connection as { connectTimeout?: number }).connectTimeout)
+		assertTimeoutMs('connectTimeout', (snapshot as { connectTimeout?: number }).connectTimeout)
 		// Oracle pool sizing is the same class of error, and must reject at construction
 		// before the oracledb driver is loaded. OraAdapter re-validates through the same
 		// helper for consumers who build an adapter directly - deliberate double check.
-		if (connection.kind === 'ora') assertOraPool(connection)
-		// Snapshot the settings: a caller mutating the passed object later (e.g. swapping
-		// `kind`) must not change what the lazy adapter load and kind()/title()/user() see —
-		// they keep seeing exactly the object that passed validation here.
-		this._connection = { ...connection }
+		if (snapshot.kind === 'ora') assertOraPool(snapshot)
+		this._connection = snapshot
 	}
 
 	// Loads the adapter for this connection's driver on first use. The driver module is
@@ -208,16 +209,20 @@ export class DbConnection {
 		const p = this._livenessPromise
 		if (!signal) { await p; return }
 		// The listener is removed on both exits so a long-lived signal reused across queries
-		// (e.g. an application shutdown signal) does not accumulate abort listeners.
+		// (e.g. an application shutdown signal) does not accumulate abort listeners. onAbort
+		// (addAbortListener) also prevents a previously-registered listener on the same signal
+		// from blocking this wait with stopImmediatePropagation().
 		await new Promise<void>((resolve) => {
 			// Re-check aborted inside the synchronous executor: the ping's own synchronous
 			// adapter call above could have aborted the external signal after the check at the
 			// top of this method but before this listener was registered, and addEventListener
 			// does not deliver an abort that already happened.
 			if (signal.aborted) { resolve(); return }
-			const settle = (): void => { signal.removeEventListener('abort', settle); resolve() }
-			signal.addEventListener('abort', settle)
-			p.then(settle, settle)
+			const off = onAbort(signal, resolve)
+			p.then(
+				() => { off(); resolve() },
+				() => { off(); resolve() },
+			)
 		})
 	}
 
@@ -585,10 +590,9 @@ export class DbConnection {
 			// Forward the external signal to the internal controller, which is what the adapter
 			// listens to. The two awaits above (the adapter load and the shared ping) each had an
 			// aborted re-check on their other side, so by here the signal is not yet aborted.
-			let onExternalAbort: (() => void) | undefined
+			let offExternal: (() => void) | undefined
 			if (signal) {
-				onExternalAbort = (): void => finishEarly(abortError(signal.reason))
-				signal.addEventListener('abort', onExternalAbort, { once: true })
+				offExternal = onAbort(signal, () => finishEarly(abortError(signal.reason)))
 			}
 
 			// From here the connection is demonstrably busy: concurrent callers see _active > 0
@@ -629,6 +633,12 @@ export class DbConnection {
 					// EventEmitter and become an uncaughtException or corrupt the driver, so it
 					// is caught and turned into the error of the final finish.
 					invokeConsumer(callback, event, (err) => {
+						// A late rejection - a consumer returning a thenable despite the sync-observer
+						// contract - must not abort a query already inside COMMIT: the COMMIT outcome is
+						// the adapter's to report, and a consumer error here is not evidence the COMMIT
+						// failed. Drop it (the finish event, already guarded by `settled`, ends the call
+						// on the adapter's own terms).
+						if (committing) return
 						// The rejection/throw handler must itself never throw (a hostile thrown value
 						// with a throwing getter): fall back like the outer catch instead of letting
 						// the error escape into the driver or surface as an unhandled rejection.
@@ -670,10 +680,14 @@ export class DbConnection {
 				// still run (the external-abort listener was already added above). The adapter
 				// call never launched, so releaseSlot below frees the reserved slot right after
 				// the outcome is published.
-				finishEarly(toDbError(err, 'query'))
+				// The error is built with a fallback (like the outer catch), so toDbError throwing
+				// on an exotic value cannot leave the finally's _markUsed() with an empty endError.
+				let e: TDbError
+				try { e = toDbError(err, 'query') } catch { e = { message: 'unknown error', kind: 'query' } }
+				finishEarly(e)
 			} finally {
 				clearTimeout(timer)
-				if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort)
+				offExternal?.()
 				// A throw from _markUsed must not break the structural slot guarantee below;
 				// it only reads/writes instance state, so a failure there never changes the
 				// public outcome either way.
@@ -754,8 +768,10 @@ export class DbConnection {
 		// v$version needs SELECT_CATALOG_ROLE). Fall back to a query anyone can run - but
 		// only when the primary failed as a query: a timeout, abort or connect failure
 		// would just repeat the same failure against the fallback and wait it out again.
-		// The fallback is a call of its own, so its silence deadline starts afresh (the
-		// total can reach about twice the configured one) - documented in the README.
+		// The fallback is a call of its own, so it gets its own silence timers - there is no
+		// overall deadline for version(): adapter load and liveness run before the first query's
+		// silence timer starts, and each query's idle timer refreshes per chunk. The wall time is
+		// therefore unbounded; documented in the README.
 		if (res.error.kind === 'query' && adapter.versionFallbackQuery) {
 			// An abort that fired between the primary query and the fallback must not run
 			// the fallback: it would come back 'aborted' and get folded into the primary
@@ -778,11 +794,17 @@ export class DbConnection {
 				// the whole story, not a 'query' failure to fold into the primary error. Report
 				// the abort directly instead of masking it behind the primary 'query' error.
 				if (fb.error.kind === 'aborted') return { ok: false, error: fb.error }
-				// Both the primary and the fallback failed: report the primary error and keep
-				// the fallback's own reason too, instead of hiding it. The fallback's own code
-				// goes into the message as well - the error object keeps the primary's `code`
-				// (that is what callers retry on), so the fallback's identifier must not be
-				// lost entirely.
+				// A fallback that failed as timeout/connect/etc. (not a plain query error) is the
+				// more meaningful outcome: keep ITS kind and code so a caller deciding on structured
+				// fields sees the real failure, and fold the primary error into the message instead.
+				if (fb.error.kind !== 'query') {
+					const primaryDetail = res.error.code ? `${res.error.code} ${res.error.message}` : res.error.message
+					return { ok: false, error: { ...fb.error, message: `${fb.error.message} (primary failed as query: ${primaryDetail})` } }
+				}
+				// Both failed as queries: report the primary error and keep the fallback's own reason
+				// too, instead of hiding it. The fallback's own code goes into the message as well -
+				// the error object keeps the primary's `code` (that is what callers retry on), so the
+				// fallback's identifier must not be lost entirely.
 				const fbDetail = fb.error.code ? `${fb.error.code} ${fb.error.message}` : fb.error.message
 				return { ok: false, error: { ...res.error, message: `${res.error.message} (fallback also failed: ${fbDetail})` } }
 			}

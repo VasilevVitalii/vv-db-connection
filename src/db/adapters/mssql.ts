@@ -692,9 +692,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// and the commit was never acknowledged, so the success path below must not
 					// run (no commitConfirmed, no double close).
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-					// Acknowledged: disarm the hard timer now (commitConfirmed) so the pool
-					// release below can no longer be misattributed to a hanging COMMIT.
-					commitConfirmed()
+					// Acknowledged: deliver the committed result now (commitConfirmed) so the
+					// caller's result no longer waits on the pool release below.
+					commitConfirmed(result)
 				} catch (err) {
 					// Distinguish a server-acknowledged COMMIT refusal from a lost connection:
 					// mssql reports a server error as a RequestError with a numeric `number`,

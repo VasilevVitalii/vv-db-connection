@@ -990,9 +990,9 @@ export class OraAdapter implements IDbAdapterInternal {
 						// then owns the connection and the commit was never acknowledged, so the
 						// success path below must not run (no commitConfirmed, no double close).
 						if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-						// Acknowledged: disarm the hard timer now (commitConfirmed) so the
-						// cleanup below can no longer be misattributed to a hanging COMMIT.
-						commitConfirmed()
+						// Acknowledged: deliver the committed result now (commitConfirmed) so the
+						// caller's result no longer waits on the cleanup below.
+						commitConfirmed(result)
 					} finally {
 						operationsInFlight -= 1
 						inFlightExecs.delete(commitMirror)

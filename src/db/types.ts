@@ -13,8 +13,9 @@ export type TDbParam =
 	| { name: string; direction: 'out'; type: string; value?: never; maxSize?: number }
 	// inout sends the value as input and receives the result in TDbRes.outParams; both the
 	// input value and the type (for the output buffer) are required. maxSize (OUT/INOUT only)
-	// sizes the driver's output buffer for strings/RAW - the default is small (200 bytes), so
-	// a larger result must opt in.
+	// sizes the driver's output buffer for strings/RAW - the 200-byte default is Oracle's
+	// (oracledb), so a larger result must opt in there; other drivers ignore it or size their
+	// own buffers.
 	| { name: string; direction: 'inout'; type: string; value: unknown; maxSize?: number }
 
 export type TDbCol = {
@@ -28,8 +29,9 @@ export type TDbCol = {
 export type TDbRes = {
 	schema: TDbCol[]
 	rows: Record<string, unknown>[]
-	// DML statements (INSERT/UPDATE/DELETE) carry how many rows the database
-	// actually changed; SELECT results leave it unset.
+	// DML statements (INSERT/UPDATE/DELETE) carry how many rows the database reported as
+	// affected, by that database's own counting rules (e.g. pg counts an UPDATE that assigns
+	// unchanged values as affected); SELECT results leave it unset.
 	rowsAffected?: number
 	// Oracle out/inout bind values, keyed by parameter name (oracledb outBinds).
 	outParams?: Record<string, unknown>
