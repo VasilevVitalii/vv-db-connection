@@ -4,7 +4,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TD
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, awaitWithSignal } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, awaitWithSignal, onAbort as addAbortListener } from '../helpers'
 
 // The done-watchdog window for a transaction exec with NO deadline (a bare
 // execTxDynamic). Aligns with the driver's own default requestTimeout (15s — see
@@ -57,16 +57,18 @@ function assertMssqlParam(p: TDbParam): void {
 }
 
 // Rejects a duplicate parameter name before any param is registered on the request.
-// T-SQL identifiers are case-insensitive, so the check is case-insensitive too. The
-// driver's own input() would throw mid-registration; rejecting up front keeps a bad
-// batch from holding a pool slot (streaming) or from being sent mid-stream (transaction),
-// and both paths share the one validator.
+// The check is exact: SQL Server's default collation is case-insensitive, but a
+// case-sensitive collation may distinguish @Id from @id, so rejecting on case alone
+// would refuse a valid query. Only exact duplicates are rejected here; case
+// equivalence is left to the server's own collation. The driver's input() would
+// throw mid-registration; rejecting up front keeps a bad batch from holding a pool
+// slot (streaming) or from being sent mid-stream (transaction), and both paths
+// share the one validator.
 function assertNoDuplicateParams(params: TDbParam[]): void {
 	const seen = new Set<string>()
 	for (const p of params) {
-		const lower = p.name.toLowerCase()
-		if (seen.has(lower)) throw new Error(`mssql: duplicate param name: ${p.name}`)
-		seen.add(lower)
+		if (seen.has(p.name)) throw new Error(`mssql: duplicate param name: ${p.name}`)
+		seen.add(p.name)
 	}
 }
 
@@ -187,22 +189,35 @@ export class MssqlAdapter implements IDbAdapterInternal {
 	// is idempotent on an already-connected pool. The 'error' listener swallows the
 	// pool-level re-emit of a lost connection (the request ends on its own).
 	private _pool?: sql.ConnectionPool
+	private _poolPromise?: Promise<sql.ConnectionPool>
 	private pool(): Promise<sql.ConnectionPool> {
 		if (!this._pool) {
 			this._pool = new sql.ConnectionPool(buildPoolConfig(this.p))
 			this._pool.on('error', () => {})
 		}
-		return this._pool.connect()
+		// Cache the connect promise so close() can observe an in-flight connect, and a
+		// failed connect is retried on the next call instead of replayed forever.
+		if (!this._poolPromise) {
+			const p = this._pool.connect()
+			this._poolPromise = p
+			p.catch(() => { if (this._poolPromise === p) this._poolPromise = undefined })
+		}
+		return this._poolPromise
 	}
 
 	async close(): Promise<void> {
 		const pool = this._pool
 		if (!pool) return
+		// mssql rejects pool.close() while connect() is still in flight; swallowing that
+		// rejection and clearing the reference would orphan a pool that finishes
+		// connecting afterwards. Wait for the connect to settle, then close.
+		await this._poolPromise?.catch(() => {})
+		if (this._pool !== pool) return
 		try { await pool.close() } catch {}
 		// Clear the reference only if it still points at the pool just closed: a
 		// concurrent query may have created a fresh pool while close() was awaited,
 		// and that new pool must not be orphaned (its borrowed slots would leak).
-		if (this._pool === pool) this._pool = undefined
+		if (this._pool === pool) { this._pool = undefined; this._poolPromise = undefined }
 	}
 
 	versionQuery(): string { return 'SELECT @@VERSION AS ver' }
@@ -277,6 +292,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			}
 
 			let done = false
+			let disposeAbort: (() => void) | undefined
 
 			// Hands the terminal event to the consumer and resolves the stream: the shared
 			// tail of settle() and onAbort(). A throw from the consumer's finish handler must
@@ -286,6 +302,17 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				try { callback({ kind: 'finish', error: err }) } catch { /* the consumer's finish handler threw */ }
 				resolve()
 			}
+			// Tear the borrowed connection down hard. cancel() only sends an ATTN and
+			// waits for a server response that may never come, which strands the tarn
+			// slot forever (contract: "tear down without waiting"). Destroying the socket
+			// completes the request locally and releases the connection at once.
+			const hardStop = (): void => {
+				try {
+					const conn = (request as unknown as { _currentRequest?: { connection?: { close(): void } } })._currentRequest?.connection
+					if (conn) conn.close()
+					else request.cancel()
+				} catch {}
+			}
 			const onAbort = (): void => {
 				if (done) return
 				// Fix the abort as the single terminal outcome BEFORE tearing the connection
@@ -293,16 +320,8 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// funnel through settle() and would otherwise report this aborted call as a
 				// query error (or even success) instead of 'aborted'.
 				done = true
-				signal?.removeEventListener('abort', onAbort)
-				// Tear the borrowed connection down hard. cancel() only sends an ATTN and
-				// waits for a server response that may never come, which strands the tarn
-				// slot forever (contract: "tear down without waiting"). Destroying the socket
-				// completes the request locally and releases the connection at once.
-				try {
-					const conn = (request as unknown as { _currentRequest?: { connection?: { close(): void } } })._currentRequest?.connection
-					if (conn) conn.close()
-					else request.cancel()
-				} catch {}
+				disposeAbort?.()
+				hardStop()
 				publish(abortError(signal?.reason))
 			}
 			// Ends the request: the abort handler and the done/error events all funnel
@@ -310,10 +329,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			const settle = (err?: TDbError): void => {
 				if (done) return
 				done = true
-				signal?.removeEventListener('abort', onAbort)
+				disposeAbort?.()
 				publish(err)
 			}
-			signal?.addEventListener('abort', onAbort)
+			disposeAbort = signal ? addAbortListener(signal, onAbort) : undefined
 
 			// The SELECT/DML boundary is tracked by MssqlStatementTracker (shared with the
 			// transaction path): see the class comment for why the
@@ -326,7 +345,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				tracker.recordset()
 				if (done) return
 				const dup = duplicateColumnName(columns)
-				if (dup !== undefined) { settle(toDbError(new Error(`mssql: duplicate column name "${dup}" in the result set`), 'query')); return }
+				if (dup !== undefined) {
+					// settle() alone drops the abort listener while the request keeps
+					// streaming and holding the pool slot; hard-stop it through the same
+					// path as abort so the duplicate error is the single terminal outcome.
+					settle(toDbError(new Error(`mssql: duplicate column name "${dup}" in the result set`), 'query'))
+					hardStop()
+					return
+				}
 				colNames = Array.isArray(columns) ? (columns as Array<{ name?: string }>).map((c) => c.name ?? '') : []
 				callback({ kind: 'schema', schema: toSchema(columns) })
 			})
@@ -415,11 +441,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// stuck server never releases). _acquiredConnection and socket are not public API,
 			// so this is best-effort: if mssql moves them the call is a no-op and pool.close()
 			// still frees the slot once the statement ends.
-			const teardown = (): void => {
+			let releasedConn: unknown
+			// The transaction's borrowed connection, released exactly once. Destroying the
+			// socket + tarn release() is the hard stop; the driver may later try to release
+			// the same borrow, so it is tracked by identity to stay idempotent.
+			const forceReleaseTx = (): void => {
+				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
+				if (conn === undefined || conn === releasedConn) return
+				releasedConn = conn
 				try {
-					const conn = (tx as { _acquiredConnection?: { socket?: { destroy(): void } } } | undefined)?._acquiredConnection
-					conn?.socket?.destroy()
+					const c = conn as { socket?: { destroy(): void } }
+					c.socket?.destroy()
+					;(pool as unknown as { release(c: unknown): void }).release(conn)
 				} catch {}
+			}
+			const teardown = (): void => {
+				forceReleaseTx()
 				void pool.close().catch(() => {})
 			}
 			// A caller that aborted while connect() was in flight fired the event before this
@@ -440,18 +477,25 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				if (signal.aborted) {
 					// The connection was acquired only after teardown ran, so teardown could
 					// not see it, and its background pool.close() would wait forever on a busy
-					// (now acquired) connection. Destroy the socket AND release the connection
-					// back to the pool (tarn counts it as checked-out until released, and its
-					// destroy() waits for every used resource before settling). The pool is
+					// (now acquired) connection. Release it now through the same idempotent
+					// path (destroy the socket AND hand the borrow back to tarn). The pool is
 					// closing anyway, so do not start a second pool.close().
-					try {
-						const conn = (tx as { _acquiredConnection?: { socket?: { destroy(): void } } })?._acquiredConnection
-						conn?.socket?.destroy()
-						if (conn) (pool as unknown as { release(c: unknown): void }).release(conn)
-					} catch {}
+					forceReleaseTx()
 					return { ok: false, error: abortError(signal.reason) }
 				}
 				const transaction = tx
+				// Unified rollback: if the deadline fired or the socket was already torn
+				// down, there is nothing to roll back. If rollback() itself is refused (a
+				// busy or dead connection), force the release so the finally skips
+				// pool.close() and the caller still gets the original transaction error
+				// instead of hanging on the close.
+				const rollbackSafe = async (): Promise<void> => {
+					if (signal.aborted || tornDown) return
+					try { await transaction.rollback() } catch {
+						tornDown = toDbError(new Error('mssql: forced release after rollback refused on a busy connection'), 'tx')
+						teardown()
+					}
+				}
 				let closed = false
 				// Every exec() promise is tracked so a fire-and-forget call (exec() without
 				// awaiting) is detected at COMMIT time and fails the transaction instead of
@@ -595,16 +639,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// rollback below on a connection the failed request still holds. Record
 						// it and let the 'done' listener reject once the connection is free.
 						try {
-						req.query(q).catch((err) => { error.err = err; armWatchdog() })
+							req.query(q).catch((err) => { error.err = err; armWatchdog() })
 						} catch (err) {
-						// A synchronous throw from query() means the request never started (a
-						// driver validation error before send): no 'done' will ever arrive, so
-						// settle now with the query error - remove onAbort, clear the watchdog,
-						// reject immediately - instead of arming a watchdog that would only
-						// delay the error and then rip the socket out from under an unstarted
-						// request.
-						error.err = err instanceof Error ? err : new Error(String(err))
-						settleDone()
+							// A synchronous throw from query() means the request never started (a
+							// driver validation error before send): no 'done' will ever arrive, so
+							// settle now with the query error - remove onAbort, clear the watchdog,
+							// reject immediately - instead of arming a watchdog that would only
+							// delay the error and then rip the socket out from under an unstarted
+							// request.
+							error.err = err instanceof Error ? err : new Error(String(err))
+							settleDone()
 						}
 						// Arm the watchdog for the statement's whole lifetime, not just after the
 						// first event: a statement silent from the very first moment (a dead
@@ -644,12 +688,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// the connection still cannot be released, tear it down so the finally
 						// skips pool.close().
 						if (inFlightExecs.size > 0) await Promise.allSettled([...inFlightExecs])
-						if (!tornDown) {
-							try { await transaction.rollback() } catch {
-								tornDown = toDbError(new Error('mssql: forced release after rollback refused on a busy connection'), 'tx')
-								teardown()
-							}
-						}
+						await rollbackSafe()
 					}
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
@@ -660,7 +699,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// abort), roll back, and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
 					await Promise.allSettled([...inFlightExecs])
-					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
+					await rollbackSafe()
 					return { ok: false, error: { message: 'mssql: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
 				// A tracked exec() rejected and the callback returned without surfacing it
@@ -669,7 +708,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// that never ran. The aborted/tornDown cases fall through to the checks
 				// inside the try, so those always win over this.
 				if (firstExecError !== undefined && !signal.aborted && !tornDown) {
-					try { await transaction.rollback() } catch {}
+					await rollbackSafe()
 					return { ok: false, error: firstExecError }
 				}
 				try {
@@ -696,16 +735,19 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// caller's result no longer waits on the pool release below.
 					commitConfirmed(result)
 				} catch (err) {
-					// Distinguish a server-acknowledged COMMIT refusal from a lost connection:
-					// mssql reports a server error as a RequestError with a numeric `number`,
-					// while a transport failure (socket closed, connection reset) carries no
-					// server number. A refusal is unambiguous (nothing was applied) - roll back
-					// and return the server's own error. A lost connection means the COMMIT may
-					// or may not have applied - return COMMIT_ABORTED without ROLLBACK, since a
-					// ROLLBACK over a dead socket proves nothing.
+					// Distinguish a server-acknowledged COMMIT refusal from a lost connection.
+					// A RequestError carries a numeric `number` AND a severity `class`: only a
+					// non-fatal server error (severity < 20) is a CONFIRMED refusal - the
+					// server answered and rejected the commit, so nothing was applied and a
+					// rollback is safe. Severity >= 20 kills the session, so the commit may
+					// already have been applied before the answer was lost - report
+					// COMMIT_ABORTED instead. A transport failure (socket closed, reset)
+					// carries no server number at all.
 					const num = (err as { number?: unknown }).number
-					if (typeof num === 'number') {
-						if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
+					const cls = (err as { class?: unknown }).class
+					const confirmedRefusal = typeof num === 'number' && !(typeof cls === 'number' && cls >= 20)
+					if (confirmedRefusal) {
+						await rollbackSafe()
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
 					const msg = err instanceof Error ? err.message : String(err)

@@ -8,7 +8,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TD
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskBlockComments, lineCommentEnd, SQL_ATOM_FB } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
 // Connection.attach() answers an attach error with doError(err, cb) and never
@@ -106,7 +106,7 @@ function fbSchema(output: FbColMeta[]): TDbCol[] {
 // Returns the index just past the closing quote, or -1 when no q-quote starts at i.
 function qQuoteEnd(sql: string, i: number): number {
 	const q = sql[i]
-	if ((q !== 'q' && q !== 'Q') || sql[i + 1] !== "'" || /[\w$]/.test(sql[i - 1] ?? '')) return -1
+	if ((q !== 'q' && q !== 'Q') || sql[i + 1] !== "'" || /[\w$\u{80}-\u{10FFFF}]/u.test(sql[i - 1] ?? '')) return -1
 	const open = sql[i + 2]
 	if (open === undefined) return -1
 	let close: string
@@ -347,11 +347,12 @@ export class FbAdapter implements IDbAdapterInternal {
 			let settled = false
 			let timer: ReturnType<typeof setTimeout> | undefined
 			let conn: FbConnInternal | undefined
+			let disposeAbort: (() => void) | undefined
 			const done = <T>(fn: (v: T) => void) => (v: T): void => {
 				if (settled) return
 				settled = true
 				if (timer) clearTimeout(timer)
-				signal?.removeEventListener('abort', onAbort)
+				disposeAbort?.()
 				fn(v)
 			}
 			// Tear the in-flight Connection down the same way a failed attach does
@@ -414,7 +415,7 @@ export class FbAdapter implements IDbAdapterInternal {
 			// did, done() has removed the listener and re-adding it here would leak a
 			// listener on a long-lived signal forever.
 			if (signal && !settled) {
-				signal.addEventListener('abort', onAbort)
+				disposeAbort = addAbortListener(signal, onAbort)
 				if (signal.aborted) onAbort()
 			}
 		})
@@ -437,13 +438,14 @@ export class FbAdapter implements IDbAdapterInternal {
 			let committing = false
 			let db: Firebird.Database | undefined
 			let unwatch: (() => void) | undefined
+			let disposeAbort: (() => void) | undefined
 			const finish = (error?: TDbError): void => {
 				if (done) return
 				done = true
 				// Detach the connection-loss listeners now that the query is settled -
 				// they are no longer needed and must not outlive the attach.
 				unwatch?.()
-				signal?.removeEventListener('abort', onAbort)
+				disposeAbort?.()
 				// A throw from the consumer's finish handler must not skip resolve()
 				// (the stream contract is one finish + one resolve) nor reach the driver.
 				try { callback({ kind: 'finish', error }) } catch { /* the consumer's finish handler threw */ }
@@ -458,35 +460,49 @@ export class FbAdapter implements IDbAdapterInternal {
 				finish(committing && err.code === 'ABORTED' ? commitAbortedError(signal?.reason) : err)
 			}
 			if (signal?.aborted) { finish(abortError(signal.reason)); return }
-			signal?.addEventListener('abort', onAbort)
+			disposeAbort = signal ? addAbortListener(signal, onAbort) : undefined
 
 			this.attach(options, this.p.connectTimeout, signal).then(
 				(attached) => {
-					// Given up while the attach was on its way - nobody is waiting for this one.
-					if (done) { dropConnection(attached); return }
-					db = attached
-					unwatch = watchConnection(db, (error) => {
+					try {
+						// Given up while the attach was on its way - nobody is waiting for this one.
+						if (done) { dropConnection(attached); return }
+						db = attached
+						unwatch = watchConnection(db, (error) => {
+							dropConnection(attached)
+							// The connection died while COMMIT was in flight: the outcome is
+							// ambiguous (the server may already have applied it). Report
+							// COMMIT_ABORTED, not a retryable 'query' FB_CONN_LOST that a
+							// caller would re-run and double-apply.
+							finish(committing ? commitAbortedError(error.message) : error)
+						})
+						// One prepared statement serves the schema, the streamed rows and the
+						// affected-row count. The high-level sequentially() re-prepares the
+						// statement internally, so this drives the low-level Transaction/Statement
+						// API directly.
+						void this._execStream(attached, sql, values, signal, (event) => {
+							if (done) return
+							callback(event)
+						}, () => { committing = true }).then(
+							() => { dropConnection(attached); finish() },
+							(err) => { dropConnection(attached); finish(err) },
+						)
+					} catch (err) {
+						// watchConnection() (or the wiring above) threw before the stream could
+						// start: drop the just-attached connection and settle the stream so the
+						// outer promise never rejects unhandled and the socket does not leak.
 						dropConnection(attached)
-						// The connection died while COMMIT was in flight: the outcome is
-						// ambiguous (the server may already have applied it). Report
-						// COMMIT_ABORTED, not a retryable 'query' FB_CONN_LOST that a
-						// caller would re-run and double-apply.
-						finish(committing ? commitAbortedError(error.message) : error)
-					})
-					// One prepared statement serves the schema, the streamed rows and the
-					// affected-row count. The high-level sequentially() re-prepares the
-					// statement internally, so this drives the low-level Transaction/Statement
-					// API directly.
-					void this._execStream(attached, sql, values, signal, (event) => {
-						if (done) return
-						callback(event)
-					}, () => { committing = true }).then(
-						() => { dropConnection(attached); finish() },
-						(err) => { dropConnection(attached); finish(err) },
-					)
+						finish(toDbError(err, 'query'))
+					}
 				},
-				(attachErr) => finish(toDbError(attachErr, 'connect')),
-			)
+				(attachErr) => {
+					try { finish(toDbError(attachErr, 'connect')) }
+					catch { finish({ message: String(attachErr), kind: 'connect', code: 'UNKNOWN' }) }
+				},
+			).catch(() => {
+				// Both handlers settle the stream and never reject; this guard swallows any
+				// residual rejection so an ignored promise cannot crash on unhandledRejection.
+			})
 		})
 	}
 
@@ -522,6 +538,18 @@ export class FbAdapter implements IDbAdapterInternal {
 			try {
 				const output = statement.output ?? []
 				const hasOutput = output.length > 0
+				// node-firebird keys each asObject row by the column alias (case-preserved:
+				// DEFAULT_LOWERCASE_KEYS is off and the adapter never opts in); two columns
+				// sharing a key would silently overwrite one value while the schema still lists
+				// both. Reject the duplicate before the execute instead of a lossy result.
+				if (hasOutput) {
+					const seen = new Set<string>()
+					for (const m of output) {
+						const key = m.alias ?? ''
+						if (seen.has(key)) throw new Error(`fb: duplicate output column name: ${key}`)
+						seen.add(key)
+					}
+				}
 				callback({ kind: 'schema', schema: hasOutput ? fbSchema(output) : [] })
 				// An abort from the schema handler already dropped the socket; do not issue
 				// the execute on a dead connection (see onAbort).
@@ -626,23 +654,29 @@ export class FbAdapter implements IDbAdapterInternal {
 			// detach() waits for the server's answer, which a transaction the server is
 			// still running will not send; drop the connection outright instead.
 			const teardown = (): void => { dropConnection(db) }
-			signal.addEventListener('abort', teardown, { once: true })
+			const disposeTeardown = addAbortListener(signal, teardown)
+			// A secondary signal so a connection loss unblocks the callback: the callback must
+			// observe cancellation when the connection dies too (not only on the deadline or
+			// external abort), otherwise a callback that waits on its signal with no deadline
+			// would hang the transaction forever.
+			const cbController = new AbortController()
+			const disposeLink = addAbortListener(signal, () => cbController.abort(signal.reason))
 			// Watch for the driver's self-reconnect exactly as execStream does: without it,
 			// a connection dropped mid-transaction schedules a fresh attach nobody tracks,
 			// on which the dead statement handles are never valid. Dropping the socket here
 			// cancels that reconnect; the next statement / commit then fails loudly instead
 			// of reattaching in the background.
 			let connLost: TDbError | undefined
-			const unwatch = watchConnection(db, (error) => { connLost = error; dropConnection(db) })
+			const unwatch = watchConnection(db, (error) => { connLost = error; dropConnection(db); cbController.abort(error) })
 			// attach() may have resolved after the deadline already fired: the listener
 			// above was added too late to ever run, and the finally below skips detach() on
 			// an aborted signal. Drop the socket here instead of leaking it.
 			if (signal.aborted) {
 				unwatch()
-				// The finally below never runs on this early return: the listener was
-				// registered after the event fired, so { once: true } will never remove it.
-				// Drop it explicitly and rip the socket.
-				signal.removeEventListener('abort', teardown)
+				disposeLink()
+				// The finally below never runs on this early return; dispose the listeners and
+				// rip the socket explicitly.
+				disposeTeardown()
 				teardown()
 				return { ok: false, error: abortError(signal.reason) }
 			}
@@ -718,7 +752,7 @@ export class FbAdapter implements IDbAdapterInternal {
 				}
 				let result!: T
 				try {
-					result = await cb(trackedExec, signal)
+					result = await cb(trackedExec, cbController.signal)
 				} catch (err) {
 					closed = true
 					// connLost already dropped the socket: rollback would hang on the dead
@@ -792,7 +826,8 @@ export class FbAdapter implements IDbAdapterInternal {
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
 				unwatch()
-				signal.removeEventListener('abort', teardown)
+				disposeLink()
+				disposeTeardown()
 				if (!signal.aborted) {
 					// detach() waits for the server's answer and would hang on a server that
 					// is still running the (now rolled back) work; drop the socket outright.

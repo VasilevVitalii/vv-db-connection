@@ -622,12 +622,17 @@ test('ora: oracleReferencingNames folds unquoted and keeps quoted names', () => 
 // the reference :Foo is an unquoted identifier and means FOO, not the quoted "Foo", so it
 // stays a bind (and therefore requires a matching param). The converse holds too - a quoted
 // :"NEW" reference is not the unquoted default correlation and must bind instead.
-test('ora: quoted correlation names never match unquoted references (and vice versa)', () => {
-	// :Foo is a bind (FOO != "Foo"), so a param must be present and no ORA-01008
+test('ora: quoted correlation names match unquoted references only when the case aligns', () => {
+	// :Foo is an unquoted reference and folds to FOO; the quoted correlation "Foo" stays
+	// Foo, so FOO != Foo and :Foo remains a bind (a param must be present).
 	assert.doesNotThrow(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "Foo" FOR EACH ROW BEGIN :Foo := 1; END;', [{ name: 'Foo', value: 1, type: 'NUMBER' }]))
 	assert.throws(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "Foo" FOR EACH ROW BEGIN :Foo := 1; END;', []), /param not found: Foo/)
-	// a quoted :"NEW" reference is a bind, not the default unquoted NEW correlation
-	assert.throws(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :"NEW" := 1; END;', []), /param not found: NEW/)
+	// "FOO" is quoted but all-caps, so it equals the folded :foo (FOO): the reference is
+	// the correlation, not a bind, and needs no param.
+	assert.doesNotThrow(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "FOO" FOR EACH ROW BEGIN :foo := 1; END;', []))
+	// a quoted :"NEW" reference normalizes to NEW, the same as the default unquoted NEW
+	// correlation, so it is not a bind either.
+	assert.doesNotThrow(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :"NEW" := 1; END;', []))
 })
 
 // review3 §2.7: connection.ts documents queueTimeout 0 as "never", but the pool dropped it

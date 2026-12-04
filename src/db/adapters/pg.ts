@@ -3,7 +3,7 @@ import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TD
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
 import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
-import { toDbError, isDbError, withTxTimeout, abortError, awaitWithSignal, assertTimeoutMs } from '../helpers'
+import { toDbError, isDbError, withTxTimeout, abortError, awaitWithSignal, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
 
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
 // scalar and array types to their canonical names so `kind` is readable instead of a
@@ -122,6 +122,34 @@ function isDmlCommand(command: string): boolean {
 	return DML_COMMANDS.has(command)
 }
 
+// pg's object mode collapses same-named columns into one (for `SELECT 1 AS x, 2 AS x` the
+// row carries only one `x`), so a result with duplicate column names would silently drop a
+// value. Reject it up front (before any row is delivered) instead of changing the row
+// contract (.ai/.agreed.md пункт 14 keeps the callback `(event) => void` with object rows).
+function duplicateColumnName(fields: FieldDef[]): string | undefined {
+	const seen = new Set<string>()
+	for (const f of fields) {
+		if (seen.has(f.name)) return f.name
+		seen.add(f.name)
+	}
+	return undefined
+}
+
+// Builds the TDbError for a duplicate column: it carries a synthetic code so a callback that
+// re-throws it is still classified as a query error (isDbError), not the user's own throw.
+function duplicateColumnError(name: string): TDbError {
+	return toDbError(Object.assign(new Error(`pg: duplicate column name "${name}" in the result set; pg object mode would silently overwrite one of the values`), { code: 'DUPLICATE_COLUMN' }), 'query')
+}
+
+// A rejected promise that already has a no-op catch attached: a fire-and-forget exec() that
+// never awaits must not surface as an unhandledRejection, but the returned promise still
+// rejects so `await exec()` keeps seeing the error. The early rejections (closed, aborted,
+// buildQuery) all funnel through here instead of a bare Promise.reject.
+const rejected = (err: TDbError): Promise<never> => {
+	const p = Promise.reject(err)
+	p.catch(() => {})
+	return p
+}
 // Drops a client whose socket was ripped (abort / timeout). Such a client emits 'error'
 // asynchronously, after this adapter has already removed its own listener, and pg's pool
 // only listens on *idle* clients - so an 'error' on a released, listener-less client is an
@@ -278,7 +306,10 @@ export class PgAdapter implements IDbAdapterInternal {
 			done = true
 			this._teardownClient(client)
 		}
-		signal?.addEventListener('abort', onAbort)
+		// onAbort/addAbortListener (not addEventListener): a previously-registered listener on the
+		// same signal can call stopImmediatePropagation() and silently cancel this one; the
+		// disposer is idempotent so the finish/catch/finally paths can each release it.
+		const disposeAbort = signal ? addAbortListener(signal, onAbort) : undefined
 		try {
 			const { text, values } = q
 			// Stream one statement's rows over whichever protocol pg picks for it (extended
@@ -290,13 +321,22 @@ export class PgAdapter implements IDbAdapterInternal {
 				new Promise<void>((resolve, reject) => {
 					const stream = new Query({ text, values })
 					let schemaEmitted = false
+					let failed = false
 					stream.on('row', (row: Record<string, unknown>, result?: { fields?: FieldDef[] }) => {
-						if (done) return
+						if (done || failed) return
 						if (!schemaEmitted) {
 							schemaEmitted = true
-							callback({ kind: 'schema', schema: toSchema(result?.fields ?? []) })
+							const fields = result?.fields ?? []
+							const dup = duplicateColumnName(fields)
+							if (dup !== undefined) {
+								failed = true
+								reject(duplicateColumnError(dup))
+								return
+							}
+							callback({ kind: 'schema', schema: toSchema(fields) })
 							if (done) return
 						}
+
 						callback({ kind: 'row', row })
 					})
 					stream.on('error', (err: Error) => reject(err))
@@ -329,6 +369,8 @@ export class PgAdapter implements IDbAdapterInternal {
 					if (!done) {
 						const sets = (Array.isArray(result) ? result : [result]) as QueryResult[]
 						for (const rs of sets) {
+							const dup = duplicateColumnName(rs.fields ?? [])
+							if (dup !== undefined) throw duplicateColumnError(dup)
 							callback({ kind: 'schema', schema: toSchema(rs.fields ?? []) })
 							if (done) break
 							for (const row of rs.rows) {
@@ -350,7 +392,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			// Detach the abort handler BEFORE delivering the terminal finish: a consumer that
 			// calls abort() from inside its own finish handler must not tear down a connection
 			// whose query already completed. The aborted/not-aborted outcome is fixed here.
-			signal?.removeEventListener('abort', onAbort)
+			disposeAbort?.()
 			try {
 				if (signal?.aborted) {
 					callback({ kind: 'finish', error: abortError(signal.reason) })
@@ -359,11 +401,11 @@ export class PgAdapter implements IDbAdapterInternal {
 				}
 			} catch { /* the consumer's finish handler threw - nothing left to report */ }
 		} catch (err) {
-			signal?.removeEventListener('abort', onAbort)
+			disposeAbort?.()
 			try { callback({ kind: 'finish', error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 		} finally {
 			// Idempotent safety net for any throw between the paths above and here.
-			signal?.removeEventListener('abort', onAbort)
+			disposeAbort?.()
 			// Remove the error listener before handing the client back: the pool reuses the
 			// same PoolClient, so an un-removed listener accumulates one per query and trips
 			// MaxListeners (and each stale closure would keep a dead `broken` alive).
@@ -373,7 +415,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			// client healthy and is released back normally. A dropped client keeps a no-op
 			// 'error' listener (dropClient): the torn-down socket emits 'error' later, and
 			// an 'error' on a released, listener-less client would throw.
-			if (broken || signal?.aborted) dropClient(client)
+			if (broken || done) dropClient(client)
 			else client.release(false)
 		}
 	}
@@ -462,8 +504,8 @@ export class PgAdapter implements IDbAdapterInternal {
 					// or inside another call's transaction. Not async, so the abort/closed
 					// rejections are explicit (an async wrapper would be an untracked second
 					// promise a fire-and-forget caller could leave unhandled).
-					if (closed) return Promise.reject(toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
-					if (signal.aborted) return Promise.reject(abortError(signal.reason))
+					if (closed) return rejected(toDbError(new Error('pg: transaction is closed; exec cannot be used after the callback returns'), 'tx'))
+					if (signal.aborted) return rejected(abortError(signal.reason))
 					let q: ReturnType<typeof buildQuery>
 					try {
 						q = buildQuery(query, params)
@@ -476,7 +518,7 @@ export class PgAdapter implements IDbAdapterInternal {
 						// proceed over it.
 						const e = toDbError(err, 'query')
 						if (firstExecError === undefined) firstExecError = e
-						return Promise.reject(e)
+						return rejected(e)
 					}
 					const p = client.query({ text: q.text, values: q.values }).then(
 						(res) => {
@@ -491,6 +533,8 @@ export class PgAdapter implements IDbAdapterInternal {
 								// columns (e.g. `SELECT FROM t` without a column list) has no fields
 								// and is skipped — such a shape is not a recordset callers rely on.
 								const first = res.find((r) => (r.fields?.length ?? 0) > 0)
+								const dup = first ? duplicateColumnName(first.fields ?? []) : undefined
+								if (dup !== undefined) throw duplicateColumnError(dup)
 								const dml = res.filter((r) => isDmlCommand(r.command))
 								const affected = dml.reduce((n, r) => n + (r.rowCount ?? 0), 0)
 								return {
@@ -498,6 +542,8 @@ export class PgAdapter implements IDbAdapterInternal {
 									...(dml.length > 0 ? { rowsAffected: affected } : {}),
 								}
 							}
+							const dup = duplicateColumnName(res.fields ?? [])
+							if (dup !== undefined) throw duplicateColumnError(dup)
 							return {
 								rows: res.rows as Record<string, unknown>[],
 								// DML only (TDbRes.rowsAffected contract): report the count for
@@ -530,7 +576,15 @@ export class PgAdapter implements IDbAdapterInternal {
 					// A callback that threw may still have saved exec: close it before the
 					// ROLLBACK so a late call cannot reach the driver.
 					closed = true
-					await rollback()
+					if (inFlightExecs.size > 0) {
+						// An exec() is still in flight: a ROLLBACK would queue behind it and hang (no
+						// deadline bounds a fire-and-forgot query). Cancel the query on the server and
+						// drop the client without waiting; the callback's own error is what this branch
+						// reports, and the finally skips the double release.
+						teardown()
+					} else {
+						await rollback()
+					}
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				// The callback finished normally: close exec before COMMIT so a saved
@@ -538,13 +592,14 @@ export class PgAdapter implements IDbAdapterInternal {
 				closed = true
 				// A callback that fire-and-forgot an exec() (called it without awaiting) leaves a
 				// statement in flight here. Forbid it: committing over it would queue behind it and
-				// fixate work whose outcome the caller never observed. Wait for every abandoned exec
-				// (bounded by the transaction deadline), roll back, and fail without COMMIT.
+				// fixate work whose outcome the caller never observed. Don't wait for it (no deadline
+				// bounds a fire-and-forgot query) and don't queue a ROLLBACK behind it: cancel the
+				// query and drop the client at once, then fail without COMMIT.
 				if (inFlightExecs.size > 0) {
-					await Promise.allSettled([...inFlightExecs])
-					await rollback()
+					teardown()
 					return { ok: false, error: { message: 'pg: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
+
 				// A tracked exec() rejected and the callback returned without surfacing it (the
 				// rejection settled before the callback returned, so it was no longer "in flight"):
 				// fail the transaction rather than commit over a statement that never ran. The
