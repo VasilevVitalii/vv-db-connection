@@ -47,6 +47,60 @@ function refAction(desc: string | null): ReferentialAction {
 	}
 }
 
+// Standalone DEFAULT (sp_bindefault) приходит из sys.sql_modules как полный
+// `CREATE DEFAULT name AS <expr>`; встроенный DEFAULT (sys.default_constraints) — уже
+// только выражение. Для standalone вырезаем всё после ключевого AS (вне кавычек и
+// комментариев), чтобы `AS` внутри строкового литерала или quoted-имени не был принят
+// за разделитель.
+function defaultExpression(def: string): string {
+	let i = 0
+	const n = def.length
+	const isWord = (ch: string | undefined): boolean => ch !== undefined && /[\w$#@]/.test(ch)
+	while (i < n) {
+		const ch = def[i]!
+		if (ch === "'") {
+			i++
+			while (i < n) {
+				if (def[i] === "'") {
+					if (def[i + 1] === "'") { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if (ch === '[' || ch === '"') {
+			const close = ch === '[' ? ']' : '"'
+			i++
+			while (i < n) {
+				if (def[i] === close) {
+					if (def[i + 1] === close) { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if (ch === '-' && def[i + 1] === '-') {
+			while (i < n && def[i] !== '\n' && def[i] !== '\r') i++
+		} else if (ch === '/' && def[i + 1] === '*') {
+			i += 2
+			while (i < n && !(def[i] === '*' && def[i + 1] === '/')) i++
+			i += 2
+		} else if ((ch === 'A' || ch === 'a') && def.slice(i, i + 2).toUpperCase() === 'AS' && !isWord(def[i - 1]) && !isWord(def[i + 2])) {
+			return def.slice(i + 2).trim()
+		} else {
+			i++
+		}
+	}
+	return def
+}
+
+function columnDefault(r: Record<string, unknown>): string | null {
+	const inline = S(r, 'inline_default')
+	if (inline != null) return inline
+	const standalone = S(r, 'standalone_default')
+	return standalone != null ? defaultExpression(standalone) : null
+}
+
 export const mssqlCatalog: CatalogAdapter = {
 	async listSchemas(db, o) {
 		const rows = await queryRows(
@@ -106,7 +160,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				db,
 				// Only the types this API actually describes: an unconstrained sys.objects
 				// lookup reported a stored procedure (type 'P') as an existing table.
-				`SELECT o.type AS object_type, CAST(ep.value AS nvarchar(4000)) AS comment
+				`SELECT o.type AS object_type, s.name AS schema_name, o.name AS object_name, CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.objects o
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.extended_properties ep
@@ -120,11 +174,11 @@ export const mssqlCatalog: CatalogAdapter = {
 				`SELECT c.column_id AS position, c.name AS name, ty.name AS data_type,
 				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
-				        c.is_nullable AS is_nullable, COALESCE(dc.definition, sm.definition) AS default_value,
+				        c.is_nullable AS is_nullable, dc.definition AS inline_default, sm.definition AS standalone_default,
 				        CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
-				 JOIN sys.types bt ON bt.user_type_id = ty.system_type_id
+				 LEFT JOIN sys.types bt ON bt.user_type_id = ty.system_type_id
 				 JOIN sys.objects o ON o.object_id = c.object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
@@ -166,7 +220,9 @@ export const mssqlCatalog: CatalogAdapter = {
 		const pkNames = pk.result.map((r) => String(r.name))
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
-			const dataType = baseTypeName(String(r.data_type))
+			// Объявленное имя типа как есть: alias-тип сохраняет регистр (при CS-сортировке
+			// `Code` и `code` — разные типы); нормализация — только для baseType ниже.
+			const dataType = String(r.data_type)
 			// Категория и размеры — от базового системного типа: alias над nvarchar(50)
 			// иначе потерял бы строковую категорию и длину (имя пользовательского типа).
 			const baseType = baseTypeName(S(r, 'base_type_name') ?? String(r.data_type))
@@ -181,17 +237,18 @@ export const mssqlCatalog: CatalogAdapter = {
 				precision: cat === 'decimal' ? N(r, 'precision') : null,
 				scale: cat === 'decimal' ? N(r, 'scale') : null,
 				nullable: B(r, 'is_nullable'),
-				defaultValue: S(r, 'default_value'),
+				defaultValue: columnDefault(r),
 				isPrimaryKey: pkNames.includes(String(r.name)),
 				comment: S(r, 'comment'),
 			}
 		})
 
 		const desc: TableDescription = {
-			// Возвращаем фактически прочитанную схему (o.schema ?? 'dbo'), а не входной
-			// аргумент: при schema = null запрос читал 'dbo', и ответ не должен говорить null.
-			schema,
-			name: o.table,
+			// Возвращаем фактические schema/name из каталога (sys.schemas/sys.objects), а не
+			// входные аргументы: при schema = null запрос читал 'dbo', и ответ не должен
+			// говорить null или подставлять ненормализованное имя.
+			schema: S(headRow, 'schema_name'),
+			name: String(headRow.object_name),
 			objectType,
 			comment,
 			columns,
@@ -296,7 +353,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
-			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND (i.type IN (5, 6) OR ic.is_included_column = 0)
+			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR ic.is_included_column = 0)
 			 ORDER BY i.name, ic.key_ordinal`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -355,10 +412,11 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT cc.name AS name, cc.definition AS expression
+				`SELECT cc.name AS name, cc.definition AS expression, col.name AS column_name
 				 FROM sys.check_constraints cc
 				 JOIN sys.objects o ON o.object_id = cc.parent_object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
+				 LEFT JOIN sys.columns col ON col.object_id = cc.parent_object_id AND col.column_id = cc.parent_column_id
 				 WHERE o.name = :table AND s.name = :schema
 				 ORDER BY cc.name`,
 				[p('table', o.table), p('schema', schema)],
@@ -366,10 +424,11 @@ export const mssqlCatalog: CatalogAdapter = {
 			)
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
+				const colName = S(r, 'column_name')
 				out.push({
 					name: String(r.name),
 					type: 'check',
-					columns: [],
+					columns: colName != null ? [colName] : [],
 					expression: S(r, 'expression'),
 				})
 			}
@@ -466,6 +525,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				schema: S(r, 'schema_name'),
 				name,
 				table: String(r.table_name),
+				tableSchema: S(r, 'schema_name'),
 				timing: B(r, 'is_instead_of') ? 'instead_of' : 'after',
 				events: evMap.get(key) ?? [],
 				enabled: !B(r, 'is_disabled'),

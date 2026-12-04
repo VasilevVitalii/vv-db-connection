@@ -30,6 +30,8 @@ export interface ColumnInfo {
 	dataType: string
 	typeCategory: TypeCategory
 	length: number | null
+	/** Для строковых колонок Oracle: 'B' — длина в байтах (BYTE-семантика), 'C' — в символах. Отсутствует у остальных СУБД. */
+	charUsed?: 'B' | 'C'
 	precision: number | null
 	scale: number | null
 	nullable: boolean
@@ -90,6 +92,8 @@ export interface TriggerInfo {
 	schema: string | null
 	name: string
 	table: string
+	/** Схема таблицы, на которой висит триггер; в Oracle может отличаться от schema (владельца триггера). */
+	tableSchema: string | null
 	timing: 'before' | 'after' | 'instead_of' | 'compound'
 	events: Array<'insert' | 'update' | 'delete' | 'truncate'>
 	enabled: boolean

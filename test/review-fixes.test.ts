@@ -393,7 +393,7 @@ test('meta: describeTable only accepts tables/views in its head query', async ()
 	const r = await pgCatalog.describeTable(pg.db, { schema: null, table: 't' })
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.code, 'NO_SUCH_TABLE')
-	assert.ok(pg.statements.some((s) => /relkind IN \('r','p','v','m'\)/.test(s)))
+	assert.ok(pg.statements.some((s) => /relkind IN \('r','p','f','v','m'\)/.test(s)))
 
 	const ms = captureDb(() => [])
 	const r2 = await mssqlCatalog.describeTable(ms.db, { schema: null, table: 't' })

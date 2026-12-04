@@ -24,6 +24,14 @@ const FS = (r: Record<string, unknown>, k: string): string | null => {
 	const v = ci(r, k)
 	return v == null ? null : toText(v)?.trim() ?? null
 }
+
+// RDB$DESCRIPTION — текстовый BLOB, а не CHAR с заполнением: комментарий возвращаем
+// как сохранён (без .trim()), иначе теряются значимые пробелы и переводы строк.
+// Обрезку FS() оставляем полям каталога с заполнением (CHAR) и rule-значениям.
+const FBComment = (r: Record<string, unknown>, k: string): string | null => {
+	const v = ci(r, k)
+	return v == null ? null : toText(v) ?? null
+}
 // Идентификатор объекта каталога (таблица, колонка, ограничение, рутина, триггер,
 // последовательность): NULL и пустая строка — аномальная строка, а не значение. Вернём
 // null, чтобы вызывающий отбросил строку, вместо non-null assertion, который протащил бы
@@ -68,8 +76,12 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 	if (!exact.ok) return exact
 	if (exact.result.length > 0) {
 		const name = FSN(exact.result[0]!, 'relation_name')
-		if (name === null) return { ok: false, error: { message: `catalog row without relation name: ${table}`, kind: 'query', code: 'UNKNOWN' } }
-		return { ok: true, result: name }
+		// Firebird `=` игнорирует конечные пробелы CHAR: входное `FOO ` совпало бы с
+		// `FOO`. Точное совпадение требует той же длины после среза заполнения, иначе
+		// это не тот объект — падаем в регистронезависимый поиск ниже.
+		if (name !== null && name.length === table.length) {
+			return { ok: true, result: name }
+		}
 	}
 
 	const ciRows = await queryRows(
@@ -79,13 +91,20 @@ async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string)
 		o,
 	)
 	if (!ciRows.ok) return ciRows
-	if (ciRows.result.length === 0) {
+	// Тот же фильтр длины, что и в точном совпадении: `=`/UPPER() не различают
+	// конечные пробелы, поэтому отбрасываем строки, чьё имя без заполнения имеет
+	// другую длину, чем входной аргумент.
+	const matches = ciRows.result.filter((r) => {
+		const name = FSN(r, 'relation_name')
+		return name !== null && name.length === table.length
+	})
+	if (matches.length === 0) {
 		return { ok: false, error: { message: `no such object: ${table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
 	}
-	if (ciRows.result.length > 1) {
-		return { ok: false, error: { message: `ambiguous object: ${table} matches ${ciRows.result.length} relations; pass the exact (possibly quoted) name`, kind: 'query', code: 'AMBIGUOUS_OBJECT' } }
+	if (matches.length > 1) {
+		return { ok: false, error: { message: `ambiguous object: ${table} matches ${matches.length} relations; pass the exact (possibly quoted) name`, kind: 'query', code: 'AMBIGUOUS_OBJECT' } }
 	}
-	const name = FSN(ciRows.result[0]!, 'relation_name')
+	const name = FSN(matches[0]!, 'relation_name')
 	if (name === null) return { ok: false, error: { message: `catalog row without relation name: ${table}`, kind: 'query', code: 'UNKNOWN' } }
 	return { ok: true, result: name }
 }
@@ -186,7 +205,7 @@ export const fbCatalog: CatalogAdapter = {
 		for (const r of rows.result) {
 			const name = FSN(r, 'name')
 			if (name === null) continue
-			out.push({ schema: null, name, comment: FS(r, 'comment') })
+			out.push({ schema: null, name, comment: FBComment(r, 'comment') })
 		}
 		return { ok: true, result: out }
 	},
@@ -205,7 +224,7 @@ export const fbCatalog: CatalogAdapter = {
 		for (const r of rows.result) {
 			const name = FSN(r, 'name')
 			if (name === null) continue
-			out.push({ schema: null, name, comment: FS(r, 'comment') })
+			out.push({ schema: null, name, comment: FBComment(r, 'comment') })
 		}
 		return { ok: true, result: out }
 	},
@@ -224,6 +243,12 @@ export const fbCatalog: CatalogAdapter = {
 		)
 		if (!exact.ok) return exact
 		let head = exact.result
+		// Firebird `=` игнорирует конечные пробелы CHAR — точное совпадение требует той
+		// же длины после среза заполнения (иначе `FOO ` совпал бы с `FOO`).
+		if (head.length > 0) {
+			const name = FSN(head[0]!, 'relation_name')
+			if (name === null || name.length !== o.table.length) head = []
+		}
 		if (head.length === 0) {
 			const ciRows = await queryRows(
 				db,
@@ -233,7 +258,11 @@ export const fbCatalog: CatalogAdapter = {
 				o,
 			)
 			if (!ciRows.ok) return ciRows
-			head = ciRows.result
+			// Тот же фильтр длины: регистронезависимый `=` тоже не различает конечные пробелы.
+			head = ciRows.result.filter((r) => {
+				const name = FSN(r, 'relation_name')
+				return name !== null && name.length === o.table.length
+			})
 		}
 
 		// Пустой head — в каталоге нет такой таблицы/представления: ответ { ok: true } с
@@ -263,7 +292,7 @@ export const fbCatalog: CatalogAdapter = {
 				`SELECT rf.RDB$FIELD_POSITION AS field_position, rf.RDB$FIELD_NAME AS name,
 				        f.RDB$FIELD_TYPE AS field_type, f.RDB$FIELD_SUB_TYPE AS field_sub_type,
 				        f.RDB$CHARACTER_LENGTH AS char_len, f.RDB$FIELD_PRECISION AS field_precision,
-				        f.RDB$FIELD_SCALE AS scale,
+				        f.RDB$FIELD_SCALE AS scale, f.RDB$DIMENSIONS AS dimensions,
 				        COALESCE(rf.RDB$NULL_FLAG, f.RDB$NULL_FLAG) AS null_flag,
 				        COALESCE(rf.RDB$DEFAULT_SOURCE, f.RDB$DEFAULT_SOURCE) AS default_source,
 				        rf.RDB$DESCRIPTION AS comment
@@ -289,7 +318,7 @@ export const fbCatalog: CatalogAdapter = {
 		if (!pk.ok) return pk
 
 		const objectType: 'table' | 'view' = N(head[0]!, 'is_view') === 1 ? 'view' : 'table'
-		const comment = FS(head[0]!, 'comment')
+		const comment = FBComment(head[0]!, 'comment')
 		const pkNames: string[] = []
 		for (const r of pk.result) {
 			const name = FSN(r, 'name')
@@ -300,7 +329,10 @@ export const fbCatalog: CatalogAdapter = {
 		for (const r of cols.result) {
 			const name = FSN(r, 'name')
 			if (name === null) continue
-			const dataType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type'))
+			const dims = N(r, 'dimensions') ?? 0
+			// Массив Firebird: RDB$DIMENSIONS > 0 — отражаем в dataType, чтобы массив не
+			// выдавался за скаляр элементного типа (`integer[]` ≠ `integer`).
+			const dataType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type')) + (dims > 0 ? '[]'.repeat(dims) : '')
 			const cat = typeCategory('fb', dataType)
 			const fieldScale = N(r, 'scale')
 			const isChar = dataType === 'char' || dataType === 'varchar'
@@ -316,13 +348,13 @@ export const fbCatalog: CatalogAdapter = {
 				nullable: nullFlag === null || nullFlag === 0,
 				defaultValue: stripDefault(FS(r, 'default_source')),
 				isPrimaryKey: pkNames.includes(name),
-				comment: FS(r, 'comment'),
+				comment: FBComment(r, 'comment'),
 			})
 		}
 
 		const desc: TableDescription = {
 			schema: null,
-			name: o.table,
+			name: relName,
 			objectType,
 			comment,
 			columns,
@@ -610,6 +642,7 @@ export const fbCatalog: CatalogAdapter = {
 				schema: null,
 				name,
 				table,
+				tableSchema: null,
 				timing: spec.timing,
 				events: spec.events,
 				enabled: N(r, 'inactive') === null || N(r, 'inactive') === 0,

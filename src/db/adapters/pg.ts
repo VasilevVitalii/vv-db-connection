@@ -20,13 +20,13 @@ const PG_TYPE_NAME: Record<number, string> = {
 	2205: 'regclass', 2206: 'regtype', 2950: 'uuid', 3220: 'pg_lsn', 3614: 'tsvector',
 	3615: 'tsquery', 3642: 'gtsvector', 3734: 'regconfig', 3769: 'regdictionary', 3802: 'jsonb',
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
-	3926: 'int8range', 4089: 'regnamespace', 4096: 'regrole',
+	3926: 'int8range', 4088: 'regnamespace', 4095: 'regrole',
 	// built-in array types (fixed OIDs)
 	199: 'json[]', 651: 'cidr[]', 775: 'macaddr8[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
 	1005: 'int2[]', 1007: 'int4[]', 1009: 'text[]', 1014: 'bpchar[]', 1015: 'varchar[]',
 	1016: 'int8[]', 1021: 'float4[]', 1022: 'float8[]', 1040: 'macaddr[]', 1041: 'inet[]',
 	1115: 'timestamp[]', 1182: 'date[]', 1183: 'time[]', 1185: 'timestamptz[]', 1187: 'interval[]',
-	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]',
+	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]', 4089: 'regnamespace[]', 4096: 'regrole[]',
 }
 
 // RowDescription carries the type OID plus a dataTypeModifier (the catalog's atttypmod)
@@ -75,14 +75,21 @@ function isSingleStatement(sql: string): boolean {
 	// statement boundary in the raw text. The masked text keeps every non-comment byte, so
 	// a ';' that survives the atom scan is real code.
 	const { masked } = maskPgBlockComments(sql)
+	// Collect the code between atoms (strings, quoted identifiers, dollar-quotes, line
+	// and block comments). A ';' inside an atom is text; a ';' in a code segment separates
+	// statements. A single statement may end in any number of trailing ';'/whitespace, so
+	// the batch test is: strip that trailing run, and if a ';' still survives there is a
+	// second, non-empty statement after it.
 	PG_ATOM_SCAN.lastIndex = 0
+	const parts: string[] = []
 	let pos = 0
 	let m: RegExpExecArray | null
 	while ((m = PG_ATOM_SCAN.exec(masked)) !== null) {
-		if (masked.slice(pos, m.index).includes(';')) return false
+		parts.push(masked.slice(pos, m.index))
 		pos = m.index + m[0].length
 	}
-	return !masked.slice(pos).includes(';')
+	parts.push(masked.slice(pos))
+	return !parts.join('').replace(/[\s;]+$/, '').includes(';')
 }
 
 // Converts :name placeholders to $1, $2, ... and collects values.
@@ -340,6 +347,10 @@ export class PgAdapter implements IDbAdapterInternal {
 			} else {
 				await streamRows(text, values)
 			}
+			// Detach the abort handler BEFORE delivering the terminal finish: a consumer that
+			// calls abort() from inside its own finish handler must not tear down a connection
+			// whose query already completed. The aborted/not-aborted outcome is fixed here.
+			signal?.removeEventListener('abort', onAbort)
 			try {
 				if (signal?.aborted) {
 					callback({ kind: 'finish', error: abortError(signal.reason) })
@@ -348,8 +359,10 @@ export class PgAdapter implements IDbAdapterInternal {
 				}
 			} catch { /* the consumer's finish handler threw - nothing left to report */ }
 		} catch (err) {
+			signal?.removeEventListener('abort', onAbort)
 			try { callback({ kind: 'finish', error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 		} finally {
+			// Idempotent safety net for any throw between the paths above and here.
 			signal?.removeEventListener('abort', onAbort)
 			// Remove the error listener before handing the client back: the pool reuses the
 			// same PoolClient, so an un-removed listener accumulates one per query and trips
@@ -437,6 +450,11 @@ export class PgAdapter implements IDbAdapterInternal {
 				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				let closed = false
 				const inFlightExecs = new Set<Promise<TDbTxResult>>()
+				// The first exec() that failed outright (buildQuery threw, or the query
+				// rejected). A callback that awaited and ignored such a rejection must not
+				// commit over a statement the server may not have applied: remember it and
+				// fail the COMMIT below.
+				let firstExecError: TDbError | undefined
 				const exec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// Lifecycle guard: once the callback has returned (or thrown), exec must
 					// reject before touching the driver - the client is about to be released
@@ -452,8 +470,13 @@ export class PgAdapter implements IDbAdapterInternal {
 					} catch (err) {
 						// buildQuery throws synchronously on a missing param; the explicit
 						// rejection keeps exec(...).catch(...) seeing it, and tagging it
-						// 'query' keeps it from being misreported as 'user'.
-						return Promise.reject(toDbError(err, 'query'))
+						// 'query' keeps it from being misreported as 'user'. Recorded even
+						// though it rejects before joining inFlightExecs: a fire-and-forgot call
+						// must not leak an unhandledRejection, and the COMMIT below must not
+						// proceed over it.
+						const e = toDbError(err, 'query')
+						if (firstExecError === undefined) firstExecError = e
+						return Promise.reject(e)
 					}
 					const p = client.query({ text: q.text, values: q.values }).then(
 						(res) => {
@@ -485,7 +508,11 @@ export class PgAdapter implements IDbAdapterInternal {
 						},
 						// Tag the failure as a DB query error so it stays 'query' even when
 						// it bubbles through the user's callback (which may re-throw it).
-						(err) => { throw toDbError(err, 'query') },
+						(err) => {
+						const e = toDbError(err, 'query')
+						if (firstExecError === undefined) firstExecError = e
+						throw e
+					},
 					)
 					// A callback may fire-and-forget exec() (call it without awaiting). The
 					// never-rejecting mirror keeps a rejection handled so it cannot surface as
@@ -518,6 +545,15 @@ export class PgAdapter implements IDbAdapterInternal {
 					await rollback()
 					return { ok: false, error: { message: 'pg: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
+				// A tracked exec() rejected and the callback returned without surfacing it (the
+				// rejection settled before the callback returned, so it was no longer "in flight"):
+				// fail the transaction rather than commit over a statement that never ran. The
+				// aborted case falls through to the signal check inside the try, so an abort always
+				// wins over this.
+				if (firstExecError !== undefined && !signal.aborted) {
+					await rollback()
+					return { ok: false, error: firstExecError }
+				}
 				try {
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
@@ -538,20 +574,22 @@ export class PgAdapter implements IDbAdapterInternal {
 					}
 				} catch (err) {
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-					// A server-confirmed COMMIT failure: pg delivers a DatabaseError with a
-					// severity when the server itself answered "no" (e.g. a deferred-constraint
-					// violation). The transaction was NOT committed and is in a failed state, so
-					// roll back to clear it and surface the server's own error - not a
-					// connection-loss code that would imply an ambiguous outcome.
-					if ((err as { severity?: unknown }).severity !== undefined) {
+					// 'severity' alone does not prove the server refused COMMIT: a FATAL/PANIC
+					// (the session was terminated before the ack arrived) also carries a severity, and
+					// its COMMIT outcome is just as ambiguous as a lost socket. Only an ERROR severity
+					// means the server evaluated the COMMIT and answered "no" (e.g. a deferred
+					// constraint) - nothing was applied, so roll back and surface the server's own
+					// error.
+					if ((err as { severity?: unknown }).severity === 'ERROR') {
 						await rollback()
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
-					// No server answer: the connection died before COMMIT was acknowledged. The
-					// server may already have committed, so this is an ambiguous outcome, NOT a
-					// confirmed failure (distinguish it from COMMIT_ROLLED_BACK, where the server
-					// said nothing was applied). Drop the client without ROLLBACK - a ROLLBACK on
-					// a dead socket cannot clarify the outcome and only delays the error.
+					// FATAL/PANIC (the session died) or no severity (the connection was lost before
+					// COMMIT was acknowledged): the server may already have committed, so this is an
+					// ambiguous outcome, NOT a confirmed failure (distinguish it from
+					// COMMIT_ROLLED_BACK, where the server said nothing was applied). Drop the client
+					// without ROLLBACK - a ROLLBACK on a dead socket cannot clarify the outcome and
+					// only delays the error.
 					broken = true
 					const msg = err instanceof Error ? err.message : String(err)
 					return { ok: false, error: { message: `pg: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }

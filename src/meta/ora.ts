@@ -41,9 +41,11 @@ function refAction(rule: string | null): ReferentialAction {
 	return 'NO ACTION'
 }
 
-function oraLength(dataType: string, cat: string, charLen: number | null, dataLen: number | null): number | null {
+function oraLength(dataType: string, cat: string, charLen: number | null, dataLen: number | null, charUsed: string | null): number | null {
 	if (LOB.has(dataType)) return null
-	if (cat === 'string') return charLen ?? dataLen
+	// BYTE-семантика (CHAR_USED='B'): длина в байтах, а не в символах — в многобайтовой
+	// кодировке колонка вместит меньше символов, чем CHAR_LENGTH.
+	if (cat === 'string') return charUsed === 'B' ? dataLen : (charLen ?? dataLen)
 	if (cat === 'binary') return dataLen
 	return null
 }
@@ -62,7 +64,8 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		 FROM all_objects o
 		 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
 		 WHERE (o.owner = :schema OR :schema IS NULL) AND o.object_name = :table_name AND o.object_type IN ('TABLE','VIEW')
-		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)`,
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE t.owner = o.owner AND t.table_name = o.object_name AND t.dropped = 'NO'))`,
 		[p('schema', o.schema ?? null), p('table_name', o.table)],
 		o,
 	)
@@ -75,7 +78,8 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 			 FROM all_objects o
 			 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
 			 WHERE (UPPER(o.owner) = UPPER(:schema) OR :schema IS NULL) AND UPPER(o.object_name) = UPPER(:table_name) AND o.object_type IN ('TABLE','VIEW')
-		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)`,
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name)
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE t.owner = o.owner AND t.table_name = o.object_name AND t.dropped = 'NO'))`,
 			[p('schema', o.schema ?? null), p('table_name', o.table)],
 			o,
 		)
@@ -100,7 +104,9 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		return {
 			ok: false,
 			error: {
-				message: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
+				message: o.schema
+					? `ambiguous object: ${o.schema}.${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass the exact spelling of both identifiers`
+					: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
 				kind: 'query',
 				code: 'AMBIGUOUS_OBJECT',
 			},
@@ -224,7 +230,7 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.column_name AS name,
-				        c.data_type AS data_type, c.char_length AS char_len, c.data_length AS data_length,
+				        c.data_type AS data_type, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
 				        c.nullable AS nullable, c.data_default AS default_value,
 				        cc.comments AS obj_comment
@@ -258,12 +264,14 @@ export const oraCatalog: CatalogAdapter = {
 			const dataType = (S(r, 'data_type') ?? '').toLowerCase()
 			const scale = N(r, 'num_scale')
 			const cat = typeCategory('ora', dataType, scale)
+			const charUsed = S(r, 'char_used')
 			return {
 				position: N(r, 'position') ?? 0,
 				name: S(r, 'name')!,
 				dataType,
 				typeCategory: cat,
-				length: oraLength(dataType, cat, N(r, 'char_len'), N(r, 'data_length')),
+				length: oraLength(dataType, cat, N(r, 'char_len'), N(r, 'data_length'), charUsed),
+				charUsed: charUsed === 'B' || charUsed === 'C' ? charUsed : undefined,
 				precision: cat === 'decimal' ? N(r, 'num_precision') : null,
 				scale: cat === 'decimal' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
@@ -387,7 +395,7 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
-				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position
+				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression
 				 FROM all_indexes i
 				 JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
 				 LEFT JOIN all_ind_expressions ie
@@ -429,8 +437,16 @@ export const oraCatalog: CatalogAdapter = {
 				map.set(key, idx)
 			}
 			// Ключ функционального индекса — выражение (ALL_IND_EXPRESSIONS), а не колонка:
-			// имя системной колонки не выдаём за колонку таблицы.
-			idx.columns.push({ name: N(r, 'expr_position') != null ? null : S(r, 'column_name'), descending: S(r, 'descend')!.toUpperCase() === 'DESC' })
+			// имя системной колонки не выдаём за колонку таблицы. Нисходящий ключ Oracle
+			// кодирует как SYS_OP_DESCEND("col") — это по-прежнему колонка, поэтому для неё
+			// возвращаем исходное имя с descending: true, а не null.
+			const expr = S(r, 'column_expression')
+			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(expr?.trim() ?? '')
+			if (N(r, 'expr_position') != null && !desc) {
+				idx.columns.push({ name: null, descending: S(r, 'descend')!.toUpperCase() === 'DESC' })
+			} else {
+				idx.columns.push({ name: desc ? desc[1]! : S(r, 'column_name'), descending: desc ? true : S(r, 'descend')!.toUpperCase() === 'DESC' })
+			}
 		}
 		return { ok: true, result: [...map.values()] }
 	},
@@ -551,7 +567,7 @@ export const oraCatalog: CatalogAdapter = {
 
 		const rows = await queryRows(
 			db,
-			`SELECT t.owner AS schema_name, t.trigger_name AS name, t.table_name AS table_name,
+			`SELECT t.owner AS schema_name, t.trigger_name AS name, t.table_name AS table_name, t.table_owner AS table_schema,
 			        t.trigger_type AS trigger_type, t.status AS status, t.triggering_event AS triggering_event
 			 FROM all_triggers t
 			 JOIN all_users u ON u.username = t.owner AND u.oracle_maintained = 'N'
@@ -582,6 +598,7 @@ export const oraCatalog: CatalogAdapter = {
 				schema: S(r, 'schema_name'),
 				name: S(r, 'name')!,
 				table: S(r, 'table_name')!,
+				tableSchema: S(r, 'table_schema'),
 				timing,
 				events,
 				enabled: S(r, 'status')!.toUpperCase() === 'ENABLED',

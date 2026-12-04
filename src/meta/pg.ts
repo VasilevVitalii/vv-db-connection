@@ -68,7 +68,7 @@ export const pgCatalog: CatalogAdapter = {
 			`SELECT n.nspname AS schema_name, c.relname AS name, obj_description(c.oid, 'pg_class') AS comment
 			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE c.relkind IN ('r','p') ${schemaClause}`,
+			 WHERE c.relkind IN ('r','p','f') ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],
 			o,
 		)
@@ -105,7 +105,7 @@ export const pgCatalog: CatalogAdapter = {
 				`SELECT c.relkind AS relkind, obj_description(c.oid, 'pg_class') AS comment
 				 FROM pg_class c
 				 JOIN pg_namespace n ON n.oid = c.relnamespace
-				 WHERE c.relname = :table AND n.nspname = :schema AND c.relkind IN ('r','p','v','m')`,
+				 WHERE c.relname = :table AND n.nspname = :schema AND c.relkind IN ('r','p','f','v','m')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),
@@ -134,9 +134,9 @@ export const pgCatalog: CatalogAdapter = {
 				        t.typname AS udt_name,
 				        format_type(a.atttypid, a.atttypmod) AS fmt_type,
 				        format_type(bt.oid, NULL) AS base_fmt,
-				        information_schema._pg_char_max_length(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS char_len,
-				        information_schema._pg_numeric_precision(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS num_precision,
-				        information_schema._pg_numeric_scale(bt.oid, CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END) AS num_scale,
+				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
+				        information_schema._pg_numeric_precision(bt.oid, bt.eff_typmod) AS num_precision,
+				        information_schema._pg_numeric_scale(bt.oid, bt.eff_typmod) AS num_scale,
 				        CASE WHEN a.attnotnull OR EXISTS (
 				          WITH RECURSIVE dom AS (
 				            SELECT d.typnotnull, d.typbasetype, d.typtype
@@ -150,7 +150,7 @@ export const pgCatalog: CatalogAdapter = {
 				          )
 				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
 				        ) THEN 'NO' ELSE 'YES' END AS is_nullable,
-				        CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) ELSE NULL END AS default_value,
+				        CASE WHEN a.attgenerated = '' THEN COALESCE(pg_get_expr(d.adbin, d.adrelid), bt.dom_default) ELSE NULL END AS default_value,
 				        col_description(a.attrelid, a.attnum) AS comment
 				 FROM pg_attribute a
 				 JOIN pg_class c ON c.oid = a.attrelid
@@ -159,16 +159,19 @@ export const pgCatalog: CatalogAdapter = {
 				 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 				 LEFT JOIN LATERAL (
 				   WITH RECURSIVE bt AS (
-				     SELECT oid, typbasetype, typtype, typname
+				     SELECT oid, typbasetype, typtype, typname, typtypmod, typdefaultbin, 0 AS lvl
 				     FROM pg_type
 				     WHERE oid = a.atttypid
 				     UNION ALL
-				     SELECT p.oid, p.typbasetype, p.typtype, p.typname
+				     SELECT p.oid, p.typbasetype, p.typtype, p.typname, p.typtypmod, p.typdefaultbin, bt.lvl + 1
 				     FROM pg_type p
 				     JOIN bt ON p.oid = bt.typbasetype
 				     WHERE bt.typtype = 'd'
 				   )
-				   SELECT oid, typname FROM bt WHERE typtype <> 'd' LIMIT 1
+				   SELECT b.oid, b.typname,
+				          COALESCE((SELECT m.typtypmod FROM bt m WHERE m.typtypmod <> -1 ORDER BY m.lvl LIMIT 1), -1) AS eff_typmod,
+				          (SELECT pg_get_expr(m.typdefaultbin, 0) FROM bt m WHERE m.typtype = 'd' AND m.typdefaultbin IS NOT NULL ORDER BY m.lvl LIMIT 1) AS dom_default
+				   FROM bt b WHERE b.typtype <> 'd' LIMIT 1
 				 ) bt ON true
 				 WHERE c.relname = :table AND n.nspname = :schema AND a.attnum > 0 AND NOT a.attisdropped
 				 ORDER BY a.attnum`,
@@ -395,7 +398,7 @@ export const pgCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT con.conname AS name, pg_get_constraintdef(con.oid) AS expression
+				`SELECT con.conname AS name, pg_get_expr(con.conbin, con.conrelid) AS expression
 				 FROM pg_constraint con
 				 JOIN pg_class t ON t.oid = con.conrelid
 				 JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -486,6 +489,7 @@ export const pgCatalog: CatalogAdapter = {
 				schema: S(r, 'schema_name'),
 				name: String(r.name),
 				table: String(r.table_name),
+				tableSchema: S(r, 'schema_name'),
 				timing,
 				events,
 				enabled: String(r.tgenabled) !== 'D',

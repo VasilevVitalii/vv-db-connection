@@ -41,7 +41,8 @@ export function oraBind(p: TDbParam): OraBindValue {
 	const t = ORA_IN_TYPES[p.type]
 	// An OUT bind carries no input value; INOUT keeps the caller's value as its in value.
 	// OUT/INOUT allocates the driver's default output buffer (200 bytes for strings/RAW) -
-	// maxSize overrides it, so a larger result must opt in or it truncates server-side.
+	// maxSize overrides it. A result larger than the buffer raises an error (the driver does
+	// not truncate silently), so callers must size the buffer for the real result.
 	const maxSize = p.direction === 'out' || p.direction === 'inout' ? p.maxSize : undefined
 	return { dir, type: t, val: dir === oracledb.BIND_OUT ? undefined : p.value, ...(maxSize !== undefined ? { maxSize } : {}) } as OraBindValue
 }
@@ -161,8 +162,14 @@ const ORA_ATOM_ALL = new RegExp(SQL_ATOM_ORA.source, 'g')
 // whole: a quoted correlation name (REFERENCING NEW AS "new value") is one token, and a quoted
 // trigger/table name containing REFERENCING is skipped instead of faking the clause. The clause
 // ends at the first FOR/WHEN/BEGIN/DECLARE/CALL/COMPOUND keyword. Exported for its unit test.
-export function oracleReferencingNames(header: string): string[] {
-	const names: string[] = []
+export function oracleReferencingNames(header: string): { quoted: string[]; unquoted: string[] } {
+	const quoted: string[] = []
+	const unquoted: string[] = []
+	// Oracle unquoted identifiers may contain '$' and '#' after the first letter; the \w
+	// shorthand stops at both and would read the name short.
+	const ident = /^[A-Za-z_][A-Za-z0-9_$#]*/
+	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
+	const stop = (): { quoted: string[]; unquoted: string[] } => ({ quoted, unquoted })
 	let i = 0
 	// Find the REFERENCING keyword, scanning token by token: an unanchored
 	// /\bREFERENCING\b/ would match inside a quoted identifier that merely contains the
@@ -175,16 +182,17 @@ export function oracleReferencingNames(header: string): string[] {
 			i = end < 0 ? header.length : end + 1
 			continue
 		}
-		const kw = /^[A-Za-z_]\w*/.exec(header.slice(i))
+		const kw = ident.exec(header.slice(i))
 		if (!kw) { i++; continue }
-		if (kw[0].toUpperCase() === 'REFERENCING') { i += kw[0].length; found = true; break }
+		const upper = kw[0].toUpperCase()
+		if (upper === 'REFERENCING') { i += kw[0].length; found = true; break }
+		if (bodyStart.has(upper)) return stop()
 		i += kw[0].length
 	}
-	if (!found) return names
-	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
+	if (!found) return stop()
 	for (;;) {
 		while (i < header.length && /\s/.test(header.charAt(i))) i++
-		if (i >= header.length) return names
+		if (i >= header.length) return stop()
 		if (header[i] === '"') {
 			const end = header.indexOf('"', i + 1)
 			i = end < 0 ? header.length : end + 1
@@ -193,31 +201,31 @@ export function oracleReferencingNames(header: string): string[] {
 		// Anchored at the slice start: an unanchored exec would match a word later in the
 		// slice and w.index would be non-zero, so `i += w[0].length` would skip past the
 		// intervening punctuation and corrupt the token position.
-		const w = /^[A-Za-z_]\w*/.exec(header.slice(i))
+		const w = ident.exec(header.slice(i))
 		if (!w) { i++; continue }
 		const upper = w[0].toUpperCase()
 		i += w[0].length
 		if (upper !== 'OLD' && upper !== 'NEW' && upper !== 'PARENT') {
-			if (bodyStart.has(upper)) return names
+			if (bodyStart.has(upper)) return stop()
 			continue
 		}
 		// Optional AS, then the correlation name - a quoted identifier or a plain word.
 		let j = i
 		while (j < header.length && /\s/.test(header.charAt(j))) j++
-		if (header.slice(j, j + 2).toUpperCase() === 'AS' && !/[\w$]/.test(header[j + 2] ?? '')) {
+		if (header.slice(j, j + 2).toUpperCase() === 'AS' && !/[\w$#]/.test(header[j + 2] ?? '')) {
 			j += 2
 			while (j < header.length && /\s/.test(header.charAt(j))) j++
 		}
 		if (header[j] === '"') {
 			const end = header.indexOf('"', j + 1)
-			if (end < 0) return names
-			names.push(header.slice(j + 1, end))
+			if (end < 0) return stop()
+			quoted.push(header.slice(j + 1, end))
 			i = end + 1
 			continue
 		}
-		const nm = /^[A-Za-z_]\w*/.exec(header.slice(j))
-		if (!nm) return names
-		names.push(nm[0].toUpperCase())
+		const nm = ident.exec(header.slice(j))
+		if (!nm) return stop()
+		unquoted.push(nm[0].toUpperCase())
 		i = j + nm[0].length
 	}
 }
@@ -239,9 +247,12 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// cannot fake the clause either.
 	const header = query.replace(ORA_ATOM_ALL, (m) => (m[0] === '"' ? m : ' '.repeat(m.length)))
 	const isTrigger = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?TRIGGER\b/i.test(header)
-	const correlation = new Set(['NEW', 'OLD'])
+	const correlationQuoted = new Set<string>()
+	const correlationUnquoted = new Set(['NEW', 'OLD'])
 	if (isTrigger) {
-		for (const name of oracleReferencingNames(header)) correlation.add(name)
+		const ref = oracleReferencingNames(header)
+		for (const name of ref.quoted) correlationQuoted.add(name)
+		for (const name of ref.unquoted) correlationUnquoted.add(name)
 	}
 	const sql = mapPlaceholders(query, (raw) => {
 		// A quoted bind name (:"name") keeps its exact case; an unquoted :name folds to
@@ -250,7 +261,10 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		// folding - so "new value" is never confused with an unquoted :NEW.
 		const quoted = raw.charCodeAt(0) === 0x22
 		const name = quoted ? raw.slice(1, -1).replace(/""/g, '"') : raw
-		const isCorrelation = isTrigger && (correlation.has(name) || correlation.has(name.toUpperCase()))
+		// Quoted :"name" matches only quoted correlation names (case-preserved); an
+		// unquoted :name folds to upper and matches only unquoted correlation names - a
+		// quoted "Foo" is never hit by an unquoted :Foo, which Oracle reads as FOO.
+		const isCorrelation = isTrigger && (quoted ? correlationQuoted.has(name) : correlationUnquoted.has(name.toUpperCase()))
 		if (!isCorrelation) used.add(name)
 		return `:${raw}`
 	}, undefined, SQL_ATOM_ORA, true)
@@ -296,7 +310,11 @@ export function isRowQuery(sql: string): boolean {
 		for (;;) {
 			while (i < n && /\s/.test(sql.charAt(i))) i++
 			if (sql.startsWith('--', i)) {
-				const nl = sql.indexOf('\n', i)
+				// A line comment ends at the first CR or LF; checking only LF would let a
+				// CR-separated comment cover the next SELECT and misclassify the query.
+				let nl = sql.indexOf('\n', i)
+				const cr = sql.indexOf('\r', i)
+				if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr
 				if (nl < 0) { i = n; return }
 				i = nl + 1
 				continue
@@ -516,6 +534,10 @@ export class OraAdapter implements IDbAdapterInternal {
 								// guarded individually by operationInFlight (streamResultSet toggles
 								// it per chunk), so an abort between chunks lands on an idle
 								// connection and does not poison the pooled session.
+								// If the abort finished the stream while execute() was still in
+								// flight, nothing may be emitted after the terminal finish - but
+								// the finally below must still close whatever cursors came back.
+								if (done) return
 								operationInFlight = false
 								// The block's own result (affected count and out-parameters)
 								// comes BEFORE the implicit sets: exec() attaches outParams to
@@ -549,7 +571,19 @@ export class OraAdapter implements IDbAdapterInternal {
 									// still open when the caller's close() drains the pool races
 									// pool.close() and hangs it, so it must not be left to the
 									// post-finish finally.
-									if (!done) { try { await res.resultSet.close(); closedCursors.add(res.resultSet) } catch { /* best-effort */ } }
+									if (!done) {
+										try {
+											await res.resultSet.close()
+											closedCursors.add(res.resultSet)
+										} catch (err) {
+											// A cursor that cannot be closed must not be committed over:
+											// COMMIT would report success with the cursor still open and
+											// hang pool.close() later. Report the failure and let the
+											// finally below retry the close as best-effort cleanup.
+											finish(toDbError(err, 'query'))
+											return
+										}
+									}
 								} else {
 									// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 									// sets in res.implicitResults; stream each as its own schema+rows
@@ -577,7 +611,15 @@ export class OraAdapter implements IDbAdapterInternal {
 										// commit (finding #26): leaving it to the post-finish finally
 										// lets the cursor outlive db.exec and hang pool.close() in the
 										// caller's close().
-										if (!done) { try { await item.close(); closedCursors.add(item) } catch { /* best-effort */ } }
+										if (!done) {
+											try {
+												await item.close()
+												closedCursors.add(item)
+											} catch (err) {
+												finish(toDbError(err, 'query'))
+												return
+											}
+										}
 									}
 								}
 								// All rows are read and emitted: make the block's work durable now.
@@ -702,9 +744,17 @@ export class OraAdapter implements IDbAdapterInternal {
 	async execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number, external?: AbortSignal): Promise<TResult<T, TDbError>> {
 		return withTxTimeout(timeoutMs, async (signal, armCommitDeadline, commitConfirmed) => {
 			let conn: oracledb.Connection
+			// A caller that aborted before the pool was consulted must not reserve a pool
+			// slot: getConnection() may queue behind the pool's max and hand a connection to
+			// an already-dead call. Check the signal first; the branch below still returns a
+			// connection that resolves only after the abort.
+			if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 			try {
 				conn = await (await this.pool()).getConnection()
 			} catch (err) {
+				// If the abort fired while getConnection() was in flight (and broke the wait),
+				// report the abort, not a connect error that would mask the caller's reason.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
 			// break() interrupts the statement running on the server, close() releases the
@@ -730,6 +780,10 @@ export class OraAdapter implements IDbAdapterInternal {
 			// so the pre-COMMIT check can inspect each exec's outcome; drain() settles them via
 			// allSettled so a rejection cannot escape a cleanup block.
 			const inFlightExecs = new Set<Promise<unknown>>()
+			// The first exec() that failed outright (buildQuery threw, or execute() rejected).
+			// A callback that awaited and ignored such a rejection must not commit over a
+			// statement the server may not have applied: remember it and fail the COMMIT below.
+			let firstExecError: TDbError | undefined
 			// Wait out any in-flight execute() calls, then close. close() can hang (the
 			// driver is stuck) or reject; either way the connection must not go back to the
 			// pool half-dead, so both the timeout (boundedWait false) and the rejection path
@@ -798,7 +852,12 @@ export class OraAdapter implements IDbAdapterInternal {
 						// buildQuery throws synchronously on a missing param; the async
 						// wrapper turns it into a rejection so exec(...).catch(...) sees it,
 						// and tagging it 'query' keeps it from being misreported as 'user'.
-						return Promise.reject(toDbError(err, 'query'))
+						// Recorded even though the promise is rejected before joining inFlightExecs:
+						// a fire-and-forgot call must not leak it into an unhandledRejection, and the
+						// COMMIT below must not proceed over it.
+						const e = toDbError(err, 'query')
+						if (firstExecError === undefined) firstExecError = e
+						return Promise.reject(e)
 					}
 					// A statement is in flight from execute() until the whole exec settles
 					// (row reads + implicit-result reads + result-set closes), so the abort
@@ -833,7 +892,11 @@ export class OraAdapter implements IDbAdapterInternal {
 							if (implicit.length > 0) out.implicitResults = implicit
 							return out
 						})
-						.catch((err) => { throw toDbError(err, 'query') })
+						.catch((err) => {
+							const e = toDbError(err, 'query')
+							if (firstExecError === undefined) firstExecError = e
+							throw e
+						})
 					inFlightExecs.add(p)
 					const clearInFlight = (): void => {
 						operationsInFlight -= 1
@@ -841,25 +904,37 @@ export class OraAdapter implements IDbAdapterInternal {
 					}
 					p.then(clearInFlight, clearInFlight)
 					return p
-			}
-			// ROLLBACK is a statement on the connection too: mark it in flight so an abort
-			// that lands during the rollback interrupts it with break() rather than racing
-			// release()'s close() (NJS-032) or leaving a cancelled session in the pool.
-			const rollback = async (): Promise<void> => {
-				if (signal.aborted) return
-				operationsInFlight += 1
-				try {
-					await conn.rollback()
-				} catch {}
-				finally {
-					operationsInFlight -= 1
 				}
-			}
-			let result!: T
+				// ROLLBACK is a statement on the connection too: mark it in flight so an abort
+				// that lands during the rollback interrupts it with break() rather than racing
+				// release()'s close() (NJS-032) or leaving a cancelled session in the pool.
+				const rollback = async (): Promise<void> => {
+					if (signal.aborted) return
+					operationsInFlight += 1
+					// The rollback's promise joins inFlightExecs (a never-rejecting mirror) so
+					// release()/drain() wait for the rollback to settle before close() — otherwise
+					// close() races a rollback that has not reacted to break() into NJS-032 and
+					// drops the slot.
+					const rb = conn.rollback().catch(() => {})
+					inFlightExecs.add(rb)
+					try {
+						await rb
+					} finally {
+						operationsInFlight -= 1
+						inFlightExecs.delete(rb)
+					}
+				}
+				let result!: T
 				try {
 					result = await cb(exec, signal)
 				} catch (err) {
 					closed = true
+					// A callback that threw while an exec() was still running must not ROLLBACK over
+					// a statement that has not finished reading its rows/result sets: wait for them
+					// first (bounded by the deadline / abort), then roll back.
+					if (inFlightExecs.size > 0 && !signal.aborted) {
+						await Promise.allSettled([...inFlightExecs])
+					}
 					// On an abort the teardown already owns the connection (break + close in
 					// flight); rolling back here would race its close() and, if the slot has
 					// already been handed to the next caller, corrupt that caller's statement.
@@ -876,6 +951,15 @@ export class OraAdapter implements IDbAdapterInternal {
 					await Promise.allSettled([...inFlightExecs])
 					await rollback()
 					return { ok: false, error: { message: 'ora: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
+				}
+				// A tracked exec() rejected and the callback returned without surfacing it (the
+				// rejection settled before the callback returned, so it was no longer "in flight"):
+				// fail the transaction rather than commit over a statement that never ran. The
+				// aborted case falls through to the signal check inside the try, so an abort always
+				// wins over this.
+				if (firstExecError !== undefined && !signal.aborted) {
+					await rollback()
+					return { ok: false, error: firstExecError }
 				}
 				try {
 					// The deadline may already have fired while cb was still running: if
@@ -914,11 +998,21 @@ export class OraAdapter implements IDbAdapterInternal {
 						inFlightExecs.delete(commitMirror)
 					}
 				} catch (err) {
-					// Same race as the cb path above: on an abort the teardown already owns
-					// the connection (break + close in flight), so rolling back here would
-					// race its close(). Only roll back a real commit failure.
-					await rollback()
-					return { ok: false, error: toDbError(err, 'tx') }
+					// Distinguish a server-acknowledged COMMIT refusal from a lost connection: a
+					// server error carries a positive oracledb errorNum (an ORA code), while a
+					// transport failure (socket dropped, connection reset) carries none. A refusal is
+					// unambiguous — nothing was applied — so roll back (idempotent) and return the
+					// server's own error. A lost connection means the COMMIT may or may not have
+					// applied: rolling back on a dead socket proves nothing and only delays the
+					// error, so report COMMIT_ABORTED and let the finally below drop the broken
+					// connection.
+					const errorNum = (err as { errorNum?: unknown }).errorNum
+					if (typeof errorNum === 'number' && errorNum > 0) {
+						await rollback()
+						return { ok: false, error: toDbError(err, 'tx') }
+					}
+					const msg = err instanceof Error ? err.message : String(err)
+					return { ok: false, error: { message: `ora: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				// COMMIT acknowledged: deliver success now and release the connection in the
 				// background (bounded), so a hang in close() can neither report COMMIT_TIMEOUT

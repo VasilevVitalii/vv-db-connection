@@ -556,10 +556,22 @@ test('ora: REFERENCING PARENT AS is a correlation name and the body is not scann
 // :foo bind. The clause ends at the first body keyword, and a quoted identifier containing
 // the word REFERENCING is skipped rather than faking the clause.
 test('ora: oracleReferencingNames folds unquoted and keeps quoted names', () => {
-	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n OLD AS o PARENT AS p FOR EACH ROW'), ['N', 'O', 'P'])
-	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS "Foo" OLD AS "old" FOR EACH ROW'), ['Foo', 'old'])
-	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n BEGIN'), ['N'])
-	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING" FOR EACH ROW'), [])
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n OLD AS o PARENT AS p FOR EACH ROW'), { quoted: [], unquoted: ['N', 'O', 'P'] })
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS "Foo" OLD AS "old" FOR EACH ROW'), { quoted: ['Foo', 'old'], unquoted: [] })
+	assert.deepEqual(oracleReferencingNames('REFERENCING NEW AS n BEGIN'), { quoted: [], unquoted: ['N'] })
+	assert.deepEqual(oracleReferencingNames('CREATE TRIGGER trg BEFORE INSERT ON "tbl REFERENCING" FOR EACH ROW'), { quoted: [], unquoted: [] })
+})
+
+// A quoted correlation name must not be hit by an unquoted reference: for NEW AS "Foo",
+// the reference :Foo is an unquoted identifier and means FOO, not the quoted "Foo", so it
+// stays a bind (and therefore requires a matching param). The converse holds too - a quoted
+// :"NEW" reference is not the unquoted default correlation and must bind instead.
+test('ora: quoted correlation names never match unquoted references (and vice versa)', () => {
+	// :Foo is a bind (FOO != "Foo"), so a param must be present and no ORA-01008
+	assert.doesNotThrow(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "Foo" FOR EACH ROW BEGIN :Foo := 1; END;', [{ name: 'Foo', value: 1, type: 'NUMBER' }]))
+	assert.throws(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x REFERENCING NEW AS "Foo" FOR EACH ROW BEGIN :Foo := 1; END;', []), /param not found: Foo/)
+	// a quoted :"NEW" reference is a bind, not the default unquoted NEW correlation
+	assert.throws(() => buildQuery('CREATE TRIGGER trg BEFORE INSERT ON x FOR EACH ROW BEGIN :"NEW" := 1; END;', []), /param not found: NEW/)
 })
 
 // review3 §2.7: connection.ts documents queueTimeout 0 as "never", but the pool dropped it

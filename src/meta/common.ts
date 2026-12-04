@@ -2,6 +2,7 @@ import type { DbConnection } from '../db'
 import type { TDbKind } from '../db/connection'
 import type { TDbParam, TResult, TDbError } from '../db/types'
 import type { MetaOpts, TypeCategory } from './types'
+import { toDbError } from '../db/helpers'
 
 /** Выполняет SELECT каталога и возвращает строки первого набора (или ошибку). */
 export async function queryRows(
@@ -10,14 +11,25 @@ export async function queryRows(
 	params: TDbParam[],
 	o: MetaOpts,
 ): Promise<TResult<Record<string, unknown>[], TDbError>> {
-	const r = await db.exec(sql, params, { signal: o.signal })
+	// db.exec отвечает TResult и не бросает для ошибок запроса, но валидация аргументов
+	// (TypeError до запроса) и прочие отклонения возможны — фасад отвечает TResult, а
+	// не отдаёт rejection наружу.
+	let r: Awaited<ReturnType<DbConnection['exec']>>
+	try {
+		r = await db.exec(sql, params, { signal: o.signal })
+	} catch (err) {
+		return { ok: false, error: toDbError(err, 'query') }
+	}
 	if (!r.ok) return r
 	return { ok: true, result: r.result[0]?.rows ?? [] }
 }
-/** Родное имя типа: обрезка пробелов, нижний регистр и срез хвоста длины `(n)`/`(n,m)`. */
+/** Родное имя типа: обрезка пробелов, нижний регистр и срез только распознанного
+ * модификатора длины/точности встроенного типа. */
 export function baseTypeName(raw: string): string {
+	// Срез только (n), (n,m) или (max): имя пользовательского alias-типа может само
+	// содержать скобки (например `Code(v2)`), и их нельзя терять как «модификатор».
 	// Финальный trim: `VARCHAR (20)` после среза модификатора оставляет пробел перед ним.
-	return raw.trim().toLowerCase().replace(/\([^)]*\)$/, '').trim()
+	return raw.trim().toLowerCase().replace(/\(\s*(?:\d+(?:\s*,\s*\d+)?|max)\s*\)$/, '').trim()
 }
 
 /** Единая классификация типов. */
