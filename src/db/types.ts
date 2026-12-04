@@ -122,7 +122,7 @@ export type TDbTxCb<T = void> = (exec: TDbTxExec, signal: AbortSignal) => Promis
 // DbConnection, which picks the adapter from connection.kind, loads the driver lazily and
 // wraps the stream contract (one finish per call, and it contains a throw from ANY
 // consumer event handler). The adapter itself contains only the finish handler's throw -
-// row/schema/data handlers are not contained, see execStream below. An adapter may be
+// row/schema/rowsAffected/outParams handlers are not contained, see execStream below. An adapter may be
 // built directly only for tests/mocks or by code that re-implements those guarantees
 // itself. Validation (connectTimeout, Oracle pool sizing) is deliberately duplicated in
 // each adapter's constructor so a directly-constructed adapter rejects bad config before
@@ -140,7 +140,7 @@ export interface IDbAdapter {
 	// The stream contract is: resolve() only after the callback received exactly one
 	// finish; reject() is reserved for adapter/driver crashes the caller did not cause.
 	// A throw from the finish handler is swallowed by the adapter and never rejects the
-	// call nor reaches the driver's EventEmitter. Throws from the row/schema/data events
+	// call nor reaches the driver's EventEmitter. Throws from the row/schema/rowsAffected/outParams events
 	// are NOT contained here: a directly-built adapter lets them escape into the driver's
 	// event emitter (an uncaught exception), the same as the driver would on its own.
 	// Containing every event is DbConnection's job - it wraps each one - not the adapter's.

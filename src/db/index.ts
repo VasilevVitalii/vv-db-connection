@@ -116,7 +116,10 @@ export class DbConnection {
 		// before the oracledb driver is loaded. OraAdapter re-validates through the same
 		// helper for consumers who build an adapter directly - deliberate double check.
 		if (connection.kind === 'ora') assertOraPool(connection)
-		this._connection = connection
+		// Snapshot the settings: a caller mutating the passed object later (e.g. swapping
+		// `kind`) must not change what the lazy adapter load and kind()/title()/user() see —
+		// they keep seeing exactly the object that passed validation here.
+		this._connection = { ...connection }
 	}
 
 	// Loads the adapter for this connection's driver on first use. The driver module is
@@ -347,6 +350,11 @@ export class DbConnection {
 	public async exec(query: string, params: TDbParam[], options?: TExecOptions): Promise<TResult<TDbRes[], TDbError>> {
 		const results: TDbRes[] = []
 		let current: TDbRes | undefined
+		// Whether `current` was opened by a real `schema` event (rather than by
+		// ensureCurrent below). A row is only attached to a result that declared its
+		// columns: a row arriving with no schema is a driver bug and stays dropped, even
+		// after a rowsAffected/outParams event materialised an empty result.
+		let currentHasSchema = false
 		let execError: TDbError | undefined
 		// rowsAffected / outParams may legally arrive with no preceding schema (a DML
 		// statement, or an out-only bind), so give them a result to attach to instead of
@@ -368,9 +376,10 @@ export class DbConnection {
 			await this.execStream(query, params, (event) => {
 				if (event.kind === 'schema') {
 					current = { schema: event.schema, rows: [] }
+					currentHasSchema = true
 					results.push(current)
 				} else if (event.kind === 'row') {
-					current?.rows.push(event.row)
+					if (currentHasSchema) current?.rows.push(event.row)
 				} else if (event.kind === 'rowsAffected') {
 					ensureCurrent().rowsAffected = event.count
 				} else if (event.kind === 'outParams') {
@@ -403,12 +412,17 @@ export class DbConnection {
 		// timeout validation instead of being reported as a 'query' error.
 		assertTimeoutMs('execStream: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('execStream: idleTimeoutMs', idleTimeout)
+		// Capture the signal once: the listener added below and the cleanup in the finally
+		// must agree on the SAME signal object. Reading options.signal again at cleanup
+		// would leave the listener registered on a signal the caller has since swapped out
+		// or dropped (e.g. from inside a row handler).
+		const signal = options?.signal
 		// An already-aborted external signal must not even load the driver: end the call
 		// as aborted before any driver module is imported.
-		if (options?.signal?.aborted) {
+		if (signal?.aborted) {
 			// The finish reaches the consumer's callback too; a throw from that handler must
 			// not reject execStream (symmetric with the other finish paths).
-			invokeConsumer(callback, { kind: 'finish', error: abortError(options.signal.reason) }, () => {})
+			invokeConsumer(callback, { kind: 'finish', error: abortError(signal.reason) }, () => {})
 			return
 		}
 		let adapter: IDbAdapterInternal
@@ -417,12 +431,12 @@ export class DbConnection {
 			// cancelled for everyone, but a cancellation while it is still loading must end
 			// THIS call as aborted now rather than waiting out the load and then mislabelling
 			// its outcome. awaitWithSignal lets this waiter go early, the load keeps running.
-			adapter = await awaitWithSignal(this._adapter(), options?.signal)
+			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
 			// The driver is missing (an optional peer dependency), the kind is unknown, or the
 			// caller aborted during the load: end with a finish instead of a bare rejection,
 			// matching exec()'s contract.
-			invokeConsumer(callback, { kind: 'finish', error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }, () => {})
+			invokeConsumer(callback, { kind: 'finish', error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }, () => {})
 			return
 		}
 		// Reserve this call's slot BEFORE the liveness decision: _ensureLiveness starts a ping
@@ -470,7 +484,7 @@ export class DbConnection {
 			// the client noticing (half-open), and the real query would otherwise hang until
 			// its silence deadline. The ping tears such a socket down so the query runs on a
 			// fresh one. Skipped when the caller already aborted.
-			await this._ensureLiveness(adapter, options?.signal)
+			await this._ensureLiveness(adapter, signal)
 			// The epoch the query's own outcome is compared against when deciding whether its
 			// success may clear the suspicion (a suspicion raised later must not be erased).
 			const startEpoch = this._suspectEpoch
@@ -478,8 +492,8 @@ export class DbConnection {
 			// resolves on abort, but the query itself must not run on a signal the caller already
 			// gave up on. End as aborted without touching the connection (the adapter call below
 			// never launched, so the surrounding finally releases the slot).
-			if (options?.signal?.aborted) {
-				invokeConsumer(callback, { kind: 'finish', error: abortError(options.signal.reason) }, () => {})
+			if (signal?.aborted) {
+				invokeConsumer(callback, { kind: 'finish', error: abortError(signal.reason) }, () => {})
 				return
 			}
 			const abort = new AbortController()
@@ -511,7 +525,7 @@ export class DbConnection {
 				// (the server may already have applied the changes): report COMMIT_ABORTED, not a
 				// plain ABORTED the caller might retry.
 				if (committing && error.kind === 'aborted') {
-					error = commitAbortedError(options?.signal?.reason)
+					error = commitAbortedError(signal?.reason)
 				}
 				settled = true
 				clearTimeout(timer)
@@ -572,9 +586,9 @@ export class DbConnection {
 			// listens to. The two awaits above (the adapter load and the shared ping) each had an
 			// aborted re-check on their other side, so by here the signal is not yet aborted.
 			let onExternalAbort: (() => void) | undefined
-			if (options?.signal) {
-				onExternalAbort = (): void => finishEarly(abortError(options.signal!.reason))
-				options.signal.addEventListener('abort', onExternalAbort, { once: true })
+			if (signal) {
+				onExternalAbort = (): void => finishEarly(abortError(signal.reason))
+				signal.addEventListener('abort', onExternalAbort, { once: true })
 			}
 
 			// From here the connection is demonstrably busy: concurrent callers see _active > 0
@@ -587,10 +601,12 @@ export class DbConnection {
 				// COMMIT_ABORTED. Only the FIRST signal arms: a repeated one must not reset the
 				// COMMIT deadline and give a misbehaving adapter unlimited time.
 				const onCommitting = (): void => {
-					if (!committing) {
-						committing = true
-						arm(idleTimeout, commitTimeoutError)
-					}
+					// A late hook (the adapter enters COMMIT after the call already ended, e.g. a
+					// timeout/abort published the finish) must not re-arm the timer and hold the
+					// process for a fresh idleTimeout after cleanup already ran.
+					if (settled || committing) return
+					committing = true
+					arm(idleTimeout, commitTimeoutError)
 				}
 				const run = adapter.execStream(query, params, (event) => {
 					if (settled) return
@@ -612,7 +628,14 @@ export class DbConnection {
 					// fb sequentially). A throw here would otherwise reach the driver's
 					// EventEmitter and become an uncaughtException or corrupt the driver, so it
 					// is caught and turned into the error of the final finish.
-					invokeConsumer(callback, event, (err) => finishEarly(toDbError(err, 'query')))
+					invokeConsumer(callback, event, (err) => {
+						// The rejection/throw handler must itself never throw (a hostile thrown value
+						// with a throwing getter): fall back like the outer catch instead of letting
+						// the error escape into the driver or surface as an unhandled rejection.
+						let e: TDbError
+						try { e = toDbError(err, 'query') } catch { e = { message: 'unknown error', kind: 'query' } }
+						finishEarly(e)
+					})
 				}, abort.signal, onCommitting)
 				runStarted = true
 				// The adapter promise is raced against the timeout; when the timeout wins it is no
@@ -650,7 +673,7 @@ export class DbConnection {
 				finishEarly(toDbError(err, 'query'))
 			} finally {
 				clearTimeout(timer)
-				if (options?.signal && onExternalAbort) options.signal.removeEventListener('abort', onExternalAbort)
+				if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort)
 				// A throw from _markUsed must not break the structural slot guarantee below;
 				// it only reads/writes instance state, so a failure there never changes the
 				// public outcome either way.
@@ -822,8 +845,10 @@ export class DbConnection {
 		let startEpoch = this._suspectEpoch
 		try {
 			await this._ensureLiveness(adapter, signal)
-			// The epoch the tx's own outcome is compared against, read AFTER the ping (which may
-			// raise suspicion) so the tx's success cannot erase that suspicion.
+			// The epoch the tx's own outcome is compared against, read AFTER the ping: a
+			// successful tx then counts as live proof and clears a suspicion the ping raised.
+			// The comparison still protects a suspicion raised DURING the tx — its epoch is
+			// newer, so the tx's own success leaves it alone.
 			startEpoch = this._suspectEpoch
 			// A cancel that arrived while the call waited on the shared ping must not open a
 			// transaction the caller already gave up on.

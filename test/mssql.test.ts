@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import sql from 'mssql'
 import { DbConnection } from '../src/index'
-import { toSchema, mssqlType, mssqlInput, MssqlAdapter, buildPoolConfig } from '../src/db/adapters/mssql'
+import { toSchema, duplicateColumnName, mssqlType, mssqlInput, MssqlAdapter, buildPoolConfig } from '../src/db/adapters/mssql'
 import type { TConnMssql } from '../src/db/connection'
 import { loadConnections, reachable, runDbSuite, connHost, connPort } from './helpers'
 
@@ -44,6 +44,26 @@ test('mssql: toSchema reads the type name from the constructor, not c.type()', (
 	assert.equal(schema[0]!.kind, 'Int')
 	assert.equal(schema[0]!.name, 'id')
 	assert.equal(schema[0]!.precision, 10)
+})
+
+// arrayRowMode hands metadata positionally (an array); the object and array forms
+// must produce the same schema so the switch does not change column decoding.
+test('mssql: toSchema accepts positional (arrayRowMode) metadata', () => {
+	const Int = Object.defineProperty(function () { /* sql.Int constructor */ }, 'name', { value: 'Int' })
+	const byObject = toSchema({ id: { name: 'id', type: Int, length: 4, scale: undefined, precision: 10 } })
+	const byArray = toSchema([{ name: 'id', type: Int, length: 4, scale: undefined, precision: 10 }])
+	assert.deepEqual(byArray, byObject)
+	assert.equal(byArray[0]!.kind, 'Int')
+	assert.equal(byArray[0]!.name, 'id')
+})
+
+// The object row contract cannot represent two columns sharing an alias, so the
+// positional metadata is what lets the adapter reject the collision up front.
+test('mssql: duplicateColumnName flags repeated aliases only from positional metadata', () => {
+	assert.equal(duplicateColumnName([{ name: 'a' }, { name: 'b' }, { name: 'a' }]), 'a')
+	assert.equal(duplicateColumnName([{ name: 'a' }, { name: 'b' }, { name: 'c' }]), undefined)
+	// object-mode metadata has already collapsed the duplicate and cannot reveal it
+	assert.equal(duplicateColumnName({ a: { name: 'a' }, b: { name: 'b' } }), undefined)
 })
 
 // review2 §3 (group A): TDbParam.type forces a driver-native type instead of letting

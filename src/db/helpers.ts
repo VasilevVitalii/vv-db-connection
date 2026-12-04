@@ -11,10 +11,14 @@ import { DB_ERROR_KINDS, type TDbError, type TDbErrorKind } from './types'
 export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
 	try {
 		const e = err as { message?: unknown; code?: unknown; number?: unknown; sqlState?: unknown; gdscode?: unknown; stack?: unknown } | null | undefined
+		// Read each property exactly once: a hostile (or unstable) getter must not run
+		// twice — a `message` getter answering a string on the type check and a number on
+		// the second read would otherwise build a TDbError that isDbError() rejects.
+		const message = e?.message
 		const code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
-		const stack = err instanceof Error ? err.stack : (typeof e?.stack === 'string' ? e.stack : undefined)
+		const stack = err instanceof Error ? err.stack : e?.stack
 		return {
-			message: typeof e?.message === 'string' ? e.message : String(err),
+			message: typeof message === 'string' ? message : String(err),
 			kind,
 			// The driver's real identifier wins; with no code AND no string stack (a driver
 			// that threw a bare string/object) emit a synthetic code so isDbError still
@@ -157,11 +161,11 @@ export function withTxTimeout<T>(
 		// ambiguous outcome (kind 'tx', code 'COMMIT_TIMEOUT') instead. The external abort
 		// signal is NOT cleared - the caller can still abort the transaction.
 		const armCommitDeadline = (): void => {
-			// The race is already settled (the deadline or an external abort fired while cb
-			// was still running): do not arm a fresh timer - cleanup() has run, so it would
-			// outlive the call, keep the event loop alive for timeoutMs and re-abort a dead
-			// controller.
-			if (settled) return
+			// One-shot: the COMMIT phase starts at most once. A repeated or late call —
+			// after the race settled, or after commitConfirmed() acknowledged the COMMIT —
+			// must not clear the already-armed hard timer and hand a misbehaving adapter a
+			// fresh full interval, which would push the total past the hard deadline.
+			if (settled || commitPhase || commitSucceeded) return
 			// Past this point the COMMIT was (or is about to be) sent: an external abort now
 			// has an ambiguous outcome, not a guaranteed no-op.
 			commitPhase = true

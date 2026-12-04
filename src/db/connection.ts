@@ -87,16 +87,18 @@ export function dbTitle(c: TConnectionParam): string {
 		case 'pg':    return `${c.host}:${c.port ?? 5432} [${c.database}]`
 		case 'ora':   return `${c.host}:${c.port ?? 1521} [${c.service}]`
 		case 'fb':    return `${c.host}:${c.port ?? 3050} [${c.database}]`
-		// An unknown kind must still yield a string, not undefined: the declared return type
-		// is string, and DbConnection accepts such an object at runtime (the fallback is
-		// pinned by test/connection-fallback.test.ts). At the type level the switch is
-		// exhaustive (c narrows to never), so cast for the runtime path. Only the kind is
-		// known here - an endpoint cannot be derived for a driver this package does not
-		// support, so the fallback reports the kind when it is a string, and a fixed
-		// 'unknown' when `kind` is missing or not a string (the return type must never leak
-		// undefined or a non-string through the cast).
+		// An unknown kind must still yield a string, not undefined: DbConnection accepts such
+		// an object at runtime (the fallback is pinned by test/connection-fallback.test.ts).
+		// Only the kind is known here - an endpoint cannot be derived for an unsupported
+		// driver, so the fallback reports the kind when it is a string, and 'unknown' when
+		// `kind` is missing or not a string (the return type must never leak undefined or a
+		// non-string through the cast).
 		default: {
-			const kind = (c as { kind?: unknown }).kind
+			// Exhaustiveness guard: for the supported union `c` narrows to `never` here, so the
+			// assignment compiles; adding a kind to TConnectionParam without a case above makes
+			// this a compile error instead of silently hitting the runtime fallback.
+			const _never: never = c
+			const kind = (_never as { kind?: unknown }).kind
 			return typeof kind === 'string' ? kind : 'unknown'
 		}
 	}
@@ -108,6 +110,11 @@ export function dbUser(c: TConnectionParam): string {
 		case 'pg':    return c.user
 		case 'ora':   return c.user
 		case 'fb':    return c.user
-		default: return ''
+		// Exhaustiveness guard (see dbTitle): `c` narrows to `never` for the supported union,
+		// so adding a kind without a case above becomes a compile error.
+		default: {
+			const _never: never = c
+			return ''
+		}
 	}
 }

@@ -7,7 +7,7 @@ import type Transaction from 'node-firebird/lib/wire/transaction'
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnFb } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskBlockComments, skipMaskedComment, lineCommentEnd, SQL_ATOM_FB } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, lineCommentEnd, SQL_ATOM_FB } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, assertTimeoutMs } from '../helpers'
 
 // ---- monkey-patch: node-firebird@2 leaks the TCP socket on a failed attach ----
@@ -128,7 +128,7 @@ function qQuoteEnd(sql: string, i: number): number {
 // at i. Firebird (and SQL Server) nest block comments, so a flat `/*...*/` stop at the
 // first */ would cut an outer comment short and expose its tail as code; the block-comment
 // branch here balances /* against */ instead.
-function skipSqlAtom(sql: string, i: number, sep?: string): number {
+function skipSqlAtom(sql: string, i: number, skip?: (s: string, i: number) => number): number {
 	const c = sql[i]
 	const q = qQuoteEnd(sql, i)
 	if (q >= 0) return q
@@ -167,9 +167,13 @@ function skipSqlAtom(sql: string, i: number, sep?: string): number {
 		}
 		return j
 	}
-	// A masked block comment token from buildQuery's maskBlockComments pre-pass.
-	const masked = skipMaskedComment(sql, i, sep)
-	if (masked >= 0) return masked
+	// A masked block comment token from buildQuery's maskBlockComments pre-pass. The
+	// token is `<sep><idx><sep>`; `skip` is the masker's own closure, so only a token
+	// whose index the masker actually recorded (with its exact separator) is skipped.
+	if (skip) {
+		const masked = skip(sql, i)
+		if (masked >= 0) return masked
+	}
 	return -1
 }
 
@@ -178,17 +182,17 @@ function skipSqlAtom(sql: string, i: number, sep?: string): number {
 // we want is the first one outside any parentheses, and outside literals and comments
 // (block comments nesting included). Exported for its unit test (the "as declare
 // variable ..." header shape below is the regression it guards).
-export function execBlockBodyAt(query: string, sep?: string): number {
+export function execBlockBodyAt(query: string, skip?: (s: string, i: number) => number): number {
 	// EXECUTE and BLOCK may be separated by comments and whitespace, not just blanks
 	// ("/* c */ EXECUTE /* c */ BLOCK ..." is still an EXECUTE BLOCK).
-	if (!hasExecuteBlockHeader(query, sep)) return -1
+	if (!hasExecuteBlockHeader(query, skip)) return -1
 	let depth = 0
 	let i = 0
 	while (i < query.length) {
 		const c = query[i]
 		if (c === '(') { depth++; i++; continue }
 		if (c === ')') { depth--; i++; continue }
-		const j = skipSqlAtom(query, i, sep)
+		const j = skipSqlAtom(query, i, skip)
 		if (j >= 0) { i = j; continue }
 		if (depth === 0 && (c === 'A' || c === 'a') && !/[\w]/.test(query[i - 1] ?? '') && /^as\b/i.test(query.slice(i))) return i
 		i++
@@ -198,12 +202,12 @@ export function execBlockBodyAt(query: string, sep?: string): number {
 
 // Walks SQL atoms (comments, string literals, quoted identifiers) and whitespace to
 // check that the query opens with the two header keywords EXECUTE then BLOCK.
-function hasExecuteBlockHeader(query: string, sep?: string): boolean {
+function hasExecuteBlockHeader(query: string, skipMasked?: (s: string, i: number) => number): boolean {
 	let i = 0
 	const skip = (): void => {
 		for (;;) {
 			while (i < query.length && /\s/.test(query.charAt(i))) i++
-			const j = skipSqlAtom(query, i, sep)
+			const j = skipSqlAtom(query, i, skipMasked)
 			if (j < 0) break
 			i = j
 		}
@@ -235,10 +239,11 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 	// bind. Mask block comments first (depth-aware, nesting included), recompute the AS
 	// boundary on the same masked string so the stop-offset stays aligned, then restore.
 	// qQuotes: a Firebird q'...' literal must be skipped too, or a /* inside it is read
-	// as a comment. The sep the masker picked is passed on so skipMaskedComment matches
-	// only that separator, not any control character a literal happened to contain.
-	const { masked, restore, sep } = maskBlockComments(query, { qQuotes: true })
-	const bodyAt = execBlockBodyAt(masked, sep)
+	// as a comment. The masker's `skip` closure is passed on so only tokens it actually
+	// recorded (with its exact separator) are skipped, not any control character a
+	// literal happened to contain.
+	const { masked, restore, skip } = maskBlockComments(query, { qQuotes: true })
+	const bodyAt = execBlockBodyAt(masked, skip)
 	const sql = restore(mapPlaceholders(masked, (name) => {
 		const found = params.find((p) => p.name === name)
 		if (!found) throw new Error(`fb: param not found: ${name}`)
@@ -368,6 +373,14 @@ export class FbAdapter implements IDbAdapterInternal {
 				// the abort as a generic connect failure.
 				done(reject)(abortError(signal?.reason))
 				tear()
+			}
+			// An already-aborted signal must not even start the attach: node-firebird can
+			// answer synchronously, in which case the post-registration check below never
+			// runs and the aborted attach would resolve as if it had succeeded. Settle as
+			// aborted before the driver is invoked.
+			if (signal?.aborted) {
+				done(reject)(abortError(signal.reason))
+				return
 			}
 			fbLive.attach(options, (err, db) => {
 				if (err) done(reject)(err)
@@ -521,18 +534,16 @@ export class FbAdapter implements IDbAdapterInternal {
 					// ret.data only for exec_procedure dropped the INSERT ... RETURNING row and
 					// then fetched a cursor that was never opened.
 					const t = statement.type
-					const directRows = Boolean(ret?.data && ret.data.length > 0)
-					// Decide the read path by statement kind, not by whether this call returned
-					// rows: INSERT/UPDATE/DELETE ... RETURNING (and EXECUTE PROCEDURE replying
-					// directly) deliver rows in the execute reply, and may legitimately return
-					// zero of them - fetching a cursor then would fail on one that was never
-					// opened. SELECT (and SELECT FOR UPDATE) always stream via cursor, and an
-					// EXECUTE PROCEDURE with an empty direct reply but output columns also
-					// streams via cursor (the driver fetches it), so it falls through below.
+					// Decide the read path by statement kind, never by how many rows this call
+					// happened to return. Only SELECT / SELECT FOR UPDATE open a cursor; every
+					// other verb with output columns - EXECUTE PROCEDURE (op_execute2 →
+					// op_sql_response) and INSERT/UPDATE/DELETE ... RETURNING - delivers rows
+					// directly in the execute reply, and may legitimately return zero of them.
+					// Treating an empty EXECUTE PROCEDURE reply as a cursor fetched a cursor
+					// the driver never opened.
 					const isCursor =
 						t === Const.isc_info_sql_stmt_select ||
-						t === Const.isc_info_sql_stmt_select_for_upd ||
-						(t === Const.isc_info_sql_stmt_exec_procedure && !directRows)
+						t === Const.isc_info_sql_stmt_select_for_upd
 					if (!isCursor) {
 						const data = ret?.data ?? []
 						if (data.length > 0) {
@@ -652,6 +663,10 @@ export class FbAdapter implements IDbAdapterInternal {
 				// delete handlers keep the rejection observed (no unhandledRejection) and the
 				// set to pending promises only.
 				const inFlightExecs = new Set<Promise<unknown>>()
+				// First rejection from a tracked exec(): captured so a fire-and-forget call
+				// that rejected before the callback returned still fails the transaction at
+				// COMMIT time (it is no longer "in flight", so inFlightExecs alone misses it).
+				let firstExecError: TDbError | undefined
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					if (closed) throw toDbError(new Error('fb: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
@@ -692,7 +707,13 @@ export class FbAdapter implements IDbAdapterInternal {
 				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					const p = exec(query, params)
 					inFlightExecs.add(p)
-					p.then(() => { inFlightExecs.delete(p) }, () => { inFlightExecs.delete(p) })
+					p.then(
+						() => { inFlightExecs.delete(p) },
+						(err) => {
+							inFlightExecs.delete(p)
+							if (firstExecError === undefined) firstExecError = isDbError(err) ? err : toDbError(err, 'query')
+						},
+					)
 					return p
 				}
 				let result!: T
@@ -702,18 +723,21 @@ export class FbAdapter implements IDbAdapterInternal {
 					closed = true
 					// connLost already dropped the socket: rollback would hang on the dead
 					// socket (the driver never answers it), the same class as mssql tornDown.
-					if (!signal.aborted && !connLost) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
+					// A callback throw while an exec() is still running cannot be rolled back
+					// either: the ROLLBACK would queue behind the running statement and hang
+					// on a server that never finishes it. Drop the connection (the finally
+					// does so) and preserve the callback's exception.
+					if (!signal.aborted && !connLost && inFlightExecs.size === 0) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
 				// Forbid fire-and-forget: the callback returned while an exec() was still in
 				// flight. Committing over it would fixate work the caller never observed and
-				// race the still-running statement. Wait for the abandoned statement (bounded
-				// by the transaction deadline / external abort), roll back, and fail without
-				// COMMIT.
+				// race the still-running statement. Do NOT wait for the abandoned statement
+				// (without a deadline it may never finish) and do NOT ROLLBACK over it (the
+				// driver would queue behind the running statement); drop the connection (the
+				// finally does so) and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
-					await Promise.allSettled([...inFlightExecs])
-					if (!signal.aborted && !connLost) { try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {} }
 					return { ok: false, error: { message: 'fb: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
 				if (connLost) {
@@ -721,6 +745,15 @@ export class FbAdapter implements IDbAdapterInternal {
 					// the commit cannot be sent. Report the loss instead of sending COMMIT
 					// over a dead socket.
 					return { ok: false, error: connLost }
+				}
+				// A tracked exec() rejected and the callback returned without surfacing it
+				// (the rejection settled before the callback returned, so it was no longer
+				// "in flight"): fail the transaction rather than commit over a statement
+				// that never ran. The aborted case falls through to the signal check inside
+				// the try, so an abort always wins over this.
+				if (firstExecError !== undefined && !signal.aborted) {
+					try { await new Promise<void>((resolve) => { transaction.rollback(() => resolve()) }) } catch {}
+					return { ok: false, error: firstExecError }
 				}
 				try {
 					// The deadline may already have fired while cb was still running: if

@@ -76,8 +76,9 @@ export function mssqlInput(request: sql.Request, p: TDbParam): void {
 	else request.input(p.name, mssqlType(p.type), p.value)
 }
 
-export function toSchema(columns: Record<string, unknown>): TDbCol[] {
-	return Object.values(columns).map((raw) => {
+export function toSchema(columns: Record<string, unknown> | unknown[]): TDbCol[] {
+	const list: unknown[] = Array.isArray(columns) ? columns : Object.values(columns)
+	return list.map((raw) => {
 		const c = raw as {
 			name?: string
 			type?: { name?: string } | (() => { name?: string })
@@ -96,6 +97,23 @@ export function toSchema(columns: Record<string, unknown>): TDbCol[] {
 			precision: c.precision,
 		}
 	})
+}
+
+// With arrayRowMode the driver hands column metadata positionally (an array), which
+// keeps two result columns that share an alias as separate entries; the object form
+// (default mode) collapses them, silently hiding the collision. The row contract
+// (Record<string, unknown>) cannot represent duplicate names, so the first repeated
+// name is returned here and the caller must reject the statement. Object-mode metadata
+// has already lost the duplicate, so it cannot reveal one and returns undefined.
+export function duplicateColumnName(columns: Record<string, unknown> | unknown[]): string | undefined {
+	if (!Array.isArray(columns)) return undefined
+	const seen = new Set<string>()
+	for (const raw of columns) {
+		const name = (raw as { name?: string }).name ?? ''
+		if (seen.has(name)) return name
+		seen.add(name)
+	}
+	return undefined
 }
 
 export function buildPoolConfig(p: TConnMssql): sql.config {
@@ -178,10 +196,13 @@ export class MssqlAdapter implements IDbAdapterInternal {
 	}
 
 	async close(): Promise<void> {
-		if (this._pool) {
-			try { await this._pool.close() } catch {}
-			this._pool = undefined
-		}
+		const pool = this._pool
+		if (!pool) return
+		try { await pool.close() } catch {}
+		// Clear the reference only if it still points at the pool just closed: a
+		// concurrent query may have created a fresh pool while close() was awaited,
+		// and that new pool must not be orphaned (its borrowed slots would leak).
+		if (this._pool === pool) this._pool = undefined
 	}
 
 	versionQuery(): string { return 'SELECT @@VERSION AS ver' }
@@ -236,6 +257,11 @@ export class MssqlAdapter implements IDbAdapterInternal {
 		return new Promise<void>((resolve) => {
 			const request = pool.request()
 			request.stream = true
+			// Positional rows and metadata (arrayRowMode) so two result columns sharing an
+			// alias are not silently collapsed into one: object mode drops the extra column
+			// from the metadata and merges its values into an array on the row. Duplicate
+			// names are rejected at the recordset boundary instead of corrupting the result.
+			request.arrayRowMode = true
 			// mssqlInput calls request.input(), which still has its own name checks (a name
 			// with `--`/quote trips the driver's injection guard). A throw here must end the
 			// stream with a finish and settle the promise - not reject - so the caller's
@@ -295,13 +321,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// NOCOUNT edge case is.
 			const tracker = new MssqlStatementTracker()
 
-			request.on('recordset', (columns: Record<string, unknown>) => {
+			let colNames: string[] = []
+			request.on('recordset', (columns: Record<string, unknown> | unknown[]) => {
 				tracker.recordset()
-				if (!done) callback({ kind: 'schema', schema: toSchema(columns) })
+				if (done) return
+				const dup = duplicateColumnName(columns)
+				if (dup !== undefined) { settle(toDbError(new Error(`mssql: duplicate column name "${dup}" in the result set`), 'query')); return }
+				colNames = Array.isArray(columns) ? (columns as Array<{ name?: string }>).map((c) => c.name ?? '') : []
+				callback({ kind: 'schema', schema: toSchema(columns) })
 			})
-			request.on('row', (row: object) => {
+			request.on('row', (row: object | unknown[]) => {
 				tracker.row()
-				if (!done) callback({ kind: 'row', row: row as Record<string, unknown> })
+				if (done) return
+				const value = Array.isArray(row) && colNames.length > 0
+					? Object.fromEntries(colNames.map((name, i) => [name, (row as unknown[])[i]]))
+					: row as Record<string, unknown>
+				callback({ kind: 'row', row: value })
 			})
 			request.on('rowsaffected', (count: number) => {
 				if (done) return
@@ -356,9 +391,21 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// the background (see the success path below); the finally must not close() it a
 			// second time. Declared OUTSIDE the try so it is in scope in the finally.
 			let released = false
+			// A dedicated pool is created for this transaction. An already-aborted signal
+			// must not even start it, and an abort mid-connect must stop the wait at once
+			// and hand the still-connecting pool to a background close once the driver
+			// finishes (otherwise the pool leaks until connect() resolves).
+			if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+			const poolPromise = new sql.ConnectionPool(buildPoolConfig(this.p)).connect()
 			try {
-				pool = await new sql.ConnectionPool(buildPoolConfig(this.p)).connect()
+				pool = await awaitWithSignal(poolPromise, signal)
 			} catch (err) {
+				if (signal.aborted) {
+					// The driver is still connecting: close it in the background once it
+					// settles, rather than blocking this return on connect().
+					void poolPromise.then((p) => { void p.close().catch(() => {}) }).catch(() => {})
+					return { ok: false, error: abortError(signal.reason) }
+				}
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
 			pool.on('error', () => {})
@@ -393,11 +440,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				if (signal.aborted) {
 					// The connection was acquired only after teardown ran, so teardown could
 					// not see it, and its background pool.close() would wait forever on a busy
-					// (now acquired) connection. Tear this one down directly - the pool is
+					// (now acquired) connection. Destroy the socket AND release the connection
+					// back to the pool (tarn counts it as checked-out until released, and its
+					// destroy() waits for every used resource before settling). The pool is
 					// closing anyway, so do not start a second pool.close().
 					try {
 						const conn = (tx as { _acquiredConnection?: { socket?: { destroy(): void } } })?._acquiredConnection
 						conn?.socket?.destroy()
+						if (conn) (pool as unknown as { release(c: unknown): void }).release(conn)
 					} catch {}
 					return { ok: false, error: abortError(signal.reason) }
 				}
@@ -407,6 +457,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// awaiting) is detected at COMMIT time and fails the transaction instead of
 				// committing over a statement whose outcome the caller never observed.
 				const inFlightExecs = new Set<Promise<unknown>>()
+				// First rejection from a tracked exec(): captured so a fire-and-forget call
+				// that rejected before the callback returned still fails the transaction at
+				// COMMIT time (it is no longer "in flight", so inFlightExecs alone misses it).
+				let firstExecError: TDbError | undefined
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					// Contract (types.ts TDbTxExec): once the signal is aborted the
 					// connection is being torn down, so exec() rejects rather than run
@@ -418,6 +472,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					if (tornDown) throw tornDown
 					const req = new sql.Request(transaction)
 					req.stream = true
+					// See execStream: positional mode keeps duplicate column aliases visible so
+					// they can be rejected rather than merged into a corrupt row.
+					req.arrayRowMode = true
 					let q: string
 					try {
 						q = buildMssqlQuery(query, params)
@@ -440,16 +497,25 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// returned — the res.recordset equivalent.
 					const tracker = new MssqlStatementTracker()
 					let recordsetIndex = -1
+					let colNames: string[] = []
+					let dupError: Error | undefined
 					const rows: Record<string, unknown>[] = []
 					let dmlTotal = 0
 					let hasDml = false
-					req.on('recordset', () => {
+					req.on('recordset', (columns: Record<string, unknown> | unknown[]) => {
 						tracker.recordset()
 						recordsetIndex += 1
+						colNames = Array.isArray(columns) ? (columns as Array<{ name?: string }>).map((c) => c.name ?? '') : []
+						const dup = duplicateColumnName(columns)
+						if (dup !== undefined) dupError = new Error(`mssql: duplicate column name "${dup}" in the result set`)
 					})
-					req.on('row', (row: object) => {
+					req.on('row', (row: object | unknown[]) => {
 						tracker.row()
-						if (recordsetIndex === 0) rows.push(row as Record<string, unknown>)
+						if (recordsetIndex !== 0) return
+						const value = Array.isArray(row) && colNames.length > 0
+							? Object.fromEntries(colNames.map((name, i) => [name, (row as unknown[])[i]]))
+							: row as Record<string, unknown>
+						rows.push(value)
 					})
 					req.on('rowsaffected', (count: number) => {
 						const dml = typeof count === 'number' ? tracker.rowsAffected(count) : null
@@ -486,7 +552,8 @@ export class MssqlAdapter implements IDbAdapterInternal {
 							settled = true
 							signal.removeEventListener('abort', onAbort)
 							if (watchdog !== undefined) { clearTimeout(watchdog); watchdog = undefined }
-							if (error.err) reject(toDbError(error.err, 'query'))
+							if (dupError) reject(toDbError(dupError, 'query'))
+							else if (error.err) reject(toDbError(error.err, 'query'))
 							else resolve({ rows, ...(hasDml ? { rowsAffected: dmlTotal } : {}) })
 						}
 						// 'done' is not guaranteed to follow every failure in every mssql
@@ -529,7 +596,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// it and let the 'done' listener reject once the connection is free.
 						try {
 						req.query(q).catch((err) => { error.err = err; armWatchdog() })
-					} catch (err) {
+						} catch (err) {
 						// A synchronous throw from query() means the request never started (a
 						// driver validation error before send): no 'done' will ever arrive, so
 						// settle now with the query error - remove onAbort, clear the watchdog,
@@ -538,7 +605,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// request.
 						error.err = err instanceof Error ? err : new Error(String(err))
 						settleDone()
-					}
+						}
 						// Arm the watchdog for the statement's whole lifetime, not just after the
 						// first event: a statement silent from the very first moment (a dead
 						// socket right after send, a WAITFOR with nothing to stream) must be cut
@@ -552,7 +619,13 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					const p = exec(query, params)
 					inFlightExecs.add(p)
-					p.then(() => { inFlightExecs.delete(p) }, () => { inFlightExecs.delete(p) })
+					p.then(
+						() => { inFlightExecs.delete(p) },
+						(err) => {
+							inFlightExecs.delete(p)
+							if (firstExecError === undefined) firstExecError = isDbError(err) ? err : toDbError(err, 'query')
+						},
+					)
 					return p
 				}
 				// The callback's resolved value is the transaction's result: it is only
@@ -563,7 +636,21 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					result = await cb(trackedExec, signal)
 				} catch (err) {
 					closed = true
-					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
+					if (!signal.aborted && !tornDown) {
+						// A callback throw while exec()s are still streaming: rollback() would
+						// race the active requests and reject, and pool.close() in the finally
+						// would then hang on the still-borrowed connection. Let the in-flight
+						// requests settle (their watchdogs bound the wait), then roll back; if
+						// the connection still cannot be released, tear it down so the finally
+						// skips pool.close().
+						if (inFlightExecs.size > 0) await Promise.allSettled([...inFlightExecs])
+						if (!tornDown) {
+							try { await transaction.rollback() } catch {
+								tornDown = toDbError(new Error('mssql: forced release after rollback refused on a busy connection'), 'tx')
+								teardown()
+							}
+						}
+					}
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }
 				}
 				closed = true
@@ -575,6 +662,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					await Promise.allSettled([...inFlightExecs])
 					if (!signal.aborted && !tornDown) { try { await transaction.rollback() } catch {} }
 					return { ok: false, error: { message: 'mssql: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
+				}
+				// A tracked exec() rejected and the callback returned without surfacing it
+				// (the rejection settled before the callback returned, so it was no longer
+				// "in flight"): fail the transaction rather than commit over a statement
+				// that never ran. The aborted/tornDown cases fall through to the checks
+				// inside the try, so those always win over this.
+				if (firstExecError !== undefined && !signal.aborted && !tornDown) {
+					try { await transaction.rollback() } catch {}
+					return { ok: false, error: firstExecError }
 				}
 				try {
 					// If the watchdog fired while cb was running (and cb swallowed the error and
@@ -613,6 +709,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
 					const msg = err instanceof Error ? err.message : String(err)
+					// The connection's state is unknown (COMMIT may have applied): a graceful
+					// pool.close() would wait on a connection the driver never returns.
+					// Force-release it (rip the socket) so the finally skips the close and
+					// the caller is not blocked behind a hang.
+					tornDown = toDbError(new Error(`mssql: connection lost during COMMIT (${msg})`), 'tx')
+					teardown()
 					return { ok: false, error: { message: `mssql: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
 				// COMMIT acknowledged: deliver success now and release the pool in the
