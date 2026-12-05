@@ -58,23 +58,44 @@ const bin = (col: string, bind: string): string => `NLSSORT(${col}, 'NLS_SORT=BI
 // SQL-экранирование идентификатора Oracle: двойные кавычки с удвоением вложенных.
 const qid = (id: string): string => `"${id.replace(/"/g, '""')}"`
 
-// Resolves a schema+table (or table-only) request to exactly ONE catalog object: the
-// exact passed name components first, a case-insensitive fallback only when the exact
-// match is empty (quoted identifiers keep their case). The result is the resolved head
-// row (schema_name/object_name/object_type/obj_comment), so callers query columns/indexes/
-// constraints by the exact (owner, object_name) pair instead of a UPPER() match that could
-// leak a sibling differing only in case, or mix owners when schema is null. A missing
-// object is NO_SUCH_TABLE, several distinct ones AMBIGUOUS_OBJECT.
+// ALL_TABLES содержит и служебные таблицы хранения: overflow-сегмент и mapping-таблицу
+// индекс-организованной таблицы (IOT_TYPE IN ('IOT_OVERFLOW','IOT_MAPPING')) и таблицу
+// хранения вложенной коллекции (NESTED = 'YES'). Сами индекс-организованные таблицы
+// (IOT_TYPE = 'IOT') остаются.
+const ORA_TABLE_FILTER = `(t.iot_type IS NULL OR t.iot_type NOT IN ('IOT_OVERFLOW','IOT_MAPPING')) AND (t.nested IS NULL OR t.nested = 'NO')`
+
+// Resolves a schema+table (or table-only) request to exactly ONE catalog object. An
+// explicitly passed schema is resolved first (exact name, case-insensitive only when
+// unambiguous), and both the exact and case-insensitive table searches are restricted to
+// that owner: if schemas APP and "App" both exist and a table lives only in "App", a
+// request for schema APP must not resolve the object to a different owner via a
+// case-insensitive owner match. The result is the resolved head row
+// (schema_name/object_name/object_type/obj_comment), so callers query columns/indexes/
+// constraints by the exact (owner, object_name) pair. A missing object is NO_SUCH_TABLE,
+// several distinct ones AMBIGUOUS_OBJECT.
 async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string | null; table: string }): Promise<TResult<Record<string, unknown>, TDbError>> {
+	let owner: string | null = null
+	if (o.schema != null) {
+		const resolved = await resolveOraSchema(db, o, o.schema)
+		if (!resolved.ok) return resolved
+		owner = resolved.result
+		if (owner === null) {
+			const name = `${o.schema}.${o.table}`
+			return { ok: false, error: { message: `no such object: ${name}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+		}
+	}
+	const ownerPred = owner !== null ? bin('o.owner', ':owner') : ':owner IS NULL'
+	const ownerParam = p('owner', owner)
+
 	const headExact = await queryRows(
 		db,
 		`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 		 FROM all_objects o
 		 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 'o.owner')} AND ${bin('c.table_name', 'o.object_name')}
-		 WHERE (${bin('o.owner', ':schema')} OR :schema IS NULL) AND ${bin('o.object_name', ':table_name')} AND o.object_type IN ('TABLE','VIEW')
+		 WHERE ${ownerPred} AND ${bin('o.object_name', ':table_name')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
-		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO'))`,
-		[p('schema', o.schema ?? null), p('table_name', o.table)],
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO' AND ${ORA_TABLE_FILTER}))`,
+		[ownerParam, p('table_name', o.table)],
 		o,
 	)
 	if (!headExact.ok) return headExact
@@ -85,10 +106,10 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 			`SELECT o.owner AS schema_name, o.object_name AS object_name, o.object_type AS object_type, c.comments AS obj_comment
 			 FROM all_objects o
 			 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 'o.owner')} AND ${bin('c.table_name', 'o.object_name')}
-			 WHERE (${bin('UPPER(o.owner)', 'UPPER(:schema)')} OR :schema IS NULL) AND ${bin('UPPER(o.object_name)', 'UPPER(:table_name)')} AND o.object_type IN ('TABLE','VIEW')
+			 WHERE ${ownerPred} AND ${bin('UPPER(o.object_name)', 'UPPER(:table_name)')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
-		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO'))`,
-			[p('schema', o.schema ?? null), p('table_name', o.table)],
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO' AND ${ORA_TABLE_FILTER}))`,
+			[ownerParam, p('table_name', o.table)],
 			o,
 		)
 		if (!ciRows.ok) return ciRows
@@ -189,6 +210,7 @@ export const oraCatalog: CatalogAdapter = {
 			 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 't.owner')} AND ${bin('c.table_name', 't.table_name')}
 			 WHERE 1=1 ${schemaClause}
 			   AND t.dropped = 'NO'
+			   AND ${ORA_TABLE_FILTER}
 			   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 't.owner')} AND ${bin('m.mview_name', 't.table_name')})`,
 			params,
 			o,
@@ -419,7 +441,7 @@ export const oraCatalog: CatalogAdapter = {
 		if (!obj.ok) return obj
 		const owner = S(obj.result, 'schema_name')
 		const tableName = S(obj.result, 'object_name')
-		const [rows, pkIdx] = await Promise.all([
+		const [rows, pkIdx, cols] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
@@ -441,9 +463,26 @@ export const oraCatalog: CatalogAdapter = {
 				[p('owner', owner), p('table_name', tableName)],
 				o,
 			),
+			queryRows(
+				db,
+				`SELECT col.column_name AS name
+				 FROM all_tab_columns col
+				 WHERE ${bin('col.owner', ':owner')} AND ${bin('col.table_name', ':table_name')}`,
+				[p('owner', owner), p('table_name', tableName)],
+				o,
+			),
 		])
 		if (!rows.ok) return rows
 		if (!pkIdx.ok) return pkIdx
+		if (!cols.ok) return cols
+		// Реальные колонки индексируемой таблицы: простой кавычечный идентификатор
+		// нисходящего ключа проверяется против них, а не против ALL_IND_COLUMNS, где
+		// соответствующая строка может указывать на служебную колонку SYS_NC…$.
+		const tableColumns = new Set<string>()
+		for (const c of cols.result) {
+			const n = S(c, 'name')
+			if (n != null) tableColumns.add(n)
+		}
 
 		// Индекс и PK сопоставляются по владельцу индекса: у индекса это i.owner, у
 		// ограничения — c.index_owner (а не c.owner/владелец таблицы). Индекс, обслуживающий
@@ -470,14 +509,15 @@ export const oraCatalog: CatalogAdapter = {
 			// возвращает вместо обёртки простой кавычечный идентификатор "col". Обе формы
 			// по-прежнему обозначают колонку таблицы, поэтому имя восстанавливаем (а не
 			// теряем как непрозрачное выражение); простой идентификатор засчитывается только
-			// при реальном DESC и совпадении с колонкой из ALL_IND_COLUMNS.
+			// при реальном DESC и точном совпадении с реальной колонкой таблицы (не с именем
+			// из ALL_IND_COLUMNS, которое для такого ключа указывает на SYS_NC…$).
 			const expr = S(r, 'column_expression')
 			const exprTrim = expr?.trim() ?? ''
 			const columnName = S(r, 'column_name')
 			const isDesc = S(r, 'descend')!.toUpperCase() === 'DESC'
 			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(exprTrim)
-			const plainDesc = /^"([^"]+)"$/.exec(exprTrim)
-			const descColumn = desc?.[1] ?? (plainDesc && isDesc && plainDesc[1] === columnName ? plainDesc[1] : undefined)
+			const plainName = /^"([^"]+)"$/.exec(exprTrim)?.[1]
+			const descColumn = desc?.[1] ?? (isDesc && plainName !== undefined && tableColumns.has(plainName) ? plainName : undefined)
 			if (N(r, 'expr_position') != null && descColumn === undefined) {
 				idx.columns.push({ name: null, descending: isDesc })
 			} else {

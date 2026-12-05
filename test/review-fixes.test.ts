@@ -483,6 +483,9 @@ test('meta: ora describeTable refuses an ambiguous object instead of mixing owne
 
 test('meta: ora describeTable picks the exact schema.table before the UPPER fallback', async () => {
 	const ora = captureDb((statement) => {
+		if (statement.includes('NLSSORT(username')) {
+			return [{ NAME: 'APP' }]
+		}
 		if (statement.includes('NLSSORT(o.object_name')) {
 			return [{ SCHEMA_NAME: 'APP', OBJECT_NAME: 'Foo', OBJECT_TYPE: 'TABLE', OBJ_COMMENT: null }]
 		}

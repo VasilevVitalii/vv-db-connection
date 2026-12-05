@@ -83,11 +83,13 @@ test('a throw from the row callback becomes a finish error, not an uncaughtExcep
 })
 
 test('a throw from the finish callback itself is dropped, not re-thrown', async (t) => {
+	let fakeRequest!: FakeRequest
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		return new FakeRequest() as unknown as sql.Request
+		fakeRequest = new FakeRequest()
+		return fakeRequest as unknown as sql.Request
 	})
 
 	const db = new DbConnection(conn)
@@ -100,18 +102,23 @@ test('a throw from the finish callback itself is dropped, not re-thrown', async 
 	})
 	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
 	// Reaching here is the assertion: the throw must not reject execStream nor propagate
-	// into the driver.
+	// into the driver. The fake request records any exception thrown out of a handler —
+	// the finish-callback throw must be swallowed at the boundary, so none may have
+	// escaped into the driver's done handler.
+	assert.equal(fakeRequest.getThrown().length, 0, 'no exception may escape the finish callback into the driver')
 })
 
 // review12 §2.2: DbConnection contains the finish-callback throw, but a direct
 // IDbAdapter consumer has no outer layer - the adapter's own settle() must swallow it so
 // resolve() still runs (otherwise execStream hangs forever).
 test('a throw from the finish callback on a direct adapter still resolves execStream', async (t) => {
+	let fakeRequest!: FakeRequest
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
 		return Promise.resolve(this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		return new FakeRequest() as unknown as sql.Request
+		fakeRequest = new FakeRequest()
+		return fakeRequest as unknown as sql.Request
 	})
 
 	const adapter = new MssqlAdapter(conn)
@@ -124,5 +131,8 @@ test('a throw from the finish callback on a direct adapter still resolves execSt
 	})
 	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
 	// Reaching here is the assertion: the throw must not reject execStream nor skip the
-	// adapter's resolve() (which would hang the call forever).
+	// adapter's resolve() (which would hang the call forever). The fake request records
+	// any exception thrown out of a handler — the adapter's settle() must swallow it, so
+	// none may have escaped into the driver's done handler.
+	assert.equal(fakeRequest.getThrown().length, 0, 'no exception may escape the finish callback into the driver')
 })

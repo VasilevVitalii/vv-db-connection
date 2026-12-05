@@ -443,9 +443,16 @@ export const pgCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, p.proname AS name, p.prokind AS prokind,
-			        pg_get_function_identity_arguments(p.oid) AS arg_types
+			        a.arg_types AS arg_types
 			 FROM pg_proc p
 			 JOIN pg_namespace n ON n.oid = p.pronamespace
+			 LEFT JOIN LATERAL (
+			     SELECT COALESCE(array_agg(format_type(t.oid, NULL) ORDER BY t.ord), '{}') AS arg_types
+			     FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS t(oid, ord)
+			     LEFT JOIN unnest(COALESCE(p.proargmodes, '{}'::"char"[])) WITH ORDINALITY AS m(mode, mord)
+			       ON m.mord = t.ord
+			     WHERE m.mode IS NULL OR (m.mode <> 'o' AND m.mode <> 't')
+			 ) a ON true
 			 WHERE 1=1 ${kindClause} ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],
 			o,
@@ -454,11 +461,13 @@ export const pgCatalog: CatalogAdapter = {
 		const out: RoutineRef[] = []
 		for (const r of rows.result) {
 			// Перегрузки одного имени различимы по сигнатуре: identity-аргументы дают типы
-			// входных (IN/INOUT) параметров без OUT-only, в порядке объявления. Пустая
-			// строка — рутина без аргументов. Дубликаты не сливаются, т.к. сигнатуры
-			// перегрузок различны по построению.
-			const argTypesStr = S(r, 'arg_types')
-			const argTypes = argTypesStr == null ? null : argTypesStr === '' ? [] : argTypesStr.split(', ')
+			// входных (IN/INOUT) параметров без OUT/TABLE, в порядке объявления. Массив типов
+			// формируется в SQL (format_type по каждому OID из proargtypes), поэтому имена
+			// параметров и типы с запятой/пробелом («A, B», «x integer») не портят результат.
+			// Пустая рутина без входных аргументов — пустой массив, не null. Дубликаты не
+			// сливаются, т.к. сигнатуры перегрузок различны по построению.
+			const rawArgs = r.arg_types
+			const argTypes: string[] = Array.isArray(rawArgs) ? rawArgs.map((x) => String(x)) : []
 			out.push({
 				schema: S(r, 'schema_name'),
 				name: String(r.name),

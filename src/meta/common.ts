@@ -23,19 +23,15 @@ export async function queryRows(
 	if (!r.ok) return r
 	return { ok: true, result: r.result[0]?.rows ?? [] }
 }
-/** Встроенные типы, у которых суффикс (n)/(n,m)/(max) — модификатор длины/точности,
- * а не часть имени типа. */
-const MSSQL_BUILTIN_WITH_MODIFIER = new Set([
-	'char', 'varchar', 'nchar', 'nvarchar', 'binary', 'varbinary',
-	'decimal', 'numeric', 'float', 'datetime2', 'datetimeoffset', 'time',
-])
 /** Родное имя типа: обрезка пробелов, нижний регистр. Модификатор длины/точности
- * срезается только у встроенных типов; имя пользовательского alias-типа может само
- * оканчиваться на числовой суффикс в скобках (Code(20)) и сохраняется целиком. */
-export function baseTypeName(raw: string): string {
+ * срезается только у встроенных системных типов; имя пользовательского alias-типа
+ * может само оканчиваться на числовой суффикс в скобках (Code(20)) и сохраняется
+ * целиком. Встроенность определяется по метаданным каталога (sys.types.is_user_defined),
+ * а не по совпадению префикса имени — alias-тип «varchar(20)» не должен стать «varchar». */
+export function baseTypeName(raw: string, isSystem = true): string {
 	const t = raw.trim().toLowerCase()
-	const base = t.replace(/\(\s*(?:\d+(?:\s*,\s*\d+)?|max)\s*\)$/, '').trim()
-	return MSSQL_BUILTIN_WITH_MODIFIER.has(base) ? base : t
+	if (!isSystem) return t
+	return t.replace(/\(\s*(?:\d+(?:\s*,\s*\d+)?|max)\s*\)$/, '').trim()
 }
 
 /** Единая классификация типов. */
@@ -120,7 +116,7 @@ function fbCategory(t: string): TypeCategory {
 // format_type() зависит от search_path и может выдать встроенное имя (text) для
 // пользовательского типа (app.text); OID встроенных типов фиксирован в каталоге,
 // а пользовательские всегда >= 16384, поэтому классификация по OID однозначна.
-const PG_TYPE_OID: Readonly<Record<number, TypeCategory>> = {
+const PG_TYPE_OID: Readonly<Partial<Record<number, TypeCategory>>> = {
 	16: 'boolean', // bool
 	17: 'binary', // bytea
 	20: 'integer', // int8

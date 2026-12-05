@@ -391,9 +391,17 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				}
 			})
 			request.on('error', (err: Error) => {
+				// conn.close() inside hardStop() synchronously re-emits 'error'; the guard
+				// must sit above both settle() and hardStop() so the re-entrant emit cannot
+				// loop through close() again.
+				if (done) return
 				// `done` does not always follow an error in every mssql release; waiting
 				// for it would leave the query open until the 12h watchdog fires. Fail now.
 				settle(toDbError(err, 'query'))
+				// The driver may also never release the borrowed connection after 'error'
+				// (no 'done' follows), stranding the pool slot forever; hard-stop it through
+				// the same path as abort/duplicate-column.
+				hardStop()
 			})
 			request.on('done', () => {
 				if (done) return
@@ -409,14 +417,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				request.query(q)?.catch((err: unknown) => settle(toDbError(err, 'query')))
 			} catch (err) {
 				// query() can throw synchronously (not just return a rejecting promise); the
-				// catch chain above would miss that, skipping settle() and leaving the abort
-				// listener dangling with no finish.
-				try {
-					callback({ kind: 'finish', error: toDbError(err, 'query') })
-				} catch {
-					// If the finish callback itself throws, we must not let it escape
-				}
-				resolve()
+				// catch chain above would miss that. Route it through settle() so the abort
+				// listener is removed and a later abort cannot double-finish the stream.
+				settle(toDbError(err, 'query'))
 			}
 		})
 	}
@@ -501,10 +504,13 @@ export class MssqlAdapter implements IDbAdapterInternal {
 							timer.unref?.()
 						}),
 					])
-					if (timer !== undefined) clearTimeout(timer)
 				} catch {
 					tornDown = toDbError(new Error('mssql: forced release after rollback refused or hung on a busy connection'), 'tx')
 					teardown()
+				} finally {
+					// Clear the timer on every exit: a rejected rollback() must not leave the
+					// timeout alive until it fires and keep the process waiting on it.
+					if (timer !== undefined) clearTimeout(timer)
 				}
 			}
 			// A caller that aborted while connect() was in flight fired the event before this

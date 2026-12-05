@@ -234,9 +234,22 @@ function checkPredicate(source: string): string {
 		} else if (ch === '-' && s[i + 1] === '-') {
 			while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++
 		} else if (ch === '/' && s[i + 1] === '*') {
+			// Firebird поддерживает вложенные блочные комментарии: считаем глубину и
+			// возобновляем разбор скобок только после закрытия внешнего комментария,
+			// иначе «)» после внутреннего «*/» оборвала бы CHECK досрочно.
 			i += 2
-			while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
-			i += 2
+			let cdepth = 1
+			while (i < s.length && cdepth > 0) {
+				if (s[i] === '/' && s[i + 1] === '*') {
+					cdepth++
+					i += 2
+				} else if (s[i] === '*' && s[i + 1] === '/') {
+					cdepth--
+					i += 2
+				} else {
+					i++
+				}
+			}
 		} else if (ch === '(') {
 			depth++
 			i++
@@ -645,25 +658,32 @@ export const fbCatalog: CatalogAdapter = {
 
 	async listRoutines(db, o) {
 		const out: RoutineRef[] = []
+		// Публичные рутины пользовательских пакетов (RDB$PACKAGE_NAME не пусто) тоже
+		// возвращаем; имя пакета сохраняем в идентификаторе (package.routine), чтобы
+		// одноимённые рутины из разных пакетов различались. Приватные рутины пакетов
+		// (RDB$PRIVATE_FLAG = 1) — внутренняя реализация пакета — не возвращаем.
 		if (o.kind === undefined || o.kind === 'procedure') {
 			const rows = await queryRows(
 				db,
-				`SELECT p.RDB$PROCEDURE_NAME AS name FROM RDB$PROCEDURES p
-				 WHERE p.RDB$PACKAGE_NAME IS NULL AND (p.RDB$SYSTEM_FLAG IS NULL OR p.RDB$SYSTEM_FLAG = 0)`,
+				`SELECT p.RDB$PROCEDURE_NAME AS name, p.RDB$PACKAGE_NAME AS package_name FROM RDB$PROCEDURES p
+				 WHERE (p.RDB$PRIVATE_FLAG IS NULL OR p.RDB$PRIVATE_FLAG = 0)
+				   AND (p.RDB$SYSTEM_FLAG IS NULL OR p.RDB$SYSTEM_FLAG = 0)`,
 				[],
 				o,
 			)
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
 				const name = FSN(r, 'name')
-				if (name !== null) out.push({ schema: null, name, kind: 'procedure', argTypes: null })
+				if (name === null) continue
+				const pkg = FSN(r, 'package_name')
+				out.push({ schema: null, name: pkg !== null ? `${pkg}.${name}` : name, kind: 'procedure', argTypes: null })
 			}
 		}
 		if (o.kind === undefined || o.kind === 'function') {
 			const rows = await queryRows(
 				db,
-				`SELECT f.RDB$FUNCTION_NAME AS name FROM RDB$FUNCTIONS f
-				 WHERE f.RDB$PACKAGE_NAME IS NULL
+				`SELECT f.RDB$FUNCTION_NAME AS name, f.RDB$PACKAGE_NAME AS package_name FROM RDB$FUNCTIONS f
+				 WHERE (f.RDB$PRIVATE_FLAG IS NULL OR f.RDB$PRIVATE_FLAG = 0)
 				   AND (f.RDB$SYSTEM_FLAG IS NULL OR f.RDB$SYSTEM_FLAG = 0)`,
 				[],
 				o,
@@ -671,7 +691,9 @@ export const fbCatalog: CatalogAdapter = {
 			if (!rows.ok) return rows
 			for (const r of rows.result) {
 				const name = FSN(r, 'name')
-				if (name !== null) out.push({ schema: null, name, kind: 'function', argTypes: null })
+				if (name === null) continue
+				const pkg = FSN(r, 'package_name')
+				out.push({ schema: null, name: pkg !== null ? `${pkg}.${name}` : name, kind: 'function', argTypes: null })
 			}
 		}
 		return { ok: true, result: out }

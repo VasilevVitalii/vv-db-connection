@@ -516,7 +516,7 @@ export class FbAdapter implements IDbAdapterInternal {
 						void this._execStream(attached, sql, values, signal, (event) => {
 							if (done) return
 							callback(event)
-						}, () => { committing = true; onCommitting?.() }).then(
+						}, () => { onCommitting?.() }, () => { committing = true }).then(
 							() => { dropConnection(attached); finish() },
 							(err) => { dropConnection(attached); finish(err) },
 						)
@@ -550,7 +550,7 @@ export class FbAdapter implements IDbAdapterInternal {
 	 * isc_info_sql_records. EXECUTE PROCEDURE with a RETURNS clause delivers its
 	 * single row on execute (no cursor).
 	 */
-	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TDbStreamEvent) => void, onCommitting?: () => void): Promise<void> {
+	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TDbStreamEvent) => void, onCommitting?: () => void, markCommitting?: () => void): Promise<void> {
 		const conn = (db as unknown as { connection: Connection }).connection
 		let tx: Transaction | undefined
 		try {
@@ -630,7 +630,13 @@ export class FbAdapter implements IDbAdapterInternal {
 				}
 				await releaseOnce()
 			} catch (err) {
-				try { await releaseOnce() } catch { /* connection is gone; nothing left to release */ }
+				// The statement failed: the connection is no longer trusted. Releasing the
+				// statement or rolling back could hang forever on a half-open socket (the server
+				// may have stopped answering while the socket is still open), so rip the socket
+				// and let the server roll the transaction back on disconnect. The facade drops the
+				// connection again (idempotent) before it publishes the finish, and the original
+				// error is surfaced unchanged.
+				dropConnection(db)
 				throw err
 			}
 			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
@@ -647,6 +653,11 @@ export class FbAdapter implements IDbAdapterInternal {
 			// The committing handler may itself abort synchronously (dropping the socket via
 			// onAbort); re-check before issuing COMMIT on a connection that is already gone.
 			if (signal?.aborted) throw abortError(signal.reason)
+			// COMMIT is now truly about to be sent, so an abort from here on has an ambiguous
+			// outcome. The facade flips its committing flag here (not inside the external hook
+			// above), so a handler that aborts synchronously is still reported as a plain abort
+			// - the re-check above throws before COMMIT is ever issued.
+			markCommitting?.()
 			try {
 				await transaction.commitAsync()
 			} catch (err) {
@@ -658,8 +669,11 @@ export class FbAdapter implements IDbAdapterInternal {
 			// Roll back only statement/attach failures - a commit failure already carries
 			// its own non-retryable error, and a rollback after a lost COMMIT is just as
 			// ambiguous as the commit itself. An abort has already dropped the socket, so
-			// there is nothing to roll back and its kind must not be relabelled 'query'.
-			if (tx && asDb?.kind !== 'tx' && asDb?.kind !== 'aborted') { try { await tx.rollbackAsync() } catch { /* connection is gone */ } }
+			// there is nothing to roll back and its kind must not be relabelled 'query'. For a
+			// statement/attach failure the socket may be half-open, so drop it instead of
+			// awaiting a rollback that could hang forever on a stalled server (the server rolls
+			// the transaction back on disconnect).
+			if (tx && asDb?.kind !== 'tx' && asDb?.kind !== 'aborted') { dropConnection(db) }
 			if (asDb?.kind === 'tx' || asDb?.kind === 'aborted') throw asDb
 			throw toDbError(err, 'query')
 		}

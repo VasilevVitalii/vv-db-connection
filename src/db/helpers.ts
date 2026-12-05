@@ -9,7 +9,13 @@ import { DB_ERROR_KINDS, type TDbError, type TDbErrorKind } from './types'
 // addAbortListener exists since Node 18.18, inside the package's >=18.19 floor.
 export function onAbort(signal: AbortSignal, handler: () => void): () => void {
 	const disposable = EventEmitter.addAbortListener(signal, handler)
-	return () => disposable[Symbol.dispose]()
+	// addAbortListener exposes its disposer under Symbol.dispose where that symbol exists
+	// (Node >= 20.5). On the package's >=18.19 floor the symbol is undefined at runtime and
+	// the same method is keyed by Symbol.for('nodejs.dispose'); the ?? resolves the key once
+	// so a routine cleanup never throws a TypeError (disposable[undefined] is undefined there).
+	const disposeKey: symbol = (Symbol.dispose as symbol | undefined) ?? Symbol.for('nodejs.dispose')
+	const dispose = (disposable as unknown as Record<symbol, () => void>)[disposeKey]
+	return () => { dispose?.() }
 }
 
 // Builds a TDbError from whatever a driver throws. Each driver reports its own code in a

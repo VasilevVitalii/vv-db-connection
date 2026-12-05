@@ -571,11 +571,13 @@ export class PgAdapter implements IDbAdapterInternal {
 			// here.
 			const rollback = async (): Promise<void> => {
 				if (signal.aborted) return
-				try {
-					await client.query('ROLLBACK')
-				} catch {
-					broken = true
-				}
+				// Bound the ROLLBACK round-trip: a server that stopped answering must not hold
+				// the slot forever behind a graceful ROLLBACK that never completes. rollbackBounded
+				// resolves false on timeout and rejects when the driver refused; either way the
+				// client is no longer trusted, so mark it broken for release() to drop it (the
+				// original operation error is preserved by the callers).
+				const ok = await rollbackBounded(client).catch(() => false)
+				if (!ok) broken = true
 			}
 			// connect() may have resolved after the deadline already fired: the client arrived
 			// but is healthy (BEGIN has not run), so return it to the pool and report the abort

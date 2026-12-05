@@ -176,9 +176,10 @@ export const mssqlCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.name AS name, CASE WHEN ty.is_user_defined = 1 THEN QUOTENAME(SCHEMA_NAME(ty.schema_id)) + '.' + QUOTENAME(ty.name) ELSE ty.name END AS data_type,
+				        ty.is_user_defined AS is_user_defined,
 				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
-				        c.is_nullable AS is_nullable, COALESCE(dc.definition, tydc.definition) AS inline_default, COALESCE(sm.definition, tysm.definition) AS standalone_default,
+				        c.is_nullable AS is_nullable, dc.definition AS inline_default, sm.definition AS standalone_default,
 				        CAST(ep.value AS nvarchar(4000)) AS comment
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
@@ -187,8 +188,6 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
 				 LEFT JOIN sys.sql_modules sm ON sm.object_id = c.default_object_id
-				 LEFT JOIN sys.default_constraints tydc ON tydc.object_id = ty.default_object_id
-				 LEFT JOIN sys.sql_modules tysm ON tysm.object_id = ty.default_object_id
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
@@ -231,7 +230,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			const dataType = String(r.data_type)
 			// Категория и размеры — от базового системного типа: alias над nvarchar(50)
 			// иначе потерял бы строковую категорию и длину (имя пользовательского типа).
-			const baseType = baseTypeName(S(r, 'base_type_name') ?? String(r.data_type))
+			const baseType = baseTypeName(S(r, 'base_type_name') ?? String(r.data_type), !B(r, 'is_user_defined'))
 			const cat = typeCategory('mssql', baseType)
 			const isStrBin = cat === 'string' || cat === 'binary'
 			return {

@@ -178,7 +178,13 @@ export class DbConnection {
 		// ends the call as aborted. Checked first so a cancelled request does not even warm
 		// the pool.
 		if (signal?.aborted) return
-		if (!this._livenessPromise) {
+		// Join an in-flight ping first: a ping already started (for idle or suspicion) must
+		// be awaited by every new caller, otherwise a caller could slip past it on a freshly
+		// updated idle clock and hit the very socket the ping was about to condemn. The
+		// "another query is in flight" check below only gates *starting* a new ping, never
+		// joining an existing one.
+		let p = this._livenessPromise
+		if (!p) {
 			// Never start a ping while another query is in flight: this call's own slot is
 			// already reserved (execStream bumped _active before calling), so "no other query
 			// running" is _active === 1. The ping probes the pool's *next* socket, not the
@@ -191,7 +197,7 @@ export class DbConnection {
 			// The ping may clear _suspect only if no newer suspicion was raised while it ran;
 			// a suspicion raised during the flight survives a later successful ping.
 			const epoch = this._suspectEpoch
-			this._livenessPromise = this._runLivenessPing(adapter)
+			p = this._livenessPromise = this._runLivenessPing(adapter)
 				.then((alive) => {
 					if (!alive) this._raiseSuspicion()
 					else if (this._suspectEpoch === epoch) this._suspect = false
@@ -202,11 +208,6 @@ export class DbConnection {
 					this._livenessPromise = undefined
 				})
 		}
-		// Join the in-flight ping BEFORE deciding whether one is needed: a ping already
-		// started (for idle or suspicion) must be awaited by every new caller, otherwise a
-		// caller could slip past it on a freshly updated idle clock and hit the very socket
-		// the ping was about to condemn.
-		const p = this._livenessPromise
 		if (!signal) { await p; return }
 		// The listener is removed on both exits so a long-lived signal reused across queries
 		// (e.g. an application shutdown signal) does not accumulate abort listeners. onAbort
@@ -346,7 +347,7 @@ export class DbConnection {
 		// does not: the server answered, so the socket is alive.
 		if (kind === 'timeout' || kind === 'connect' || kind === 'aborted' || error?.code === 'COMMIT_TIMEOUT' || error?.code === 'COMMIT_ABORTED') {
 			this._raiseSuspicion()
-		} else if (kind === undefined && startEpoch === this._suspectEpoch) {
+		} else if ((kind === undefined || error?.code === 'COMMIT_ROLLED_BACK') && startEpoch === this._suspectEpoch) {
 			this._suspect = false
 		}
 		this._lastUseAt = performance.now()

@@ -86,16 +86,28 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	}
 	const p1 = adapter.execStream('UPDATE t SET x = 1', [], track('x1'))
 	const p2 = adapter.execStream('UPDATE t SET x = 2', [], track('x2'))
+	let caught: unknown
 	try {
 		await withTimeout(bothEnteredP, 5000, 'both calls to enter the pool-getting path')
+		// Open the pool-creation barrier so both calls proceed to getConnection. The
+		// getConnection barrier is STILL closed: both must arrive (concurrently) and
+		// signal bothAcquiringP before the test unblocks them — a sequential execution
+		// would park the first acquire forever and time out here, which is exactly the
+		// regression this test promises to catch.
+		releasePool()
+		await withTimeout(bothAcquiringP, 5000, 'both queries to reach getConnection concurrently')
+	} catch (err) {
+		caught = err
 	} finally {
-		// Open both gates and bounded-wait the launched calls on every path (including a
-		// failed/timed-out wait above), so no acquire is left blocked while node:test
-		// restores the mocks. A cleanup timeout is secondary to the primary failure.
+		// Force-open both gates and bounded-wait the launched calls on every path
+		// (including a failed/timed-out wait above), so no acquire is left blocked while
+		// node:test restores the mocks. A cleanup timeout is secondary to the primary
+		// failure.
 		releasePool()
 		bothAcquiring()
 		await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
 	}
+	if (caught !== undefined) throw caught
 	await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries')
 
 	assert.equal(createPoolCalls, 1, 'both requests must share a single pool')

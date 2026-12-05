@@ -24,6 +24,17 @@ async function bounded<T>(p: Promise<T>, what: string): Promise<T> {
 	}
 }
 
+// Bounds a wait on a condition using the real (unmocked) timer: mock timers freeze
+// setTimeout, so the poll must use the saved real timer from node:timers, never the
+// mocked one. A condition that never becomes true fails the test instead of hanging it.
+async function waitFor(pred: () => boolean, what: string): Promise<void> {
+	const deadline = Date.now() + 5000
+	while (!pred()) {
+		if (Date.now() >= deadline) assert.fail(`timed out waiting for ${what}`)
+		await new Promise((resolve) => realSetTimeout(resolve, 1))
+	}
+}
+
 const conns = await loadConnections()
 const conn = conns?.fb ?? null
 const skip = conn
@@ -103,6 +114,9 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 // never answer and the deadline is driven with mock timers - no real network is involved.
 test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] })
+	// Spy on the (mocked) setTimeout so the test can confirm the connect-timeout timer is
+	// armed with the 500ms delay before the clock advances (see the bounded wait below).
+	const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
 	guardFbConnection(t)
 	let destroyed = 0
 	let attachStarted!: () => void
@@ -134,7 +148,13 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	} finally {
 		realClearTimeout(timer)
 	}
-	await new Promise<void>((resolve) => process.nextTick(resolve))
+	// Wait (bounded by the real timer) for the connect-timeout timer to actually be armed
+	// with the 500ms delay: if the adapter ever defers arming to a later macrotask, this
+	// waits for it instead of tick(499) firing before the timer exists.
+	await waitFor(() => setTimeoutSpy.mock.callCount() >= 1, 'the connect-timeout timer to be armed')
+	const firstArm = setTimeoutSpy.mock.calls[0]
+	assert.ok(firstArm, 'the connect-timeout timer must have been armed before the clock advances')
+	assert.equal(firstArm.arguments[1], 500, 'the connect timeout must be armed with 500ms')
 
 	t.mock.timers.tick(499)
 	await new Promise<void>((resolve) => process.nextTick(resolve))
@@ -211,22 +231,40 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 	// connect-timeout callbacks are captured and the first-timer/first-socket pairing is
 	// well-defined.
 	await bounded(bothEnteredP, 'both attaches to enter')
-	assert.equal(timers.length, 2, 'each attach must arm its own connect timeout')
 
-	// Fire only the FIRST timer: it must rip its own (connA) socket and leave connB open.
-	timers[0]()
-	assert.equal(destroyedA, 1, 'the first timeout must tear down its own socket, not the concurrent attach')
-	assert.equal(destroyedB, 0, 'the second attach must stay open until its own timer fires')
+	let caught: unknown
+	try {
+		assert.equal(timers.length, 2, 'each attach must arm its own connect timeout')
 
-	// Fire the second timer too, so both calls settle and nothing dangles.
-	timers[1]()
-	const [ra, rb] = await bounded(Promise.all([a, b]), 'both attaches to tear down')
-	assert.equal(ra.ok, false)
-	if (!ra.ok) assert.equal(ra.error.kind, 'connect')
-	assert.equal(rb.ok, false)
-	if (!rb.ok) assert.equal(rb.error.kind, 'connect')
-	assert.equal(destroyedA, 1, 'the first attach tears down its own socket exactly once')
-	assert.equal(destroyedB, 1, 'the second attach tears down its own socket exactly once')
+		// Fire only the FIRST timer: it must rip its own (connA) socket and leave connB open.
+		timers[0]()
+		assert.equal(destroyedA, 1, 'the first timeout must tear down its own socket, not the concurrent attach')
+		assert.equal(destroyedB, 0, 'the second attach must stay open until its own timer fires')
+
+		// Fire the second timer too, so both calls settle and nothing dangles.
+		timers[1]()
+		const [ra, rb] = await bounded(Promise.all([a, b]), 'both attaches to tear down')
+		assert.equal(ra.ok, false)
+		if (!ra.ok) assert.equal(ra.error.kind, 'connect')
+		assert.equal(rb.ok, false)
+		if (!rb.ok) assert.equal(rb.error.kind, 'connect')
+		assert.equal(destroyedA, 1, 'the first attach tears down its own socket exactly once')
+		assert.equal(destroyedB, 1, 'the second attach tears down its own socket exactly once')
+	} catch (err) {
+		caught = err
+	} finally {
+		// On every path (including a failed assertion above) fire any remaining
+		// connect-timeout mocks so both attach() calls settle, and bounded-wait them so
+		// they finish before node:test restores the mocks. Firing an already-fired timer
+		// is a no-op in the adapter's done(); a cleanup timeout is secondary to the
+		// primary failure.
+		for (const tmr of timers) {
+			try { tmr() } catch { /* already settled */ }
+		}
+		await bounded(Promise.all([a, b]), 'both attaches to settle on cleanup').catch(() => {})
+	}
+
+	if (caught !== undefined) throw caught
 })
 
 // If the attach does complete after the deadline (the socket survived long enough), the
@@ -397,9 +435,14 @@ test('fb: a driver reattach in a transaction is classified as query', async (t) 
 	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
 	fakeDb.connection = fakeDbConn
+	// Record driver-level statement calls: after the reconnect event the adapter must fail
+	// with FB_CONN_LOST WITHOUT reaching the driver, so neither newStatementAsync nor
+	// queryAsync may be called — the final FB_CONN_LOST alone would not catch an adapter
+	// that sent the next request to the driver and only then returned the saved error.
+	const driverCalls: string[] = []
 	const fakeTx = {
-		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
-		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => { driverCalls.push('queryAsync'); return { rows: [], recordCounts: undefined } },
+		newStatementAsync: async (): Promise<unknown> => { driverCalls.push('newStatementAsync'); return { output: [], releaseAsync: async (): Promise<void> => {} } },
 		commit: (cb: (e: unknown) => void): void => cb(null),
 		rollback: (cb: () => void): void => cb(),
 	}
@@ -422,6 +465,7 @@ test('fb: a driver reattach in a transaction is classified as query', async (t) 
 		assert.equal(r.error.kind, 'query')
 		assert.equal(r.error.code, 'FB_CONN_LOST')
 	}
+	assert.equal(driverCalls.length, 0, `after reconnect no statement may reach the driver; got: ${driverCalls.join(', ')}`)
 })
 
 // review11 §4: the socket 'close' branch of watchConnection was untested. An unsolicited

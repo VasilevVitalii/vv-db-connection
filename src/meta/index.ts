@@ -122,6 +122,18 @@ const bySchemaNameKind = <T extends { schema: string | null; name: string; kind:
 	return aa.length < ab.length ? -1 : aa.length > ab.length ? 1 : 0
 }
 
+// Обязательный аргумент `table` у describeTable/listIndexes/listConstraints проверяется
+// на уровне фасада, до обращения к адаптеру: резервный адаптер для подключения с
+// неизвестным kind не смотрит на аргументы и вернул бы ошибку connect вместо обещанного
+// TypeError за пропущенный/неверный обязательный аргумент.
+function requireTable(o: { table?: unknown } | undefined): void {
+	const table = o?.table
+	if (typeof table !== 'string') {
+		const got = table === null ? 'null' : typeof table
+		throw new TypeError(`meta: 'table' is required and must be a string, got ${got}`)
+	}
+}
+
 /**
  * Каталог метаданных, привязанный к одному DbConnection. Методы повторяют API каталога
  * из vv-db-mcp (без resolveName/nameContains/limit), возвращают TResult — ошибка
@@ -154,6 +166,7 @@ export class DbMeta {
 	}
 
 	async describeTable(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<TableDescription, TDbError>> {
+		requireTable(o)
 		return this.#catalog.describeTable(this._db, { ...o, schema: o.schema ?? null })
 	}
 
@@ -163,6 +176,7 @@ export class DbMeta {
 	}
 
 	async listIndexes(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<IndexInfo[], TDbError>> {
+		requireTable(o)
 		const r = await this.#catalog.listIndexes(this._db, { ...o, schema: o.schema ?? null })
 		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
 	}
@@ -170,6 +184,7 @@ export class DbMeta {
 	async listConstraints(
 		o: MetaOpts & { schema?: string | null; table: string; type?: 'primary_key' | 'unique' | 'check' },
 	): Promise<TResult<ConstraintInfo[], TDbError>> {
+		requireTable(o)
 		const r = await this.#catalog.listConstraints(this._db, { ...o, schema: o.schema ?? null })
 		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
 	}
