@@ -1,6 +1,6 @@
 {
   "name": "vv-db-connection",
-  "version": "2.0.56",
+  "version": "2.0.57",
   "description": "The wrapper for connecting to various database servers",
   "keywords": [
     "MSSQL",
@@ -28,8 +28,10 @@
   "types": "distjs/src/index.d.ts",
   "exports": {
     ".": {
-      "types": "./distjs/src/index.d.ts",
-      "import": "./distjs/src/index.js"
+      "import": {
+        "types": "./distjs/src/index.d.ts",
+        "default": "./distjs/src/index.js"
+      }
     }
   },
   "files": [

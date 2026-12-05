@@ -263,25 +263,49 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 	const orig = r._setCurrentRequest
 	if (typeof orig !== 'function') return
 	r._setCurrentRequest = (tediousReq: unknown): void => {
+		// One-shot: restore the original method before the first capture runs, so a reused
+		// Request goes through the driver's own method on the next query instead of stacking
+		// a second wrapper (a stacked wrapper would attach a second set of listeners and
+		// double the rowsAffected count).
+		r._setCurrentRequest = orig
 		orig.call(request, tediousReq)
-		const tr = tediousReq as { on?: (event: string, fn: (count: number | undefined) => void) => unknown }
+		const tr = tediousReq as {
+			on?: (event: string, fn: (count: number | undefined) => void) => unknown
+			removeListener?: (event: string, fn: (count: number | undefined) => void) => unknown
+		}
 		if (typeof tr?.on !== 'function') return
 		let topLevelDone = false
 		let lastInProc: number | undefined
-		tr.on('done', (count) => {
+		const onDone = (count: number | undefined): void => {
 			// A tedious `done` is the authoritative top-level count (batch mode): forward
 			// it and keep the `doneInProc` fallback silent.
 			topLevelDone = true
 			if (typeof count === 'number') cb(count)
-		})
-		tr.on('doneInProc', (count) => {
+		}
+		const onDoneInProc = (count: number | undefined): void => {
 			// query() path: only the last DONEINPROC is the top-level statement's own
 			// count (trigger DML precedes it); remember it for the `doneProc` flush.
 			if (typeof count === 'number') lastInProc = count
-		})
-		tr.on('doneProc', () => {
+		}
+		const onDoneProc = (): void => {
 			if (!topLevelDone && typeof lastInProc === 'number') cb(lastInProc)
-		})
+		}
+		const removeListeners = (): void => {
+			const rem = tr as { removeListener?: (event: string, fn: (count: number | undefined) => void) => unknown }
+			rem.removeListener?.('done', onDone)
+			rem.removeListener?.('doneInProc', onDoneInProc)
+			rem.removeListener?.('doneProc', onDoneProc)
+			rem.removeListener?.('requestCompleted', onRequestCompleted)
+		}
+		const onRequestCompleted = (): void => removeListeners()
+		tr.on('done', onDone)
+		tr.on('doneInProc', onDoneInProc)
+		tr.on('doneProc', onDoneProc)
+		// The driver always fires `requestCompleted` exactly once per execution, after the
+		// token events: removing the handlers there means a reused Request does not
+		// accumulate listeners, and a late event from an old tedious request cannot re-fire
+		// the callback for a subsequent query.
+		tr.on('requestCompleted', onRequestCompleted)
 	}
 }
 
@@ -485,8 +509,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 
 			let colNames: string[] = []
 			request.on('recordset', (columns: Record<string, unknown> | unknown[]) => {
-				tracker.recordset()
+				// The done check must come BEFORE the tracker update: after the request has
+				// settled, a late recordset event (a reused request, or a stream that keeps
+				// emitting past 'done') must not flip the SELECT/DML boundary for the next
+				// reuse and misclassify rowsAffected.
 				if (done) return
+				tracker.recordset()
 				const dup = duplicateColumnName(columns)
 				if (dup !== undefined) {
 					// stop=true hard-stops through the same path as abort, so the duplicate
@@ -500,8 +528,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				callback({ kind: 'schema', schema: toSchema(columns) })
 			})
 			request.on('row', (row: object | unknown[]) => {
-				tracker.row()
+				// Same ordering as the recordset handler: a late row after settle must not
+				// advance the tracker and corrupt the next reuse's rowsAffected reading.
 				if (done) return
+				tracker.row()
 				const value = Array.isArray(row) && colNames.length > 0
 					? Object.fromEntries(colNames.map((name, i) => [name, (row as unknown[])[i]]))
 					: row as Record<string, unknown>
@@ -671,6 +701,23 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				forceReleaseTx()
 				void pool.close().catch(() => {})
 			}
+			// A late borrow (the connection issued AFTER the abort/watchdog already fired) is
+			// never captured by the transaction: the acquire wrapper hands it back and rejects
+			// begin() without setting _acquiredConnection, so forceReleaseTx() cannot see it. It
+			// must still be returned exactly once — a borrow the caller has already abandoned
+			// would otherwise pin the background pool.close() forever. Tracked separately so a
+			// refused pool.release() is retried on the begin() settle, mirroring forceReleaseTx's
+			// releasedConn retry (the connection is idle — BEGIN was never sent — so there is no
+			// socket to tear down here, only the borrow hand-back).
+			let lateBorrowConn: unknown
+			let lateBorrowReleased = false
+			const releaseLateBorrow = (): void => {
+				if (lateBorrowConn === undefined || lateBorrowReleased) return
+				try {
+					;(pool as unknown as { release(c: unknown): void }).release(lateBorrowConn)
+					lateBorrowReleased = true
+				} catch { /* best effort: the begin() settle retries the release */ }
+			}
 			// Bounds a rollback on the transaction's own connection: a graceful ROLLBACK against a
 			// stalled server would hang forever. Races it against a timer; a refusal or timeout
 			// force-releases (teardown) so the finally skips pool.close() on the never-released
@@ -739,8 +786,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 							// The connection is still idle (BEGIN has not been sent): hand it
 							// back so the closing pool does not wait on it, and fail begin()
 							// with the abort/watchdog error instead of sending a BEGIN nobody
-							// wants.
-							try { (pool as unknown as { release(c: unknown): void }).release(connection) } catch { /* best effort */ }
+							// wants. Record it so the begin() settle retry below can still
+							// release it if this first hand-back is refused.
+							lateBorrowConn = connection
+							releaseLateBorrow()
 							return callback(signal.aborted ? abortError(signal.reason) : beginTimedOut)
 						}
 						callback(null, connection, config)
@@ -783,7 +832,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// begin() keeps running: when it settles (the hung BEGIN fails or the
 						// torn-down socket rejects it), force-release the connection it acquired so
 						// the background pool.close() never waits on it. Idempotent by identity.
-						void beginPromise?.then(() => forceReleaseTx(), () => forceReleaseTx())
+						void beginPromise?.then(() => { forceReleaseTx(); releaseLateBorrow() }, () => { forceReleaseTx(); releaseLateBorrow() })
 						return { ok: false, error: tornDown }
 					}
 					throw err
@@ -1124,6 +1173,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// force-release - never a plain 'timeout' (a retry would double-apply).
 					if (err instanceof MssqlCommitFallback) {
 						tornDown = toDbError(new Error(`mssql: COMMIT did not finish within ${MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS}ms`), 'tx')
+						// Remove the abort listener BEFORE handing pool.close() to the background:
+						// an external abort landing between teardown() and the finally would
+						// otherwise re-run teardown() and close the pool a second time.
+						disposeTeardown()
 						teardown()
 						return { ok: false, error: { message: 'mssql: COMMIT outcome unknown (no answer within the fallback watchdog); the transaction may or may not have been committed', kind: 'tx', code: 'COMMIT_TIMEOUT' } }
 					}
@@ -1146,6 +1199,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// Force-release it (rip the socket) so the finally skips the close and
 					// the caller is not blocked behind a hang.
 					tornDown = toDbError(new Error(`mssql: connection lost during COMMIT (${msg})`), 'tx')
+					// Same as the COMMIT_TIMEOUT branch: drop the abort listener before the
+					// background pool.close() so a later external abort cannot close twice.
+					disposeTeardown()
 					teardown()
 					return { ok: false, error: { message: `mssql: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 				}
@@ -1169,9 +1225,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// acquired its connection when the abort fired (the borrow was still in
 					// flight), release it again once begin() settles so the background close never
 					// waits forever on a connection that arrives after the teardown; the release
-					// is idempotent by identity, so a double release is a no-op.
+					// is idempotent by identity, so a double release is a no-op. A borrow the
+					// transaction never captured (the acquire wrapper handed it back without
+					// setting _acquiredConnection) is covered by releaseLateBorrow on the same
+					// settle retry, so a refused hand-back is still retried rather than leaked.
 					forceReleaseTx()
-					void beginPromise?.then(() => forceReleaseTx(), () => forceReleaseTx())
+					void beginPromise?.then(() => { forceReleaseTx(); releaseLateBorrow() }, () => { forceReleaseTx(); releaseLateBorrow() })
 					return { ok: false, error: abortError(signal.reason) }
 				}
 				if (tx) { await boundedRollback(tx.rollback.bind(tx)) }

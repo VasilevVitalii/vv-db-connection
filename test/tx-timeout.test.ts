@@ -1729,3 +1729,130 @@ test('the BEGIN watchdog returns a late borrow without sending BEGIN', async (t)
 	}
 	if (failed) throw caught
 })
+
+// scan-0014 #6: a borrow issued AFTER the deadline already fired is never captured by the
+// transaction — the acquire wrapper hands it back and rejects begin() without setting
+// _acquiredConnection, so forceReleaseTx() cannot see it. The wrapper's first hand-back must
+// be retried on the begin() settle if pool.release() refuses it, otherwise the background
+// pool.close() waits forever on a borrow the caller already abandoned.
+test('execTxDynamic retries a refused late-borrow release when the deadline fires mid-acquire', async (t) => {
+	let begun = 0
+	let releases = 0
+	// acquire() captures its callback and stays pending, so begin() is still waiting to
+	// borrow when the deadline fires.
+	let lateAcquire!: (err: unknown, connection?: unknown, config?: unknown) => void
+	t.mock.method(
+		sql.ConnectionPool.prototype as unknown as { acquire(req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void): unknown },
+		'acquire',
+		(_req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void): unknown => {
+			lateAcquire = cb
+			return undefined
+		},
+	)
+	// The first hand-back (the wrapper, while teardown is already in flight) is refused;
+	// the begin() settle retry must hand it back on the second attempt.
+	t.mock.method(sql.ConnectionPool.prototype as unknown as { release(c: unknown): void }, 'release', () => {
+		releases += 1
+		if (releases === 1) throw new Error('release refused')
+	})
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	// begin() routes through the adapter's wrapped acquire: only a successful borrow sets
+	// _acquiredConnection and "sends" BEGIN (counted by begun).
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		return new Promise<sql.Transaction>((resolve, reject) => {
+			const parent = (this as unknown as { parent: { acquire(req: unknown, cb: (err: unknown, c?: unknown) => void): unknown } }).parent
+			parent.acquire(this, (err, connection) => {
+				if (err) return reject(err)
+				;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = connection
+				begun += 1
+				resolve(this)
+			})
+		})
+	})
+
+	// The deadline is the FIRST timer armed (withTxTimeout); the begin fallback watchdog is
+	// armed only after begin() hangs on the pending borrow. Capture only the first callback.
+	let deadlineFn!: () => void
+	let armed = 0
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { if (armed === 0) deadlineFn = fn; armed += 1; return { fn } })
+	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async () => {}, 50)
+	p.catch(() => {})
+
+	let caught: unknown
+	let failed = false
+	try {
+		await waitFor(() => lateAcquire !== undefined, 'begin() to reach the pending borrow')
+		deadlineFn() // fire it while begin() is still waiting to borrow
+		const r = await bounded(p, 'the deadline to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+
+		// Let the outer catch attach the begin() settle retry before the borrow arrives, so
+		// the rejection handler is already in place when begin() is rejected.
+		await new Promise((resolve) => setImmediate(resolve))
+		lateAcquire(null, { socket: { destroy() {} } })
+		await waitFor(() => releases >= 2, 'the refused hand-back to be retried on the begin() settle')
+		assert.equal(begun, 0, 'BEGIN must not be sent on a borrow that arrived after the deadline')
+		assert.equal(releases, 2, 'the refused hand-back must be retried exactly once')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})
+
+// scan-0014 #5: in the ambiguous COMMIT_TIMEOUT branch teardown() hands pool.close() to the
+// background but must first drop the abort listener. An external abort landing between
+// teardown() and the finally would otherwise re-run teardown() and close the pool a second
+// time.
+test('an external abort during the COMMIT fallback does not close the pool twice', async (t) => {
+	let commitCalled = false
+	let closed = 0
+	let external!: AbortController
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	// close() fires the external abort synchronously on its first invocation, simulating an
+	// abort that lands exactly while the background pool.close() is running.
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => {
+		closed += 1
+		if (closed === 1) external.abort()
+		return Promise.resolve()
+	})
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) { return Promise.resolve(this) })
+	t.mock.method(sql.Transaction.prototype, 'commit', function () {
+		commitCalled = true
+		return new Promise(() => {}) // hangs: the fallback watchdog fires
+	})
+	t.mock.method(sql.Transaction.prototype, 'rollback', function (this: sql.Transaction) { return Promise.resolve(this) })
+	let watchdog!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { watchdog = fn; return { fn } })
+	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
+
+	const adapter = new MssqlAdapter(conn)
+	external = new AbortController()
+	const p = adapter.execTxDynamic(async () => {}, undefined, external.signal)
+	p.catch(() => {})
+
+	let caught: unknown
+	let failed = false
+	try {
+		await waitFor(() => commitCalled, 'the COMMIT to be sent (and hang)')
+		watchdog() // fire the fallback watchdog while COMMIT is in flight
+		const r = await bounded(p, 'the external abort to settle the call')
+		assert.equal(r.ok, false)
+		assert.equal(closed, 1, 'the abort listener must be dropped before the background close so no second close happens')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})

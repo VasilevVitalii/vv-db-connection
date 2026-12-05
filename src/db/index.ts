@@ -1032,7 +1032,7 @@ export class DbConnection {
 				// A fallback that failed as timeout/connect/etc. (not a plain query error) is the
 				// more meaningful outcome: keep ITS kind and code so a caller deciding on structured
 				// fields sees the real failure, and fold the primary error into the message instead.
-				if (fb.error.kind !== 'query') {
+				if (fb.error.kind !== 'query' || isConnectionFailure(fb.error)) {
 					const primaryDetail = res.error.code ? `${res.error.code} ${res.error.message}` : res.error.message
 					return { ok: false, error: { ...fb.error, message: `${fb.error.message} (primary failed as query: ${primaryDetail})` } }
 				}

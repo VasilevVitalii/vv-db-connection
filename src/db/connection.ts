@@ -64,8 +64,10 @@ export type TConnFb = {
 	password: string
 	charset?: 'UTF8' | 'WIN1251'
 	// How BIGINT/INT128 and fixed-point NUMERIC/DECIMAL results are exposed:
-	// 'lossy' (default) decodes through JS Number and may lose precision beyond
-	// 2^53; 'safe' returns a number when exact and a string otherwise; 'string'
+	// 'lossy' (default) decodes through JS Number and may lose precision for any
+	// value not exactly representable as a Number — integers beyond 2^53 and
+	// fractional values such as 0.1; 'safe' returns a number when exact and a
+	// string otherwise; 'string'
 	// always returns an exact scaled string. JS bigint inputs are encoded by
 	// node-firebird as INT128, a type that exists only since Firebird 4.0; on
 	// Firebird 3.x there is no INT128 to bind to, so bigint inputs are not

@@ -154,6 +154,82 @@ test('mssql: execStream rejects duplicate aliases from positional metadata witho
 	assert.match(finishes[0]!.error?.message ?? '', /duplicate column name "a"/, 'the error names the duplicate alias')
 })
 
+// scan-0014 #7: onTopLevelDone must restore the driver's own `_setCurrentRequest` after the
+// first capture and remove the tedious listeners it attached once the request completes.
+// Without the restore a reused Request stacks a second wrapper on the next query (a second
+// set of listeners double the rowsAffected count); without the removal the stale listeners
+// accumulate and re-fire the callback for a subsequent query.
+test('mssql: execStream restores _setCurrentRequest and drops tedious listeners after completion', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {
+			// the driver's own hook — a no-op in this fake
+		}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('done', 5)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [5] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const orig = req._setCurrentRequest
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e)), 5_000, 'execStream to settle after done')
+
+	assert.equal(req._setCurrentRequest, orig, '_setCurrentRequest must be restored to the driver method')
+	assert.equal(req.tedious.listenerCount('done'), 0, 'the tedious done listener must be removed after requestCompleted')
+	assert.equal(req.tedious.listenerCount('doneInProc'), 0, 'doneInProc must be removed')
+	assert.equal(req.tedious.listenerCount('doneProc'), 0, 'doneProc must be removed')
+	assert.equal(req.tedious.listenerCount('requestCompleted'), 0, 'requestCompleted must be removed')
+	const ra = events.filter((e) => e.kind === 'rowsAffected')
+	assert.equal(ra.length, 1, 'exactly one rowsAffected is emitted (no duplicate from stale listeners)')
+	assert.equal(ra[0]!.count, 5)
+})
+
+// scan-0014 #4: the recordset/row handlers must check `done` before touching the tracker, so
+// a late event after the request has settled cannot flip the SELECT/DML boundary for the next
+// reuse or append a spurious schema/row to the journal (the schema/row emit was already
+// `done`-guarded; this locks the tracker ordering against a regression that moves the check
+// back after the tracker update).
+test('mssql: a late recordset/row after done emits nothing extra', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		input(): void {}
+		query(): void {
+			setImmediate(() => {
+				this.emit('recordset', [{ name: 'id', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
+				this.emit('done', { rowsAffected: [1] })
+				// Late events after the request has settled.
+				this.emit('recordset', [{ name: 'late', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [99])
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string }[] = []
+	await within(adapter.execStream('SELECT 1 AS id', [], (e) => events.push(e)), 5_000, 'execStream to settle after done')
+
+	assert.equal(events.filter((e) => e.kind === 'schema').length, 1, 'only the real recordset emits a schema')
+	assert.equal(events.filter((e) => e.kind === 'row').length, 1, 'only the real row emits a row')
+	assert.equal(events.filter((e) => e.kind === 'finish').length, 1, 'exactly one finish')
+	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'], 'the late events must not append to the journal')
+})
+
 // review2 §3 (group A): TDbParam.type forces a driver-native type instead of letting
 // mssql infer it from the JS value (a Date becomes DateTime, losing sub-second precision;
 // a long string becomes NVarChar). No live database needed.
