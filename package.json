@@ -1,6 +1,6 @@
 {
   "name": "vv-db-connection",
-  "version": "2.0.44",
+  "version": "2.0.45",
   "description": "The wrapper for connecting to various database servers",
   "keywords": [
     "MSSQL",
@@ -38,7 +38,7 @@
   "scripts": {
     "build": "tsc && tsc-esm-fix --target=distjs",
     "prepack": "node -e \"require('node:fs').rmSync('distjs', { recursive: true, force: true })\" && npm run build",
-    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "test": "node scripts/run-tests.mjs",
     "test:smoke": "node scripts/smoke.mjs"
   },
   "peerDependencies": {

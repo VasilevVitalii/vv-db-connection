@@ -519,20 +519,34 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 	const abort = new AbortController()
 	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
 
-	await within(queryP, 5_000, 'the buffered client.query(text) to be entered')
-	abort.abort(new Error('timeout'))
-	// The result was buffered before the socket was torn down, so the query still resolves.
-	resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
-	// Wait for the observable end of the late result's processing - the client release in
-	// the finally, which runs after the buffered result was handed to the done-guarded
-	// emission - and then assert the whole journal, not just per-kind counts.
-	await within(run, 5_000, 'execStream to settle after the buffered result')
-	await boundedReal(releasedP, 'the client to be released after the late result')
+	let caught: unknown
+	try {
+		await within(queryP, 5_000, 'the buffered client.query(text) to be entered')
+		abort.abort(new Error('timeout'))
+		// The result was buffered before the socket was torn down, so the query still resolves.
+		resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
+		// Wait for the observable end of the late result's processing - the client release in
+		// the finally, which runs after the buffered result was handed to the done-guarded
+		// emission - and then assert the whole journal, not just per-kind counts.
+		await within(run, 5_000, 'execStream to settle after the buffered result')
+		await boundedReal(releasedP, 'the client to be released after the late result')
 
-	assert.equal(released, 1, 'the client is released exactly once after the late result')
-	assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the whole journal is exactly one aborted finish')
-	assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
-	assert.equal(destroyed, 1, 'the socket is torn down on abort')
+		assert.equal(released, 1, 'the client is released exactly once after the late result')
+		assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the whole journal is exactly one aborted finish')
+		assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
+		assert.equal(destroyed, 1, 'the socket is torn down on abort')
+	} catch (err) {
+		caught = err
+	} finally {
+		// Open the gate on every path (a client.query() that arrives after a failed bounded
+		// wait must not block forever on the never-resolved barrier), abort so the stream
+		// tears down and settles, and bound the settle so a cleanup that cannot finish fails
+		// the wait instead of hanging the suite - the original assertion error still wins.
+		resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
+		abort.abort(new Error('timeout'))
+		await within(run, 5_000, 'execStream to settle after the buffered result').catch(() => {})
+	}
+	if (caught !== undefined) throw caught
 })
 
 // scan-0002 #6: a consumer abort from inside the schema callback is synchronous - the

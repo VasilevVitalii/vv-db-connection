@@ -161,6 +161,13 @@ class RejectingRequest extends EventEmitter {
 
 test('mssql: a rejected streaming query promise still ends the call with one finish', async () => {
 	const req = new RejectingRequest()
+	// Model a connection the request has already borrowed: a query() rejection with no
+	// 'error'/'done' event must still release that slot (hardStop -> conn.close()), and
+	// exactly once - the settle() guard must stop any later event from closing it again.
+	let closes = 0
+	;(req as unknown as { _currentRequest: { connection: { close(): void } } })._currentRequest = {
+		connection: { close: () => { closes += 1 } },
+	}
 	const adapter = new MssqlAdapter(mssqlConn())
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
 	const events: TDbStreamEvent[] = []
@@ -170,6 +177,7 @@ test('mssql: a rejected streaming query promise still ends the call with one fin
 	assert.equal(fin.kind, 'finish')
 	assert.equal(fin.error?.kind, 'query')
 	assert.equal(fin.error?.message, 'stream boom')
+	assert.equal(closes, 1, 'a rejection without error/done must release the borrowed connection exactly once')
 })
 
 // --- 9. ora: comments after an opening paren; rows on res.resultSet -----------------------
@@ -182,14 +190,25 @@ test('ora: isRowQuery skips comments after an opening paren', () => {
 
 test('ora: rows returned on res.resultSet by the execute path are emitted, not dropped', async (t) => {
 	let closed = 0
+	let connClosed = 0
 	let commits = 0
 	let rowsRead = 0
 	let eof = false
 	let commitAfterRead = false
 	let executeOpts: { autoCommit?: boolean } | undefined
+	// The adapter must await the cursor close before it commits and hands the connection
+	// back to the pool. A close() that bumps a counter synchronously would pass a "was
+	// closed" check even without the await, so its completion is held on a barrier: while
+	// the barrier is down the stream must neither settle nor release the connection. The
+	// barrier is always opened in the finally so a failing check cannot leave the stream
+	// unfinished.
+	let releaseCursor!: () => void
+	const cursorGate = new Promise<void>((resolve) => { releaseCursor = resolve })
+	let closeEntered!: () => void
+	const closeEnteredP = new Promise<void>((resolve) => { closeEntered = resolve })
 	const fakeConn = {
 		break: () => Promise.resolve(),
-		close: () => Promise.resolve(),
+		close: () => { connClosed += 1; return Promise.resolve() },
 		commit: () => { commits += 1; commitAfterRead = eof && rowsRead === 3; return Promise.resolve() },
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async (_sql: string, _binds: unknown, opts: { autoCommit?: boolean }) => {
@@ -208,7 +227,7 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 							return page
 						}
 					})(),
-					close: async () => { closed += 1 },
+					close: async () => { closed += 1; closeEntered(); await cursorGate },
 				},
 				rowsAffected: undefined,
 				implicitResults: undefined,
@@ -220,11 +239,21 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 
 	const adapter = new OraAdapter(oraConn())
 	const events: Array<{ kind: string; schema?: Array<{ name: string }>; row?: Record<string, unknown> }> = []
-	await withWatchdog(
-		adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e as { kind: string })),
-		2_000,
-		'the ResultSet read+commit did not settle in time',
-	)
+	let finished = false
+	const run = adapter.execStream('UPDATE t SET x = 1', [], (e) => {
+		events.push(e as { kind: string })
+		if (e.kind === 'finish') finished = true
+	})
+	try {
+		await withWatchdog(closeEnteredP, 2_000, 'the cursor close was never reached')
+		assert.equal(closed, 1, 'the cursor close must be entered exactly once')
+		assert.equal(finished, false, 'the stream must not settle before the awaited cursor close completes')
+		assert.equal(commits, 0, 'COMMIT must not run before the awaited cursor close completes')
+		assert.equal(connClosed, 0, 'the connection must not return to the pool before the awaited cursor close completes')
+	} finally {
+		releaseCursor()
+	}
+	await withWatchdog(run, 2_000, 'the ResultSet read+commit did not settle in time')
 
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'row', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')
@@ -232,6 +261,7 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	assert.deepEqual(events[2]!.row, { V: 2 })
 	assert.deepEqual(events[3]!.row, { V: 3 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
+	assert.equal(connClosed, 1, 'the connection must return to the pool once after the cursor close completes')
 	assert.equal(commits, 1, 'the DML path must commit exactly once after reading the result set')
 	assert.equal(commitAfterRead, true, 'commit must run only after the empty page signals the end of the rows')
 	assert.equal(executeOpts?.autoCommit, false, 'the DML path must execute with autoCommit OFF')
@@ -393,14 +423,20 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		// never restored while a still-running COMMIT holds the fake client. Bounded so a
 		// stuck COMMIT fails the test instead of hanging it. A cleanup failure must not
 		// mask the body's own failure: when both fail, aggregate them like withScratchDrop.
+		let cleanupFailed = false
 		let cleanupErr: unknown = null
 		try {
 			releaseCommit()
 			await withWatchdog(run, 2_000, 'the transaction did not finish after the COMMIT barrier was opened')
 		} catch (err) {
+			// `run` may reject with null/undefined, so a separate flag (not cleanupErr != null)
+			// tells apart a successful cleanup from one that failed with a nullish value -
+			// otherwise a nullish rejection is silently dropped and a concurrent body failure
+			// would hide it from the AggregateError.
+			cleanupFailed = true
 			cleanupErr = err
 		}
-		if (cleanupErr != null) {
+		if (cleanupFailed) {
 			if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and transaction cleanup both failed')
 			throw cleanupErr
 		}
@@ -456,9 +492,9 @@ test('meta: an unknown kind named after a prototype member still answers through
 	}
 })
 
-// --- 15. describeTable restricts the head query to tables/views ----------------------------
+// --- 15. describeTable restricts the head query to tables/views/external tables ------------
 
-test('meta: describeTable only accepts tables/views in its head query', async () => {
+test('meta: describeTable only accepts tables/views/external tables in its head query', async () => {
 	const pg = captureDb(() => [])
 	const r = await pgCatalog.describeTable(pg.db, { schema: null, table: 't' })
 	assert.equal(r.ok, false)
@@ -469,7 +505,7 @@ test('meta: describeTable only accepts tables/views in its head query', async ()
 	const r2 = await mssqlCatalog.describeTable(ms.db, { schema: null, table: 't' })
 	assert.equal(r2.ok, false)
 	if (!r2.ok) assert.equal(r2.error.code, 'NO_SUCH_TABLE')
-	assert.ok(ms.statements.some((s) => /o\.type IN \('U','V'\)/.test(s)))
+	assert.ok(ms.statements.some((s) => /o\.type IN \('U','V','ET'\)/.test(s)))
 })
 
 // --- 16. mssql listTriggers joins sys.objects ---------------------------------------------
@@ -554,9 +590,11 @@ test('meta: fb listIndexes resolves the table name by exact match before the UPP
 
 test('meta: fb listIndexes binds the case-insensitive resolution result, not the requested name', async () => {
 	// The exact-match query misses ([]), the UPPER() fallback returns a different-case name,
-	// and the index query must bind THAT name. A listIndexes that ignored the resolver and
-	// bound the requested 'foo' straight into the index query would pass the exact-match
-	// test above but fail here, since the mock returns nothing for a raw 'foo' index row.
+	// and the index query must bind THAT name. The mock keys only on the SQL text and returns
+	// an index row regardless of the bound value, so a listIndexes that ignored the resolver
+	// and bound the requested 'foo' straight into the index query would still produce a row
+	// here; the regression is caught by the explicit assertion on the bound parameter value
+	// below, not by the mock's behaviour.
 	const fb = captureDb((statement) => {
 		if (statement.includes('WHERE r.RDB$RELATION_NAME = :table')) return [] // exact match misses
 		if (statement.includes('UPPER(r.RDB$RELATION_NAME)')) return [{ relation_name: 'FOO' }] // CI fallback returns the stored case

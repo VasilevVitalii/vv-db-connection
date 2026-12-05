@@ -1121,22 +1121,35 @@ test('execTxDynamic clears the watchdog when the signal aborts mid-exec', async 
 		}
 	}, undefined, controller.signal)
 
-	await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
-	controller.abort(new Error('cancel'))
+	let caught: unknown
+	try {
+		await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
+		controller.abort(new Error('cancel'))
 
-	const r = await bounded(p, 'the abort to settle the exec')
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'aborted')
-	assert.equal(destroyed, 1, 'abort must tear the socket down')
-	await bounded(callbackDoneP, 'the callback to finish after the abort')
+		const r = await bounded(p, 'the abort to settle the exec')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'aborted')
+		assert.equal(destroyed, 1, 'abort must tear the socket down')
+		await bounded(callbackDoneP, 'the callback to finish after the abort')
 
-	// Emit the late 'error' explicitly AFTER the abort already settled — the late
-	// armWatchdog must not re-arm once the exec has settled, so no watchdog may outlive it.
-	savedReq.emit('error', new Error('boom'))
-	assert.equal(armed.length, 0, 'no active watchdog timer may outlive the exec after the late error')
-
-	setT.mock.restore()
-	clearT.mock.restore()
+		// Emit the late 'error' explicitly AFTER the abort already settled — the late
+		// armWatchdog must not re-arm once the exec has settled, so no watchdog may outlive it.
+		savedReq.emit('error', new Error('boom'))
+		assert.equal(armed.length, 0, 'no active watchdog timer may outlive the exec after the late error')
+	} catch (err) {
+		caught = err
+	} finally {
+		// Abort on every path (an assertion above may have thrown before the abort): the
+		// exec and its callback must settle before the mocks are restored, or a still-running
+		// callback would keep arming watchdogs through the mocked timers. A cleanup wait
+		// failure is secondary to the assertion error, so both are swallowed here.
+		controller.abort(new Error('cancel'))
+		await bounded(p, 'the abort to settle the exec').catch(() => {})
+		await bounded(callbackDoneP, 'the callback to finish after the abort').catch(() => {})
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (caught !== undefined) throw caught
 })
 
 // review18 2.1: the watchdog was armed only on liveness events, so a statement silent
@@ -1179,9 +1192,10 @@ test('execTxDynamic cuts a statement silent from the start (watchdog armed at se
 
 	let caught: unknown
 	try {
-		for (let i = 0; i < 100 && armed.length < 1; i++) {
-			await new Promise((resolve) => setImmediate(resolve))
-		}
+		// waitFor() bounds the wait with an independent wall-clock deadline: the counted
+		// loop before could give up early under a loaded event loop (before the timer was
+		// registered) and, on a regression, never waited with a diagnosable deadline.
+		await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
 		assert.equal(armed.length, 1, 'the watchdog must be armed at statement send, not only after the first event')
 		const active = armed[0]
 		armed.splice(0, 1) // a fired watchdog is no longer active

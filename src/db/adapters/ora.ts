@@ -180,6 +180,18 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 	const ident = /^[A-Za-z_][A-Za-z0-9_$#]*/
 	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
 	const stop = (): { quoted: string[]; unquoted: string[] } => ({ quoted, unquoted })
+	// Index of the closing quote of a quoted identifier opened at `from`. A doubled ""
+	// inside the identifier is an escaped quote, not the end - skipping it keeps
+	// OLD AS "A""B" as ONE name instead of splitting it into 'A' + an unterminated ""B".
+	const quotedEnd = (s: string, from: number): number => {
+		for (let j = from; j < s.length; j++) {
+			if (s[j] === '"') {
+				if (s[j + 1] === '"') { j++; continue }
+				return j
+			}
+		}
+		return -1
+	}
 	let i = 0
 	// Find the REFERENCING keyword, scanning token by token: an unanchored
 	// /\bREFERENCING\b/ would match inside a quoted identifier that merely contains the
@@ -188,7 +200,7 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 	let found = false
 	while (i < header.length) {
 		if (header[i] === '"') {
-			const end = header.indexOf('"', i + 1)
+			const end = quotedEnd(header, i + 1)
 			i = end < 0 ? header.length : end + 1
 			continue
 		}
@@ -204,7 +216,7 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 		while (i < header.length && /\s/.test(header.charAt(i))) i++
 		if (i >= header.length) return stop()
 		if (header[i] === '"') {
-			const end = header.indexOf('"', i + 1)
+			const end = quotedEnd(header, i + 1)
 			i = end < 0 ? header.length : end + 1
 			continue
 		}
@@ -227,7 +239,7 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 			while (j < header.length && /\s/.test(header.charAt(j))) j++
 		}
 		if (header[j] === '"') {
-			const end = header.indexOf('"', j + 1)
+			const end = quotedEnd(header, j + 1)
 			if (end < 0) return stop()
 			quoted.push(header.slice(j + 1, end))
 			i = end + 1

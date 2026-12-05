@@ -69,8 +69,8 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 // listed first so a delimiter like [ never falls through to the generic branch, and the
 // generic delimiter is a named group (?<q>.) so its backreference \k<q> cannot be knocked
 // loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA / SQL_ATOM_FB).
-const Q_QUOTE_ORA = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/
-export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE_ORA.source}|${SQL_ATOM.source}`)
+const Q_QUOTE_ORA = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/u
+export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE_ORA.source}|${SQL_ATOM.source}`, 'u')
 // Firebird shares the alternative-quoting syntax with Oracle but has NO n/N prefix, and
 // its unquoted identifiers may carry Unicode letters — so the atom must match the
 // maskBlockComments qQuotes pass (q/Q only, Unicode-aware boundary via isIdentifierChar)
@@ -78,6 +78,11 @@ export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE_ORA.source}|${SQL_ATOM.source}
 // literal starts (and whether a /* inside it is text) for inputs like nq'…' or éq'…'.
 const Q_QUOTE_FB = /(?<![\p{L}\p{M}\p{N}_$])[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/u
 export const SQL_ATOM_FB = new RegExp(`${Q_QUOTE_FB.source}|${SQL_ATOM.source}`, 'u')
+// Sticky copy of Q_QUOTE_FB for the masking pass: `u` is preserved and the match is
+// anchored at lastIndex, so both passes share the same atom AND the same lookbehind
+// boundary - rebuilding it from source would drop `u`, and a separate isIdentifierChar()
+// gate disagrees with the atom for non-ASCII symbols.
+const Q_QUOTE_FB_STICKY = new RegExp(Q_QUOTE_FB.source, 'uy')
 
 // pg identifiers (and dollar-quote tags) may contain ANY non-ASCII code point - the server's
 // scanner classes treat every byte >= 0x80 as an identifier character, so JS `\w` (ASCII-only)
@@ -236,12 +241,15 @@ export function maskBlockComments(
 			}
 			continue
 		}
-		if (opts.qQuotes && (c === 'q' || c === 'Q') && sql[i + 1] === "'" && !isIdentifierChar(sql, i)) {
+		if (opts.qQuotes && (c === 'q' || c === 'Q') && sql[i + 1] === "'") {
 			// Firebird q'...' alternative quoting: the closer is a matching bracket (q'[x]')
 			// or a repeated single-byte delimiter (q'XxX'), so an apostrophe inside it does
-			// not end the literal and a /* inside it is plain text. Reuse Q_QUOTE_FB to find
-			// the exact end instead of a hand-rolled scan that could drift from the atom.
-			const m = new RegExp(`^${Q_QUOTE_FB.source}`).exec(sql.slice(i))
+			// not end the literal and a /* inside it is plain text. Reuse the SAME Q_QUOTE_FB
+			// atom (sticky, `u` kept) so this pass and the substitution pass share one boundary:
+			// the old `new RegExp('^'+source)` dropped `u`, and the `!isIdentifierChar` gate
+			// disagreed with the atom's lookbehind for non-ASCII symbols.
+			Q_QUOTE_FB_STICKY.lastIndex = i
+			const m = Q_QUOTE_FB_STICKY.exec(sql)
 			if (m) {
 				out += m[0]
 				i += m[0].length

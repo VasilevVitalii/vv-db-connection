@@ -169,7 +169,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
-				 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V')`,
+				 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V','ET')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),

@@ -370,7 +370,7 @@ test('close() does not reject when a concurrent adapter load fails', async () =>
 		return loadGate
 	}
 	const execP = db.exec('SELECT 1', []) // starts the load, pending on loadGate
-	await factoryCalledP // the factory has run; the load is now in flight
+	await settleWithin(factoryCalledP, 'the adapter factory to run') // the factory has run; the load is now in flight
 	const closeP = db.close() // must not reject; it waits on the in-flight load
 	// While the barrier is still closed close() must remain pending - a broken close() that
 	// returned immediately (ignoring the unfinished load) would settle here.
@@ -623,17 +623,23 @@ test('an aborted query marks the connection suspect (next query pings)', async (
 
 	const ac = new AbortController()
 	const p = db.exec('SELECT 1', [], { signal: ac.signal })
-	await sent // the query is actually out on the (stuck) connection before we cancel
-	ac.abort()
-	const r1 = await p
-	assert.equal(r1.ok, false)
-	assert.equal(r1.error?.kind, 'aborted')
+	try {
+		await settleWithin(sent, 'the query to reach the (stuck) adapter before cancel')
+		ac.abort()
+		const r1 = await settleWithin(p, 'the aborted call to settle')
+		assert.equal(r1.ok, false)
+		assert.equal(r1.error?.kind, 'aborted')
+	} finally {
+		// Open the adapter's gate even if the abort regressed and p never settled: the stuck
+		// adapter call must be released so its slot is freed for the next query below. A
+		// cleanup error must not mask the real assertion failure above.
+		releaseQuery()
+	}
 
 	// The adapter call now settles (its teardown finishes): only then is the reserved slot
 	// released, and the next query pings on the still-suspect connection. The release only
 	// resolves the adapter's gate; give the settle (and its run.then decrement) a turn before
 	// the next query, which would otherwise start while the slot is still held.
-	releaseQuery()
 	await new Promise((resolve) => setTimeout(resolve, 0))
 	await db.exec('SELECT 2', [])
 	assert.deepEqual(calls, ['SELECT 1', 'SELECT 1 AS p', 'SELECT 2'], 'an abort must leave the connection suspect, so the next query pings')
@@ -664,7 +670,7 @@ test('a ping ends on its finish even if the teardown hangs', async (t) => {
 	now = 31_000 // idle past the 30s threshold: a ping fires
 	// The mocked clock never advances, so the deadline timer can never fire: exec resolving
 	// is itself the proof that the finish (not the deadline) released the waiter.
-	const r = await db.exec('SELECT 2', [])
+	const r = await settleWithinReal(db.exec('SELECT 2', []), 'the ping finish to release the waiter')
 	assert.equal(r.ok, true, 'the ping finish releases the waiter despite the hanging teardown')
 	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the ping finish releases the waiter immediately, before the deadline timer fires')
 })
@@ -882,9 +888,9 @@ test('an abort while the adapter is still loading ends the call as aborted', asy
 	}
 	const controller = new AbortController()
 	const p = db.exec('SELECT 1', [], { signal: controller.signal })
-	await loadStarted
+	await settleWithin(loadStarted, 'the adapter load to start')
 	controller.abort()
-	const r = await p
+	const r = await settleWithin(p, 'the aborted call to settle while the load is still pending')
 	assert.equal(r.ok, false)
 	assert.equal(r.error?.kind, 'aborted')
 })
@@ -974,11 +980,16 @@ test('a cancel while waiting on the ping ends the call as aborted (no query)', a
 	// caller must not cancel the shared liveness check for the second, and the aborted call
 	// must not send its SQL late once the barrier opens.
 	const pB = db.exec('SELECT 3', [])
-	ac.abort()
 	let rB: TResult<TDbRes[], TDbError> | undefined
 	try {
+		// Confirm the shared ping is actually in flight and both callers have joined its wait
+		// (a setImmediate turn lets the second caller reach the shared ping) BEFORE aborting:
+		// an abort fired earlier could land while the first caller is still loading the adapter
+		// and never exercise the cancel-while-waiting-on-the-ping path.
 		await settleWithin(started, 'the ping to be in flight')
-		const rA = await pA
+		await new Promise((resolve) => setImmediate(resolve))
+		ac.abort()
+		const rA = await settleWithin(pA, 'the aborted caller to settle')
 		assert.equal(rA.ok, false)
 		assert.equal(rA.error?.kind, 'aborted')
 		// While the barrier is still closed: the probe runs on its OWN controller, so the first

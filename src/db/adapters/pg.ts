@@ -113,9 +113,10 @@ function txControlStatement(sql: string): string | undefined {
 		const stmt = rawStmt.replace(/^\s+/, '')
 		const m2 = TX_CONTROL_KEYWORD.exec(stmt)
 		if (m2 === null) continue
-		// ROLLBACK TO SAVEPOINT keeps the transaction open - not a control statement.
-		if (/^ROLLBACK\s+TO\b/i.test(stmt)) continue
-		return m2[1]!.toUpperCase()
+		// ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] keeps the transaction open -
+		// not a control statement; only a bare ROLLBACK (full rollback) is.
+		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(stmt)) continue
+		return m2[0].toUpperCase()
 	}
 	return undefined
 }

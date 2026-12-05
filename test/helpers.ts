@@ -5,6 +5,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/index'
 import type { TConnectionParam } from '../src/db/connection'
+import type { TExecOptions } from '../src/db/types'
 
 export type TProvider = 'mssql' | 'pg' | 'ora' | 'fb'
 
@@ -109,6 +110,33 @@ function scratchName(base: string): string {
 }
 export { scratchName }
 
+// Integration operations and the pool close() are awaited with no independent bound:
+// if a driver or adapter stops completing a query, a DROP or a close(), the run would
+// hang instead of failing with a diagnostic message. Every such await is therefore
+// bounded twice - the facade's own deadline (firstDataTimeoutMs/idleTimeoutMs for
+// queries, timeoutMs for transactions) yields a structured timeout error, and the
+// watchdog below is a backstop for a driver that ignores the deadline and never settles
+// its teardown. Both sit well under the suite's --test-timeout so the diagnostic fires
+// before node:test's uninformative timeout.
+const IO_DEADLINE_MS = 10_000
+const IO_WATCHDOG_MS = 13_000
+const execDeadlineOpts: TExecOptions = { firstDataTimeoutMs: IO_DEADLINE_MS, idleTimeoutMs: IO_DEADLINE_MS }
+
+// Races a promise against a timer so an operation that never settles fails the test with
+// a clear message. The timer is cleared on every path, so a passing run leaves no stray
+// timer on the event loop.
+async function withDeadline<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([
+			p,
+			new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms) }),
+		])
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
+}
+
 // Runs a test body that created a scratch table and drops it afterwards, without letting
 // a cleanup failure mask the body's own failure: when both fail, node:test would otherwise
 // report only the finally-thrown cleanup error. AggregateError preserves both.
@@ -126,7 +154,11 @@ export async function withScratchDrop<T>(db: DbConnection, drop: string, body: (
 	} finally {
 		let cleanupErr: unknown = null
 		try {
-			const res = await db.exec(drop, [])
+			const res = await withDeadline(
+				db.exec(drop, [], execDeadlineOpts),
+				IO_WATCHDOG_MS,
+				'cleanup DROP did not settle in time',
+			)
 			if (!res.ok) cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
 		} catch (err) {
 			// err.message may be a throwing getter and String(err) may throw too; keep the
@@ -152,8 +184,10 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 
 	const db = new DbConnection(conn)
 	// Release the pool after the suite: an idle oracledb pool keeps a ref'd handle
-	// alive, so without this the test process never exits cleanly.
-	after(async () => { await db.close() })
+	// alive, so without this the test process never exits cleanly. The close() has no
+	// deadline knob, so it is bounded independently - a driver that never closes would
+	// otherwise hang the whole run instead of failing it.
+	after(async () => { await withDeadline(db.close(), IO_WATCHDOG_MS, `${name} pool close did not settle in time`) })
 
 	// Each test owns its own scratch table: a stale leftover from one test's failed DROP must
 	// not make the next test's CREATE collide. The DML factory receives the fresh name directly,
@@ -166,12 +200,12 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	}
 
 	test(`${name} ping`, { skip }, async () => {
-		const r = await db.ping()
+		const r = await withDeadline(db.ping(execDeadlineOpts), IO_WATCHDOG_MS, `${name} ping did not settle in time`)
 		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	})
 
 	test(`${name} version`, { skip }, async () => {
-		const r = await db.version()
+		const r = await withDeadline(db.version(execDeadlineOpts), IO_WATCHDOG_MS, `${name} version did not settle in time`)
 		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 		if (r.ok) assert.ok(r.result.length > 0, 'empty version string')
 	})
@@ -183,7 +217,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	})
 
 	test(`${name} exec with param`, { skip }, async () => {
-		const r = await db.exec(selectOne, [{ name: 'v', value: 'hello' }])
+		const r = await withDeadline(db.exec(selectOne, [{ name: 'v', value: 'hello' }], execDeadlineOpts), IO_WATCHDOG_MS, `${name} exec did not settle in time`)
 		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 		if (!r.ok) return
 		assert.equal(r.result.length, 1, 'selectOne returns exactly one result set')
@@ -197,12 +231,16 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 		let schemaLen = -1
 		let rows = 0
 		let row: Record<string, unknown> | null = null
-		await db.execStream(selectOne, [{ name: 'v', value: 'hello' }], (ev) => {
-			if (ev.kind === 'schema') { kinds.push('schema'); schemaLen = ev.schema.length }
-			else if (ev.kind === 'row') { kinds.push('row'); rows++; row = ev.row }
-			else if (ev.kind === 'rowsAffected') { kinds.push('rowsAffected') }
-			else if (ev.kind === 'finish') { kinds.push('finish'); if (ev.error) kinds.push(`finish(${ev.error.message})`) }
-		})
+		await withDeadline(
+			db.execStream(selectOne, [{ name: 'v', value: 'hello' }], (ev) => {
+				if (ev.kind === 'schema') { kinds.push('schema'); schemaLen = ev.schema.length }
+				else if (ev.kind === 'row') { kinds.push('row'); rows++; row = ev.row }
+				else if (ev.kind === 'rowsAffected') { kinds.push('rowsAffected') }
+				else if (ev.kind === 'finish') { kinds.push('finish'); if (ev.error) kinds.push(`finish(${ev.error.message})`) }
+			}, execDeadlineOpts),
+			IO_WATCHDOG_MS,
+			`${name} execStream did not settle in time`,
+		)
 		assert.deepEqual(kinds, ['schema', 'row', 'finish'])
 		assert.equal(schemaLen, 1)
 		assert.equal(rows, 1)
@@ -215,16 +253,16 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// and verify the row count with a SEPARATE query after the transaction settles.
 	test(`${name} execTxDynamic commit persists the row`, { skip }, async () => {
 		const { table, create, insert, drop } = newTable()
-		const created = await db.exec(create, [])
+		const created = await withDeadline(db.exec(create, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
 		await withScratchDrop(db, drop, async () => {
-			const r = await db.execTxDynamic(async (exec) => {
+			const r = await withDeadline(db.execTxDynamic(async (exec) => {
 				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1)
-			})
+			}, { timeoutMs: IO_DEADLINE_MS }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 			assert.equal(r.ok, true, r.ok ? '' : r.error.message)
-			const sel = await db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
+			const sel = await withDeadline(db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} COUNT did not settle in time`)
 			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 			if (sel.ok) assert.equal(Number(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0]), 1, 'the committed INSERT must persist')
 		})
@@ -232,14 +270,14 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 
 	test(`${name} execTxDynamic rollback on throw discards the row`, { skip }, async () => {
 		const { table, create, insert, drop } = newTable()
-		const created = await db.exec(create, [])
+		const created = await withDeadline(db.exec(create, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
 		await withScratchDrop(db, drop, async () => {
-			const r = await db.execTxDynamic(async (exec) => {
+			const r = await withDeadline(db.execTxDynamic(async (exec) => {
 				await exec(insert, [])
 				throw new Error('boom')
-			})
+			}, { timeoutMs: IO_DEADLINE_MS }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 			assert.equal(r.ok, false)
 			if (!r.ok) {
 				assert.match(r.error.message, /boom/)
@@ -247,7 +285,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 				// database failure — tell it apart via kind 'user' so retry logic doesn't loop.
 				assert.equal(r.error.kind, 'user')
 			}
-			const sel = await db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
+			const sel = await withDeadline(db.exec(`SELECT COUNT(*) AS n FROM ${table}`, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} COUNT did not settle in time`)
 			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 			if (sel.ok) assert.equal(Number(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0]), 0, 'the rolled-back INSERT must not persist')
 		})
@@ -256,9 +294,9 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// review2 §2: a statement that fails inside the transaction is a 'query' error even
 	// though it bubbles through the user's callback (which does not catch it).
 	test(`${name} execTxDynamic query error is kind query`, { skip }, async () => {
-		const r = await db.execTxDynamic(async (exec) => {
+		const r = await withDeadline(db.execTxDynamic(async (exec) => {
 			await exec('SELECT * FROM', [])
-		})
+		}, { timeoutMs: IO_DEADLINE_MS }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'query')
 	})
@@ -267,7 +305,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// "param not found" - mssql and ora used to send the undeclared variable to the
 	// server instead and answer with a DB error that does not name the missing param.
 	test(`${name} exec missing param fails fast`, { skip }, async () => {
-		const r = await db.exec(selectOne, [])
+		const r = await withDeadline(db.exec(selectOne, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} exec did not settle in time`)
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.match(r.error.message, /param not found/)
 	})
@@ -280,16 +318,16 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			const kinds: string[] = []
 			let count = -1
 			let schemaLen = -1
-			await db.execStream(sql, [], (ev) => {
+			await withDeadline(db.execStream(sql, [], (ev) => {
 				if (ev.kind === 'schema') { kinds.push('schema'); schemaLen = ev.schema.length }
 				else if (ev.kind === 'row') kinds.push('row')
 				else if (ev.kind === 'rowsAffected') { kinds.push('rowsAffected'); count = ev.count }
 				else if (ev.kind === 'finish') { kinds.push('finish'); if (ev.error) kinds.push(`finish(${ev.error.message})`) }
-			})
+			}, execDeadlineOpts), IO_WATCHDOG_MS, `${name} DML did not settle in time`)
 			return { kinds, count, schemaLen }
 		}
 
-		const created = await db.exec(create, [])
+		const created = await withDeadline(db.exec(create, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
 		await withScratchDrop(db, drop, async () => {
@@ -308,7 +346,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			assert.equal(dl.count, 1)
 			assert.equal(dl.schemaLen, 0, 'DML must stream an empty schema')
 
-			const reIns = await db.exec(insert, [])
+			const reIns = await withDeadline(db.exec(insert, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} re-INSERT did not settle in time`)
 			assert.equal(reIns.ok, true, reIns.ok ? '' : reIns.error.message)
 			if (reIns.ok) assert.equal(reIns.result[0]?.rowsAffected, 1)
 		})
@@ -320,21 +358,26 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// leaves it unset (its row count is not a "rows affected" count).
 	test(`${name} execTxDynamic reports rowsAffected for DML and returns the value`, { skip }, async () => {
 		const { table, create, insert, update, del, drop } = newTable()
-		const created = await db.exec(create, [])
+		const created = await withDeadline(db.exec(create, [], execDeadlineOpts), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
 		await withScratchDrop(db, drop, async () => {
-			const r = await db.execTxDynamic<number>(async (exec) => {
+			const r = await withDeadline(db.execTxDynamic<number>(async (exec) => {
 				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1, 'tx INSERT must report rowsAffected')
 				const upd = await exec(update, [])
 				assert.equal(upd.rowsAffected, 1, 'tx UPDATE must report rowsAffected')
 				const sel = await exec(selectOne, [{ name: 'v', value: 'x' }])
 				assert.equal(sel.rowsAffected, undefined, 'tx SELECT must not report rowsAffected')
+				// reviewN #24: rowsAffected is not enough - the tx SELECT must actually return
+				// the bound value. Exactly one row carrying exactly one column 'x' (read by
+				// value, not column name, since the name's case differs per dialect).
+				assert.equal(sel.rows.length, 1, 'tx SELECT must return exactly one row')
+				assert.deepEqual(Object.values(sel.rows[0]), ['x'], 'tx SELECT must return the bound value as its single column')
 				const dl = await exec(del, [])
 				assert.equal(dl.rowsAffected, 1, 'tx DELETE must report rowsAffected')
 				return 42
-			})
+			}, { timeoutMs: IO_DEADLINE_MS }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 			assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 			if (r.ok) assert.equal(r.result, 42, 'tx value must come back as result')
 		})

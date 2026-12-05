@@ -26,29 +26,51 @@ export function onAbort(signal: AbortSignal, handler: () => void): () => void {
 // come before the generic `code`, with `sqlState` as the last fallback - this keeps a
 // driver's real error identifier instead of the boilerplate wrapper around it.
 export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
+	const e = err as { message?: unknown; code?: unknown; number?: unknown; sqlState?: unknown; gdscode?: unknown; stack?: unknown } | null | undefined
+	// Read each field in its own guarded step: a hostile getter or a throwing
+	// String()/toString() on one field must not discard fields already read. Each
+	// property is read exactly once (a `message` getter answering a string on the type
+	// check and a number on the second read would otherwise build a TDbError that
+	// isDbError() rejects).
+	let message: string
 	try {
-		const e = err as { message?: unknown; code?: unknown; number?: unknown; sqlState?: unknown; gdscode?: unknown; stack?: unknown } | null | undefined
-		// Read each property exactly once: a hostile (or unstable) getter must not run
-		// twice — a `message` getter answering a string on the type check and a number on
-		// the second read would otherwise build a TDbError that isDbError() rejects.
-		const message = e?.message
-		const code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
-		const stack = err instanceof Error ? err.stack : e?.stack
-		return {
-			message: typeof message === 'string' ? message : String(err),
-			kind,
-			// The driver's real identifier wins; with no code AND no string stack (a driver
-			// that threw a bare string/object) emit a synthetic code so isDbError still
-			// recognizes the result instead of re-labelling a query error as 'user'.
-			...(code != null ? { code: String(code) } : (typeof stack === 'string' ? {} : { code: 'UNKNOWN' })),
-			...(typeof stack === 'string' ? { stack } : {}),
-		}
+		const m = e?.message
+		message = typeof m === 'string' ? m : String(err)
 	} catch {
-		// Normalising a hostile reason (a Proxy whose getters throw, an object whose
-		// toString() throws) must itself never throw: toDbError runs inside driver abort
-		// handlers and .then() rejection paths, where a throw would escape as an
-		// unhandled rejection instead of the TResult the caller expects.
-		return { message: 'unknown error', kind, code: 'UNKNOWN' }
+		message = 'unknown error'
+	}
+	let code: unknown
+	try {
+		// mssql's `number` (1205, 2627) is the real SQL Server number while its `code` is
+		// only the driver class; Firebird's `gdscode` is its own code; pg's `code` is the
+		// SQLSTATE; Oracle's `code` is 'ORA-xxxxx' / 'NJS-xxxx'. `number`/`gdscode` therefore
+		// come before the generic `code`, with `sqlState` as the last fallback.
+		code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
+	} catch {
+		code = undefined
+	}
+	let stack: string | undefined
+	try {
+		stack = err instanceof Error ? err.stack : (typeof e?.stack === 'string' ? e.stack : undefined)
+	} catch {
+		stack = undefined
+	}
+	let codeStr: string | undefined
+	if (code != null) {
+		try {
+			codeStr = String(code)
+		} catch {
+			codeStr = undefined
+		}
+	}
+	return {
+		message,
+		kind,
+		// The driver's real identifier wins; with no code AND no string stack (a driver
+		// that threw a bare string/object) emit a synthetic code so isDbError still
+		// recognizes the result instead of re-labelling a query error as 'user'.
+		...(codeStr != null ? { code: codeStr } : (stack != null ? {} : { code: 'UNKNOWN' })),
+		...(stack != null ? { stack } : {}),
 	}
 }
 
@@ -139,20 +161,12 @@ export function withTxTimeout<T>(
 	const controller = new AbortController()
 	const hasDeadline = timeoutMs !== undefined && timeoutMs !== 0
 
-	// Neither a deadline nor an external signal: run the body directly, but keep the
-	// rejection symmetric with the deadline path. A rejecting body is an adapter bug
-	// (the body contract is to resolve TResult), so report it as 'tx' - never a 'query'
-	// the caller might retry, and never a bare rejection.
-	if (!hasDeadline && !external) {
-		// body is called inside .then() so a synchronous throw from a non-async body
-		// becomes a rejection handled below, instead of escaping withTxTimeout.
-		return Promise.resolve()
-			.then(() => body(controller.signal, () => {}, () => {}))
-			.then(
-				(r) => r,
-				(err) => ({ ok: false, error: toDbError(err, 'tx') }),
-			)
-	}
+	// Neither a deadline nor an external signal: the body still runs through the same
+	// settle machinery below (a rejecting body is an adapter bug - the body contract is
+	// to resolve TResult - and must report 'tx', never a 'query' the caller might retry).
+	// commitConfirmed() keeps working here so a server-acknowledged COMMIT still settles
+	// the call before post-commit cleanup, instead of pinning the result to the body's
+	// promise (a hang in close()/pool release is not a hanging COMMIT).
 
 	// An already-aborted external signal settles the race at once without running the
 	// body - its abort event has already fired and will not fire again.
@@ -222,17 +236,20 @@ export function withTxTimeout<T>(
 		const onExternalAbort = (): void => {
 			// The commit was already acknowledged: the transaction is committed and the body
 			// is delivering success; an abort cannot undo it, so it is ignored.
-			if (commitSucceeded) return
+			if (commitSucceeded || settled) return
 			// Keep kind 'aborted' for compatibility, but tell the two phases apart: before
 			// the COMMIT the transaction is guaranteed not to have committed ('ABORTED'),
 			// after it the server may already have applied it ('COMMIT_ABORTED'), so a
-			// retry must be idempotent. Settle FIRST so commitPhase is read and fixed before
-			// abort() synchronously notifies subscribers - a subscriber (or the body resumed
-			// by the resolve) calling commitConfirmed() must not flip the phase afterwards and
-			// downgrade a COMMIT_ABORTED into a plain ABORTED.
-			settle({
+			// retry must be idempotent. Freeze the winner (settled) and the commitPhase
+			// snapshot BEFORE reading external.reason: reason.message / toString() may be a
+			// user getter that synchronously calls commitConfirmed(), which must not flip a
+			// COMMIT_ABORTED into success (or downgrade it to a plain ABORTED).
+			const wasCommitPhase = commitPhase
+			settled = true
+			cleanup()
+			resolve({
 				ok: false,
-				error: commitPhase ? commitAbortedError(external!.reason) : abortedError(external!.reason),
+				error: wasCommitPhase ? commitAbortedError(external!.reason) : abortedError(external!.reason),
 			})
 			controller.abort(external!.reason)
 		}

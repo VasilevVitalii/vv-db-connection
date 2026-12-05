@@ -306,7 +306,7 @@ test('mssql: a mixed SELECT; UPDATE batch keeps the DML result', async () => {
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('SELECT v FROM t; UPDATE b SET x = 2', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT v FROM t; UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the mixed SELECT; UPDATE done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [3])
 })
@@ -333,7 +333,7 @@ test('mssql: a NOCOUNT-suppressed SELECT does not eat the following DML count', 
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e))
+	await within(adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the NOCOUNT-suppressed SELECT done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [3])
 })
@@ -365,7 +365,7 @@ test('mssql: a NOCOUNT SELECT whose row count equals the following DML resolves 
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e))
+	await within(adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the equal-count NOCOUNT done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [], 'the colliding count resolves to the SELECT, not a DML result')
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'])
@@ -391,7 +391,7 @@ test('mssql: a lone SELECT emits no DML result', async () => {
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('SELECT v FROM t', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT v FROM t', [], (e) => events.push(e)), 5_000, 'execStream to settle after the lone SELECT done')
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'])
 })
 
@@ -419,7 +419,7 @@ test('mssql: UPDATE; SELECT with equal counts keeps both results in order', asyn
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('UPDATE b SET x = 2; SELECT v FROM t', [], (e) => events.push(e))
+	await within(adapter.execStream('UPDATE b SET x = 2; SELECT v FROM t', [], (e) => events.push(e)), 5_000, 'execStream to settle after the UPDATE; SELECT done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [2])
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'rowsAffected', 'schema', 'row', 'row', 'finish'])
@@ -449,7 +449,7 @@ test('mssql: SELECT; UPDATE; SELECT keeps the DML result in statement order', as
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('SELECT v FROM t; UPDATE b SET x = 2; SELECT v FROM t', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT v FROM t; UPDATE b SET x = 2; SELECT v FROM t', [], (e) => events.push(e)), 5_000, 'execStream to settle after the SELECT; UPDATE; SELECT done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [2])
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'schema', 'rowsAffected', 'schema', 'row', 'finish'])
@@ -462,7 +462,7 @@ test('mssql: param not found fails before connecting', async () => {
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
 	const events: { kind: string; error?: { message?: string } }[] = []
-	await adapter.execStream('SELECT :missing AS x', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT :missing AS x', [], (e) => events.push(e)), 5_000, 'execStream to settle after the missing-param finish')
 	assert.equal(connected, 0)
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
@@ -476,7 +476,7 @@ test('mssql: an unknown param type fails before connecting (streaming)', async (
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
 	const events: { kind: string; error?: { message?: string } }[] = []
-	await adapter.execStream('SELECT :v AS v', [{ name: 'v', value: 1, type: 'NoSuchType' }], (e) => events.push(e))
+	await within(adapter.execStream('SELECT :v AS v', [{ name: 'v', value: 1, type: 'NoSuchType' }], (e) => events.push(e)), 5_000, 'execStream to settle after the unknown-type finish')
 	assert.equal(connected, 0, 'connect must not be attempted for an unknown type')
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
@@ -493,7 +493,7 @@ test('mssql: a :name inside a nested block comment is not a placeholder', async 
 	// :ghost sits between the inner comment's close and the outer comment's close, so only
 	// a nesting-aware scanner skips it; a flat scanner would stop at the first */ and read
 	// :ghost as a real param. Only :x is a real param.
-	await adapter.execStream('SELECT :x AS a /* outer /* inner */ :ghost */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e))
+	await within(adapter.execStream('SELECT :x AS a /* outer /* inner */ :ghost */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the nested-comment finish')
 	assert.equal(connected, 1) // reached connect -> buildMssqlQuery did not reject :ghost
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
@@ -505,7 +505,7 @@ test('mssql: an out param fails before connecting', async () => {
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
 	const events: { kind: string; error?: { message?: string } }[] = []
-	await adapter.execStream('SELECT 1 AS x', [{ name: 'x', value: 1, type: 'Int', direction: 'out' }], (e) => events.push(e))
+	await within(adapter.execStream('SELECT 1 AS x', [{ name: 'x', value: 1, type: 'Int', direction: 'out' }], (e) => events.push(e)), 5_000, 'execStream to settle after the out-param finish')
 	assert.equal(connected, 0)
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
@@ -523,7 +523,7 @@ test('mssql: execStream with an already-aborted signal emits one aborted finish 
 	const controller = new AbortController()
 	controller.abort(new Error('cancelled'))
 	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
-	await adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e), controller.signal)
+	await within(adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e), controller.signal), 5_000, 'execStream to settle after the pre-aborted finish')
 	assert.equal(connected, 0, 'an already-aborted call must not even start connecting')
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')

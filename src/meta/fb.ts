@@ -76,7 +76,14 @@ const cplen = (s: string): number => [...s].length
 // имя в нижнем регистре в каталоге означает quoted identifier, чей регистр надо
 // сохранить кавычками (иначе оно сложилось бы в верхний регистр и потеряло смысл).
 const PLAIN_IDENT = /^[A-Z][A-Z0-9_$]*$/
-const qident = (id: string): string => (PLAIN_IDENT.test(id) ? id : `"${id.replace(/"/g, '""')}"`)
+// Firebird reserved words: an ordinary-looking name like SELECT satisfies PLAIN_IDENT but
+// cannot be used as an identifier in SQL without quotes. Quote a reserved word so a
+// routine/package named SELECT survives a round-trip instead of being returned as a bare
+// keyword the consumer cannot reference.
+const FB_RESERVED = new Set(
+	('ADD ADMIN ALL ALTER AND ANY AS ASC AT AUTO AVG BEGIN BETWEEN BOTH BY CASE CAST CHARACTER CHECK COLLATE COLUMN COMMIT CONNECT CONSTRAINT COUNT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DATE DAY DEC DECIMAL DECLARE DEFAULT DELETE DESC DISTINCT DO DOMAIN DOUBLE DROP ELSE END ESCAPE EXCEPT EXECUTE EXISTS EXTERNAL EXTRACT FALSE FETCH FILTER FIRST FLOAT FOR FOREIGN FROM FULL FUNCTION GENERATED GRANT GROUP HAVING HOUR IF IN INDEX INNER INSENSITIVE INSERT INT INTEGER INTO IS JOIN KEY LAST LEADING LEFT LIKE LONG LOWER MATCHING MAX MERGE MIN MINUTE MONTH NATIONAL NATURAL NO NOT NULL OF ON ONLY OR ORDER OUTER PARAMETER PLAN POSITION POST_EVENT PRECISION PRIMARY PROCEDURE RDB$DB_KEY REAL RECORD_VERSION RECREATE RECURSIVE REFERENCES RELEASE RETURNING RETURNS REVOKE RIGHT ROLLBACK ROW ROWS ROW_COUNT SAVEPOINT SECOND SELECT SENSITIVE SET SIMILAR SOME SQLCODE SQLSTATE START SUM TABLE THEN TIME TIMESTAMP TO TRAILING TRIGGER TRUE UNION UNIQUE UNKNOWN UPDATE UPPER USER USING VALUE VALUES VARCHAR VARIABLE VARYING VIEW WHEN WHERE WHILE WITH YEAR').split(' '),
+)
+const qident = (id: string): string => (PLAIN_IDENT.test(id) && !FB_RESERVED.has(id) ? id : `"${id.replace(/"/g, '""')}"`)
 
 // Разрешает имя таблицы до одной записи каталога: сначала точное совпадение (quoted
 // identifiers сохраняют регистр), затем без учёта регистра — только если оно однозначно.
@@ -136,6 +143,12 @@ function fbDataType(fieldType: number | null, subType: number | null): string {
 		case 10:
 			return 'float'
 		case 27:
+			// Dialect 1 stores NUMERIC/DECIMAL (precision 10-18) as DOUBLE PRECISION (type
+			// 27) while the subtype still marks numeric/decimal; honour it like the integer
+			// storage codes above instead of reporting the declared decimal column as
+			// double precision.
+			if (subType === 1) return 'numeric'
+			if (subType === 2) return 'decimal'
 			return 'double precision'
 		case 14:
 			return 'char'

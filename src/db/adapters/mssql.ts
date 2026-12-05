@@ -477,6 +477,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					void poolPromise.then((p) => { void p.close().catch(() => {}) }).catch(() => {})
 					return { ok: false, error: abortError(signal.reason) }
 				}
+				// connect() already rejected: close the dedicated pool so a failed
+				// connection does not leak it (the finally below only covers the
+				// transaction, not this connect phase).
+				void pool.close().catch(() => {})
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
 			// The transaction owns a dedicated pool so a timeout can tear the whole thing
