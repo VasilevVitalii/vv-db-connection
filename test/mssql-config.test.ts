@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildPoolConfig } from '../src/db/adapters/mssql'
+import { buildPoolConfig, MssqlAdapter } from '../src/db/adapters/mssql'
 
 type Opts = { encrypt?: boolean; trustServerCertificate?: boolean; cryptoCredentialsDetails?: { ca?: string } }
 const optsOf = (cfg: ReturnType<typeof buildPoolConfig>): Opts => (cfg.options ?? {}) as unknown as Opts
@@ -53,4 +53,25 @@ test('mssql: buildPoolConfig uses the ntlm authentication block, not user/passwo
 	assert.deepEqual(auth?.options, { domain: 'DOM', userName: 'u', password: 'p' })
 	assert.equal(cfg.user, undefined)
 	assert.equal(cfg.password, undefined)
+})
+
+// #8: a named instance resolves its own port via SQL Browser, so an explicit port
+// alongside it is contradictory. tedious would throw 'Port and instanceName are mutually
+// exclusive' (or silently drop the port) — the adapter rejects it up front with a clear
+// TypeError, before any driver code runs.
+test('mssql: buildPoolConfig rejects a named instance combined with an explicit port', () => {
+	assert.throws(
+		() => buildPoolConfig({ kind: 'mssql', server: 'host\\inst', port: 1433, auth: { kind: 'mssql', user: 'u', password: 'p' } }),
+		/cannot be combined with an explicit port/,
+	)
+	// A plain host with a port, and a named instance without one, are both fine.
+	assert.doesNotThrow(() => buildPoolConfig({ kind: 'mssql', server: 'host', port: 1433, auth: { kind: 'mssql', user: 'u', password: 'p' } }))
+	assert.doesNotThrow(() => buildPoolConfig({ kind: 'mssql', server: 'host\\inst', auth: { kind: 'mssql', user: 'u', password: 'p' } }))
+})
+
+test('mssql: the adapter rejects a named instance + port at construction', () => {
+	assert.throws(
+		() => new MssqlAdapter({ kind: 'mssql', server: 'host\\inst', port: 1433, auth: { kind: 'mssql', user: 'u', password: 'p' } }),
+		/cannot be combined with an explicit port/,
+	)
 })

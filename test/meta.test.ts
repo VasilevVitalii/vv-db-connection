@@ -6,7 +6,7 @@ import { pgCatalog } from '../src/meta/pg'
 import { mssqlCatalog } from '../src/meta/mssql'
 import { oraCatalog } from '../src/meta/ora'
 import { DbMeta } from '../src/meta/index'
-import { pgCategoryByOid } from '../src/meta/common'
+import { pgCategoryByOid, typeCategory } from '../src/meta/common'
 import { loadConnections, reachable, connHost, connPort, withScratchDrop, scratchName } from './helpers'
 import type { TConnectionParam } from '../src/db/connection'
 
@@ -149,7 +149,7 @@ test('meta mssql: FK без прав на родительскую таблиц�
 // #33: columnstore (type 6) хранит key_ordinal = 0 для всех колонок — порядок ORDER(...)
 // задаёт column_store_order_ordinal; колонка вне ключа (order 0) идёт последней.
 test('meta mssql: columnstore — порядок из column_store_order_ordinal', async () => {
-	const db = metaDb('mssql', [[
+	const db = metaDb('mssql', [[{ has_cs: 1 }], [
 		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c1', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 1, cs_order_ordinal: 2 },
 		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c2', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 2, cs_order_ordinal: 1 },
 		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c3', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 3, cs_order_ordinal: 0 },
@@ -166,7 +166,7 @@ test('meta mssql: columnstore — порядок из column_store_order_ordinal
 
 // #34: DbMeta.listIndexes сортирует по имени (регрессия сортировки; schema сохраняется).
 test('meta DbMeta: listIndexes сортирует индексы по имени', async () => {
-	const db = metaDb('mssql', [[
+	const db = metaDb('mssql', [[{ has_cs: 1 }], [
 		{ schema_name: 'dbo', name: 'idx_b', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 },
 		{ schema_name: 'dbo', name: 'idx_a', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 },
 	]])
@@ -181,6 +181,136 @@ test('meta DbMeta: listIndexes сортирует индексы по имени
 test('meta pg: OID 18 и 1002 классифицируются как string', () => {
 	assert.equal(pgCategoryByOid(18), 'string')
 	assert.equal(pgCategoryByOid(1002), 'string')
+})
+
+// ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #23–#31 (scan-20261205-0011).
+// ---------------------------------------------------------------------------
+
+// #23: DATA_DEFAULT без обрезки хвоста — завершающий перевод строки после однострочного
+// комментария «-- …» сохраняется, чтобы следующий токен DDL не попал в комментарий.
+test('meta ora: defaultValue сохраняет хвостовой перевод строки после «-- …»', async () => {
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[{ position: 1, name: 'C1', data_type: 'VARCHAR2', data_type_owner: null, char_len: 20, data_length: 20, num_precision: null, num_scale: null, nullable: 'Y', default_value: '42 -- active\n', virtual_column: 'NO', obj_comment: null }],
+		[],
+	])
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '42 -- active\n')
+})
+
+// #24: у bitmap join index колонка из ALL_IND_COLUMNS принадлежит присоединённой таблице —
+// её имя не выдаётся за локальный ключ (name: null), локальная колонка сохраняется.
+test('meta ora: bitmap join index — чужая колонка не выдаётся за локальный ключ', async () => {
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'FACT', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ owner: 'APP', name: 'BJ', uniqueness: 'NONUNIQUE', column_name: 'PK', descend: 'ASC', expr_position: null, column_expression: null, col_table_owner: 'DIM', col_table_name: 'D' },
+			{ owner: 'APP', name: 'IX_LOCAL', uniqueness: 'NONUNIQUE', column_name: 'DK', descend: 'ASC', expr_position: null, column_expression: null, col_table_owner: 'APP', col_table_name: 'FACT' },
+		],
+		[],
+		[{ name: 'DK' }],
+	])
+	const r = await oraCatalog.listIndexes(db, { schema: 'APP', table: 'FACT' })
+	assert.ok(r.ok)
+	const bj = r.result.find((x) => x.name === '"APP"."BJ"')!
+	const ix = r.result.find((x) => x.name === '"APP"."IX_LOCAL"')!
+	assert.equal(bj.columns[0]!.name, null)
+	assert.equal(ix.columns[0]!.name, 'DK')
+})
+
+// #25/#26: массив определяется по совпадению OID с typarray элемента (typcategory='A' не
+// является доказательством), встроенные имена — целиком через format_type (сохраняет
+// модификатор bit(8)); модификатор user-типа и элемента массива — из format_type.
+test('meta pg: массив — по typarray элемента, встроенный тип — format_type', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ relkind: 'r', comment: null }],
+		[{ position: 1, name: 'b', data_type: 'bit(8)', base_oid: 1560, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, 'bit(8)')
+	const colsSql = sqlLog[1]!
+	assert.ok(colsSql.includes('et.typarray = t.oid'))
+	assert.ok(!colsSql.includes("typcategory = 'A'"))
+	assert.ok(colsSql.includes('format_type(a.atttypid, a.atttypmod)'))
+	assert.ok(colsSql.includes('format_type(t.oid, a.atttypmod)'))
+	assert.ok(colsSql.includes('format_type(et.oid, a.atttypmod)'))
+})
+
+// #26: listRoutines тоже не должен считать массивом тип с typcategory='A' и ELEMENT, не
+// являющийся typarray.
+test('meta pg: listRoutines — массив по typarray, не по typcategory', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[{ schema_name: 'public', name: 'f', prokind: 'f', arg_types: [] }]], sqlLog)
+	await pgCatalog.listRoutines(db, { schema: 'public' })
+	assert.ok(sqlLog[0]!.includes('ty.typelem <> 0 AND et.typarray = ty.oid'))
+	assert.ok(!sqlLog[0]!.includes("ty.typcategory = 'A'"))
+})
+
+// #27: standalone DEFAULT (CREATE DEFAULT … AS …) — хвост выражения сохраняется, срезается
+// только пробельный префикс после AS.
+test('meta mssql: standalone DEFAULT сохраняет хвостовой перевод строки после «-- …»', async () => {
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ position: 1, name: 'C1', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT d AS 42 -- x\n', comment: null }],
+		[],
+	])
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '42 -- x\n')
+})
+
+// #28: на SQL Server ≤2019 sys.index_columns не содержит column_store_order_ordinal —
+// listIndexes не должен падать даже для B-tree; порядок ORDER(...) подменяется константой.
+test('meta mssql: listIndexes без column_store_order_ordinal не падает', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ has_cs: 0 }],
+		[{ schema_name: 'dbo', name: 'IX', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 }],
+	], sqlLog)
+	const r = await mssqlCatalog.listIndexes(db, { schema: 'dbo', table: 't' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.columns[0]!.name, 'c')
+	assert.ok(sqlLog[0]!.includes('COL_LENGTH'))
+	assert.ok(sqlLog[1]!.includes('CAST(0 AS int) AS cs_order_ordinal'))
+	assert.ok(!sqlLog[1]!.includes('ic.column_store_order_ordinal'))
+})
+
+// #29: XML- и пространственные индексы (type 3/4) не отфильтровываются по
+// is_included_column — флаг «включённая колонка» значим только для B-tree.
+test('meta mssql: XML/пространственные индексы не фильтруются по is_included_column', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [[{ has_cs: 1 }], []], sqlLog)
+	await mssqlCatalog.listIndexes(db, { schema: 'dbo', table: 't' })
+	const sql = sqlLog[1]!
+	assert.ok(sql.includes('i.type IN (3, 4)'))
+	assert.ok(sql.includes('i.type NOT IN (1, 2, 3, 4, 5, 6)'))
+})
+
+// #30: имя типа «"char"» (format_type возвращает в кавычках) и его массив «"char"[]»
+// классифицируются как string согласованно с OID 18/1002.
+test('meta pg: имя «"char"» и «"char"[]» классифицируются как string', () => {
+	assert.equal(typeCategory('pg', '"char"'), 'string')
+	assert.equal(typeCategory('pg', '"char"[]'), 'string')
+})
+
+// #31: listConstraints без схемы читает одноимённые таблицы разных владельцев Oracle —
+// каждая запись несёт schema (владельца таблицы).
+test('meta ora: listConstraints возвращает schema владельца таблицы', async () => {
+	const db = metaDb('ora', [
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[{ owner: 'APP', name: 'T_PK', type: 'P', column_name: 'ID' }],
+		[],
+	])
+	const r = await oraCatalog.listConstraints(db, { schema: null, table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.schema, 'APP')
 })
 
 // ---------------------------------------------------------------------------

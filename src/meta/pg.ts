@@ -41,9 +41,10 @@ function refAction(code: string | null): ReferentialAction {
 }
 
 /** Имя типа формируется в SQL: пользовательские типы и массивы квалифицируются по OID с
- * quote_ident (явная схема, не зависит от search_path), встроенные имена — через
- * format_type()/CASE. JS ничего не нормализует: quoted identifier "Status"[] не должен
- * терять регистр, поэтому нижний регистр здесь не приводится. */
+ * quote_ident (явная схема, не зависит от search_path), модификатор (typmod) выводится из
+ * format_type, встроенные имена — целиком через format_type(). JS ничего не нормализует:
+ * quoted identifier "Status"[] не должен терять регистр, поэтому нижний регистр здесь не
+ * приводится. */
 function pgDataType(dataType: string): string {
 	return dataType
 }
@@ -114,36 +115,32 @@ export const pgCatalog: CatalogAdapter = {
 				db,
 				`SELECT a.attnum AS position, a.attname AS name,
 				        CASE
-				          WHEN t.typcategory = 'A' THEN
+				          -- Массивом считаем тип только если его OID совпадает с typarray элемента:
+				          -- typcategory='A' можно задать и у обычного user-типа, а при наличии ELEMENT
+				          -- имя не должно подменяться на «элемент[]».
+				          WHEN t.typelem <> 0 AND et.typarray = t.oid THEN
 				            CASE WHEN et.typnamespace <> 'pg_catalog'::regnamespace
-				                 THEN quote_ident(en.nspname) || '.' || quote_ident(et.typname) || '[]'
+				                 THEN quote_ident(en.nspname) || '.' || quote_ident(et.typname) ||
+				                      -- Модификатор элемента (отдельного поля у массива нет): выводим
+				                      -- его из format_type на элементе, суффикс [] идёт ПОСЛЕ модификатора.
+				                      CASE WHEN a.atttypmod <> -1 THEN
+				                        right(format_type(et.oid, a.atttypmod), char_length(format_type(et.oid, a.atttypmod)) - char_length(format_type(et.oid, NULL)))
+				                      ELSE '' END || '[]'
 				                 ELSE format_type(a.atttypid, a.atttypmod)
 				            END
 				          WHEN t.typnamespace <> 'pg_catalog'::regnamespace
 				            OR t.typtype IN ('d', 'e') OR t.typcategory = 'C' THEN
-				            quote_ident(tn.nspname) || '.' || quote_ident(t.typname)
-				          ELSE CASE t.typname
-				                 WHEN 'varchar' THEN 'character varying'
-				                 WHEN 'bpchar' THEN CASE WHEN a.atttypmod = -1 THEN 'bpchar' ELSE 'character' END
-				                 WHEN 'int2' THEN 'smallint'
-				                 WHEN 'int4' THEN 'integer'
-				                 WHEN 'int8' THEN 'bigint'
-				                 WHEN 'float4' THEN 'real'
-				                 WHEN 'float8' THEN 'double precision'
-				                 WHEN 'bool' THEN 'boolean'
-				                 -- Точность (timestamp(0) vs timestamp(6)) не представлена отдельным полем и
-				                 -- терялась бы в фиксированной строке; format_type её сохраняет (при typmod -1
-				                 -- отдаёт имя без модификатора, как и раньше).
-				                 WHEN 'timestamptz' THEN format_type(a.atttypid, a.atttypmod)
-				                 WHEN 'timestamp' THEN format_type(a.atttypid, a.atttypmod)
-				                 WHEN 'timetz' THEN format_type(a.atttypid, a.atttypmod)
-				                 WHEN 'time' THEN format_type(a.atttypid, a.atttypmod)
-				                 -- interval: typmod кодирует набор полей и точность (interval year to month,
-				                 -- interval day to second(3)); t.typname отдал бы только голое «interval».
-				                 WHEN 'interval' THEN format_type(a.atttypid, a.atttypmod)
-				                 WHEN 'char' THEN '"char"'
-				                 ELSE t.typname
-				               END
+				            quote_ident(tn.nspname) || '.' || quote_ident(t.typname) ||
+				            -- Пользовательский тип с typmod (напр. geometry(Point,4326)): голое имя
+				            -- теряло бы подтип/SRID. Модификатор — хвостовой суффикс format_type.
+				            CASE WHEN a.atttypmod <> -1 THEN
+				              right(format_type(t.oid, a.atttypmod), char_length(format_type(t.oid, a.atttypmod)) - char_length(format_type(t.oid, NULL)))
+				            ELSE '' END
+				          ELSE
+				            -- Встроенный тип: format_type сохраняет модификаторы без отдельного поля
+				            -- (bit(8), timestamp(6) without time zone, interval …), а «"char"» отдаёт
+				            -- в кавычках.
+				            format_type(a.atttypid, a.atttypmod)
 				        END AS data_type,
 				        bt.oid AS base_oid,
 				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
@@ -414,7 +411,7 @@ export const pgCatalog: CatalogAdapter = {
 				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
-					c = { name, type, columns: [], expression: null }
+					c = { name, type, columns: [], expression: null, schema }
 					map.set(name, c)
 				}
 				c.columns.push(String(r.column_name))
@@ -443,7 +440,7 @@ export const pgCatalog: CatalogAdapter = {
 				const name = String(r.name)
 				let c = map.get(name)
 				if (!c) {
-					c = { name, type: 'check', columns: [], expression: S(r, 'expression') }
+					c = { name, type: 'check', columns: [], expression: S(r, 'expression'), schema }
 					map.set(name, c)
 				}
 				// conkey пуст для CHECK без ссылки на колонки (напр. CHECK (true)):
@@ -474,7 +471,7 @@ export const pgCatalog: CatalogAdapter = {
 			 LEFT JOIN LATERAL (
 			     SELECT COALESCE(array_agg(
 			         CASE
-			           WHEN ty.typcategory = 'A' THEN
+			           WHEN ty.typelem <> 0 AND et.typarray = ty.oid THEN
 			             CASE WHEN et.typnamespace <> 'pg_catalog'::regnamespace
 			                  THEN quote_ident(en.nspname) || '.' || quote_ident(et.typname) || '[]'
 			                  ELSE format_type(ty.oid, NULL)

@@ -333,3 +333,25 @@ test('pg: form feed and vertical tab are whitespace for the bind position', () =
 	assert.equal(mapPlaceholders('SELECT arr[\f:i]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\f@i]')
 	assert.equal(mapPlaceholders('SELECT arr[\v:i]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\v@i]')
 })
+// scan-20261205-0011 #4: pg concatenates adjacent string constants separated by whitespace
+// that includes a newline, and a -- line comment in that gap counts as one whitespace
+// character (its terminating newline satisfies the rule). The continuation keeps the E-rules,
+// so the escaped quote does not end the literal and the :name inside it stays text.
+test('pg: a -- line comment between joined E string parts is whitespace', () => {
+	const q = "SELECT E'foo' -- a comment\n'bar\\'baz :not_a_param' , :a"
+	assert.equal(mapPlaceholders(q, toAt, undefined, SQL_ATOM_PG), "SELECT E'foo' -- a comment\n'bar\\'baz :not_a_param' , @a")
+	const withComment = "SELECT E'foo' -- a comment\n'bar\\'baz /* not a comment */' , :a"
+	assert.equal(maskPgBlockComments(withComment).masked, withComment)
+	assert.equal(pgRewrite(withComment), "SELECT E'foo' -- a comment\n'bar\\'baz /* not a comment */' , @a")
+})
+
+// scan-20261205-0011 #5: inside [ ... ] a :name is a bind when it is in operand position
+// - after an operator or `(`, not only right after `[` or `,`. ARRAY[1 + :delta] and
+// arr[(:idx)] bind :delta/:idx; a colon after a completed value (arr[lo:hi]) is still the
+// slice separator.
+test('pg: a bind in operand position inside brackets is not a slice separator', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[1 + :delta]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 + @delta]')
+	assert.equal(mapPlaceholders('SELECT arr[(:idx)]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[(@idx)]')
+	// Regression guard: a colon after a value is still the slice separator, not a bind.
+	assert.equal(mapPlaceholders('SELECT arr[lo:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[lo:hi]')
+})

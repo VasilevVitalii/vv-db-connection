@@ -1921,3 +1921,39 @@ test('an explicit ping does not start a fresh auto-probe', async (t) => {
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'only the explicit ping, no auto-probe')
 })
+
+// scan-20261205-0011 #1: the liveness auto-probe toggle (startProbe) must not be a public
+// parameter of execStream - a caller could otherwise disable the ping for an arbitrary
+// statement. The public method keeps exactly (query, params, callback, options?); the probe
+// flag lives on the private _execStream and only ping() passes false.
+test('execStream keeps a 4-parameter public signature', () => {
+	const db = new DbConnection(unknown)
+	assert.equal(db.execStream.length, 4, 'execStream must expose exactly (query, params, callback, options?)')
+})
+
+// scan-20261205-0011 #2: an external abort landing while the adapter is inside COMMIT must be
+// classified as COMMIT_ABORTED (ambiguous outcome), not a plain ABORTED a retry loop would
+// double-apply. The classification lives in the signal handler; finishEarly no longer
+// re-classifies by kind, so an already-classified error survives unchanged.
+test('an external abort during COMMIT reports COMMIT_ABORTED', async (t) => {
+	t.mock.method(performance, 'now', () => 0) // never idle -> no liveness ping
+	const controller = new AbortController()
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (_q: string, _p: TDbParam[], _cb: (e: TDbStreamEvent) => void, _signal?: AbortSignal, onCommitting?: () => void) => {
+			onCommitting?.() // the adapter is now inside COMMIT
+			controller.abort() // the caller cancels mid-COMMIT
+			return new Promise<void>(() => {}) // the adapter never settles on its own
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	const events: TDbStreamEvent[] = []
+	await db.execStream('SELECT 1', [], (e) => events.push(e), { signal: controller.signal })
+	const finish = events.find((e) => e.kind === 'finish') as { kind: 'finish'; error: TDbError } | undefined
+	assert.ok(finish, 'the stream must end with a finish event')
+	assert.equal(finish.error.kind, 'aborted')
+	assert.equal(finish.error.code, 'COMMIT_ABORTED', 'an abort inside COMMIT is ambiguous, never a plain ABORTED')
+})

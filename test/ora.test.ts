@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { DbConnection } from '../src/index'
 import type { TDbTxResult, TDbStreamEvent, TResult, TDbRes } from '../src/index'
-import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames } from '../src/db/adapters/ora'
+import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames, materializeLob, materializeRow, materializeRows, materializeLobs } from '../src/db/adapters/ora'
 
 type FinishEvent = Extract<TDbStreamEvent, { kind: 'finish' }>
 type SchemaEvent = Extract<TDbStreamEvent, { kind: 'schema' }>
@@ -2939,4 +2939,279 @@ test('ora: a transaction callback that never settles is aborted via the signal (
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'aborted', 'the hang must surface as an abort, not a timeout')
 	if (!r.ok) assert.equal(r.error.code, 'ABORTED')
+})
+
+// --- scan-20261205-0011 regression tests (#12–#18) ---
+
+// A minimal oracledb Lob stand-in: getData() reads the payload, on() registers the
+// 'error'/'close' listeners closeLob() uses, and destroy() performs the teardown. Tests
+// override destroy() to throw or emit 'error'/'close' to model the driver's async Duplex
+// teardown.
+type FakeLob = {
+	getData: () => Promise<string | Buffer>
+	on: (event: string, listener: (arg?: unknown) => void) => void
+	destroy: () => void
+	emitError: (e: unknown) => void
+	emitClose: () => void
+}
+
+function fakeLob(opts?: { getData?: () => Promise<string | Buffer> }): FakeLob {
+	const listeners: Record<string, ((arg?: unknown) => void)[]> = {}
+	const emit = (event: string, arg?: unknown): void => { for (const l of listeners[event] ?? []) l(arg) }
+	return {
+		getData: opts?.getData ?? (async () => 'lob-data'),
+		on: (event, listener) => { (listeners[event] ??= []).push(listener) },
+		destroy: () => { emit('close') },
+		emitError: (e) => emit('error', e),
+		emitClose: () => emit('close'),
+	}
+}
+
+// scan #12: closeLob() treated a close as successful even when destroy() threw or emitted
+// 'error', so a session with an un-released Lob descriptor returned to the pool. The teardown
+// failure must surface (drop the session) and, when the read also failed, the read error must
+// stay the surfaced failure instead of being replaced by the teardown error.
+test('ora: a Lob teardown that throws surfaces instead of pooling the leaked descriptor (finding #12)', async () => {
+	const lob = fakeLob()
+	lob.destroy = () => { throw new Error('teardown failed') }
+	await assert.rejects(materializeLob(lob), /teardown failed/, 'a throwing destroy() must reject materializeLob, not resolve as a clean close')
+})
+
+test('ora: a Lob teardown error event surfaces instead of pooling (finding #12)', async () => {
+	const lob = fakeLob()
+	lob.destroy = () => { lob.emitError(new Error('teardown error event')) }
+	await assert.rejects(materializeLob(lob), /teardown error event/, 'an error event during close must reject materializeLob')
+})
+
+test('ora: when a Lob read and teardown both fail, the read error is surfaced (finding #12)', async () => {
+	const lob = fakeLob({ getData: async () => { throw new Error('read failed') } })
+	lob.destroy = () => { throw new Error('teardown failed') }
+	await assert.rejects(materializeLob(lob), /read failed/, 'the original read error must win, not the teardown error')
+})
+
+// scan #13: Promise.all() used to stop materialization at the first failure, leaving the other
+// Lobs mid-read/destroy while the caller closed the cursor or released the connection. Every
+// Lob is now read AND destroyed before the first error is rethrown.
+test('ora: every Lob in a row is read and destroyed even when one read fails (finding #13)', async () => {
+	const calls: string[] = []
+	const lob = (name: string, failRead?: boolean): FakeLob => {
+		const l = fakeLob({
+			getData: async () => {
+				calls.push(`read:${name}`)
+				if (failRead) throw new Error(`read ${name} failed`)
+				return `data-${name}`
+			},
+		})
+		l.destroy = () => { calls.push(`destroy:${name}`); l.emitClose() }
+		return l
+	}
+	const row = { first: lob('first', true), second: lob('second') }
+	await assert.rejects(materializeRow(row), /read first failed/)
+	assert.deepEqual(calls, ['read:first', 'destroy:first', 'read:second', 'destroy:second'], 'the second Lob must still be read and destroyed after the first read fails')
+})
+
+test('ora: every row is materialized even when an earlier row fails (finding #13)', async () => {
+	const calls: string[] = []
+	const lob = (name: string, failRead?: boolean): FakeLob => {
+		const l = fakeLob({
+			getData: async () => {
+				calls.push(`read:${name}`)
+				if (failRead) throw new Error(`read ${name} failed`)
+				return `data-${name}`
+			},
+		})
+		l.destroy = () => { calls.push(`destroy:${name}`); l.emitClose() }
+		return l
+	}
+	const rows = [{ v: lob('a', true) }, { v: lob('b') }]
+	await assert.rejects(materializeRows(rows), /read a failed/)
+	assert.deepEqual(calls, ['read:a', 'destroy:a', 'read:b', 'destroy:b'], 'the second row must still be materialized after the first fails')
+})
+
+// scan #14: OUT materialization handled only a single Lob, but DML `RETURNING ... INTO`
+// returns values in arrays even for one row. Array elements are now materialized
+// element-wise, preserving shape and order.
+test('ora: a DML RETURNING INTO array is materialized element-wise, preserving shape and order (finding #14)', async () => {
+	const lobA = fakeLob({ getData: async () => 'aaa' })
+	const lobB = fakeLob({ getData: async () => 'bbb' })
+	const single = fakeLob({ getData: async () => 'ccc' })
+	const out = await materializeLobs({ ids: [lobA, 42, lobB], single })
+	assert.deepEqual(out, { ids: ['aaa', 42, 'bbb'], single: 'ccc' }, 'array elements must be materialized in order and non-Lob elements kept')
+})
+
+// scan #15: in a compound trigger the initial FOR introduces the event list and sits BEFORE
+// `ON ... REFERENCING`, so it must not stop the REFERENCING search; otherwise a renamed
+// correlation in the body is mistaken for a bind parameter.
+test('ora: a compound trigger FOR event list does not hide the REFERENCING rename (finding #15)', () => {
+	const header = 'CREATE OR REPLACE TRIGGER trg FOR INSERT OR UPDATE ON employees REFERENCING NEW AS n OLD AS o COMPOUND TRIGGER'
+	assert.deepEqual(
+		oracleReferencingNames(header),
+		{ quoted: [], unquoted: ['N', 'O'] },
+		'the FOR event list must not stop the REFERENCING search',
+	)
+	const sql = 'CREATE OR REPLACE TRIGGER trg FOR INSERT OR UPDATE ON employees REFERENCING NEW AS n OLD AS o COMPOUND TRIGGER BEFORE EACH ROW IS BEGIN :n.x := :o.x; END;'
+	const q = buildQuery(sql, [])
+	assert.deepEqual({ ...q.binds }, {}, ':n/:o must be renamed correlations, not binds')
+})
+
+// scan #16: activeRead stayed set while the row handler ran, so a synchronous abort from the
+// handler called break() on a read that had already finished and needlessly dropped the
+// connection. The active-read marker is now cleared BEFORE the row handler runs.
+test('ora: a synchronous abort from the row handler does not break() or drop a finished read (finding #16)', async (t) => {
+	let breakCalls = 0
+	let dropped = 0
+	let closed = 0
+	const stream = new EventEmitter()
+	Object.assign(stream, {
+		pause: () => {},
+		resume: () => {},
+		destroy: () => { setImmediate(() => stream.emit('close')) },
+	})
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropped += 1; return Promise.resolve() }
+			closed += 1
+			return Promise.resolve()
+		},
+		queryStream: () => {
+			setImmediate(() => {
+				stream.emit('metadata', [])
+				stream.emit('data', { A: 1 })
+				stream.emit('end')
+			})
+			return stream
+		},
+		execute: () => { throw new Error('must not be reached') },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const events: TDbStreamEvent[] = []
+	await withTimeout(
+		adapter.execStream('SELECT 1 AS A FROM dual', [], (ev) => {
+			events.push(ev)
+			if (ev.kind === 'row') controller.abort(new Error('cancel')) // synchronous abort from the row handler
+		}, controller.signal),
+		5000,
+		'execStream',
+	)
+	assert.equal(breakCalls, 0, 'a finished read must not be break()ed by a synchronous row-handler abort')
+	assert.equal(dropped, 0, 'the session must not be dropped')
+	assert.equal(closed, 1, 'the session must return to the pool')
+	assert.equal(events.some((e) => e.kind === 'row'), true, 'the row must still be delivered')
+})
+
+// scan #17: teardown and the stuck-exec abandon each used to run a separate release(), so
+// close() could exhaust its budget and try to close a still-busy connection, and a driver
+// refusal of close({drop:true}) was swallowed with no retry. Both paths now funnel into one
+// idempotent release with a shared deadline, and a drop refused because the connection is
+// still busy is retried after the late exec settles.
+test('ora: a drop refused while the exec is busy is retried after the exec settles (finding #17)', async (t) => {
+	let breakCalls = 0
+	let dropCalls = 0
+	let closedCalls = 0
+	let executeStarted = false
+	let rejectExecute!: (e: unknown) => void
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (!opts?.drop) { closedCalls += 1; return Promise.resolve() }
+			dropCalls += 1
+			return dropCalls === 1 ? Promise.reject(new Error('NJS-041: connection is busy')) : Promise.resolve()
+		},
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => { executeStarted = true; return new Promise((_, reject) => { rejectExecute = reject }) },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const p = adapter.execTxDynamic(async (exec) => {
+		exec('SELECT 1 FROM dual', []).catch(() => {}) // fire-and-forget: hangs until rejected
+		throw new Error('boom')
+	})
+	await waitUntil(() => executeStarted, 5000, 'the execute() to start')
+	await waitUntil(() => dropCalls === 1, 8000, 'the first (refused) drop to land')
+	rejectExecute(new Error('ORA-01013')) // the late exec settles as if break() interrupted it
+	await waitUntil(() => dropCalls >= 2, 5000, 'the retry drop to land after the exec settles')
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	assert.equal(breakCalls, 1, 'break() must be issued exactly once')
+	assert.equal(dropCalls, 2, 'the refused drop must be retried once the exec settles')
+	assert.equal(closedCalls, 0, 'a dropped session must never be gracefully closed')
+})
+
+// scan #18: the abort signal was checked after execute() but not between implicit result set
+// reads nor before OUT materialization, so a torn-down connection could start new cursor
+// reads. After an abort, remaining sets must be closed WITHOUT reading them.
+test('ora: an abort between implicit result sets closes the remaining sets without reading them (finding #18)', async (t) => {
+	let rs1GetRowsCalls = 0
+	let rs2GetRowsCalls = 0
+	let rs2Closed = 0
+	let resolveRs1!: (rows: Record<string, unknown>[]) => void
+	const rs1 = {
+		metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+		getRows: () => { rs1GetRowsCalls += 1; return new Promise<Record<string, unknown>[]>((resolve) => { resolveRs1 = resolve }) },
+		close: async () => {},
+	}
+	const rs2 = {
+		metaData: [{ name: 'B', dbTypeName: 'NUMBER' }],
+		getRows: async () => { rs2GetRowsCalls += 1; return [{ B: 2 }] },
+		close: async () => { rs2Closed += 1 },
+	}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => Promise.resolve({ resultSet: undefined, rows: undefined, rowsAffected: 0, implicitResults: [rs1, rs2], outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('BEGIN RETURN_RESULT; END;', [])
+	}, undefined, controller.signal)
+	await waitUntil(() => rs1GetRowsCalls === 1, 5000, 'the first implicit set read to start')
+	controller.abort(new Error('cancel'))
+	resolveRs1([{ A: 1 }]) // the first read settles after the abort
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	assert.equal(rs2GetRowsCalls, 0, 'the second set must not be read after the abort')
+	assert.equal(rs2Closed, 1, 'the second set must be closed (cleaned up)')
+})
+
+// scan #18: the abort must also be checked right after getRows() so an already-fetched row is
+// not materialized (no Lob round-trips) once the connection is being torn down.
+test('ora: an abort during resultSet getRows skips row materialization and closes the cursor (finding #18)', async (t) => {
+	let lobReads = 0
+	let getRowsCalled = false
+	let cursorClosed = 0
+	let resolveGetRows!: (rows: Record<string, unknown>[]) => void
+	const rs = {
+		metaData: [{ name: 'A', dbTypeName: 'CLOB' }],
+		getRows: () => { getRowsCalled = true; return new Promise<Record<string, unknown>[]>((resolve) => { resolveGetRows = resolve }) },
+		close: async () => { cursorClosed += 1 },
+	}
+	const lob = fakeLob({ getData: async () => { lobReads += 1; return 'x' } })
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => Promise.resolve({ resultSet: rs, rows: undefined, rowsAffected: undefined, implicitResults: undefined, outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT A FROM t', [])
+	}, undefined, controller.signal)
+	await waitUntil(() => getRowsCalled, 5000, 'getRows() to be called')
+	controller.abort(new Error('cancel'))
+	resolveGetRows([{ A: lob }]) // the fetch settles after the abort
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	assert.equal(lobReads, 0, 'the fetched Lob must not be read after the abort')
+	assert.equal(cursorClosed, 1, 'the cursor must be closed')
 })

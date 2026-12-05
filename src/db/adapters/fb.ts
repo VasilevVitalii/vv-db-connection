@@ -762,6 +762,10 @@ export class FbAdapter implements IDbAdapterInternal {
 					// count; DDL (CREATE/ALTER/DROP) has no affected-row number.
 					const t = statement.type
 					if (t === Const.isc_info_sql_stmt_insert || t === Const.isc_info_sql_stmt_update || t === Const.isc_info_sql_stmt_delete || t === Const.isc_info_sql_stmt_exec_procedure) {
+						// An abort/loss may have closed the socket while executeAsync was still
+						// pending and only just returned: do not send the record-count request
+						// on a connection that is already gone.
+						failIfDown()
 						const info = await new Promise<{ buffer?: Buffer }>((resolve, reject) => {
 							statement.connection.statementInfo(statement, Const.RECORDS_INFO, (err?: unknown, r?: { buffer?: Buffer }) => (err ? reject(err) : resolve(r ?? {})))
 						})
@@ -919,6 +923,13 @@ export class FbAdapter implements IDbAdapterInternal {
 				// that rejected before the callback returned still fails the transaction at
 				// COMMIT time (it is no longer "in flight", so inFlightExecs alone misses it).
 				let firstExecError: TDbError | undefined
+				// Error for an exec() that is still pending when the transaction ends around it
+				// (abort, loss, or the callback exiting without awaiting it). The tracked promise
+				// below rejects with it so the caller's await does not hang.
+				const unfinishedExecError: TDbError = { message: 'fb: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' }
+				// Rejecter for the tracked exec() promises still in flight at teardown time.
+				let rejectInFlight!: (error: TDbError) => void
+				const inFlightAbort = new Promise<never>((_, reject) => { rejectInFlight = reject })
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					if (closed) throw toDbError(new Error('fb: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)
@@ -1007,6 +1018,9 @@ export class FbAdapter implements IDbAdapterInternal {
 				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					const p = exec(query, params)
 					inFlightExecs.add(p)
+					// Observe the driver operation's own rejection so a late failure after the
+					// transaction is torn down is not unhandled, and remember the first error for
+					// the COMMIT-time gate below.
 					p.then(
 						() => { inFlightExecs.delete(p) },
 						(err) => {
@@ -1014,7 +1028,17 @@ export class FbAdapter implements IDbAdapterInternal {
 							if (firstExecError === undefined) firstExecError = isDbError(err) ? err : toDbError(err, 'query')
 						},
 					)
-					return p
+					// The caller's promise settles on the driver op OR on a teardown signal,
+					// whichever comes first: an exec() handed to the callback must not stay
+					// pending forever when the transaction ends around it (abort / connection
+					// loss / the callback exiting without awaiting it). A late driver rejection
+					// is still observed by the handler above.
+					return Promise.race([
+						p,
+						abortPromise,
+						connLostPromise.then((error: TDbError): never => { throw error }),
+						inFlightAbort,
+					])
 				}
 				let result!: T
 				try {
@@ -1038,6 +1062,10 @@ export class FbAdapter implements IDbAdapterInternal {
 					])
 				} catch (err) {
 					closed = true
+					// An exec() still in flight must reject now: the transaction is ending and
+					// the caller's promise would otherwise stay pending forever. (For abort/loss
+					// the race above has already rejected it, so this is a no-op there.)
+					rejectInFlight(unfinishedExecError)
 					// Connection loss wins over whatever the callback did: a callback that rejects
 					// in response to the abort must not surface its own error as the outcome.
 					if (connLost) return { ok: false, error: connLost }
@@ -1056,7 +1084,10 @@ export class FbAdapter implements IDbAdapterInternal {
 				// driver would queue behind the running statement); drop the connection (the
 				// finally does so) and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
-					return { ok: false, error: { message: 'fb: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
+					// Reject the still-pending exec() promises so the caller's await settles
+					// instead of hanging, then fail the transaction without COMMIT.
+					rejectInFlight(unfinishedExecError)
+					return { ok: false, error: unfinishedExecError }
 				}
 				if (connLost) {
 					// The connection died before COMMIT; there is nothing to roll back and

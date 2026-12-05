@@ -56,10 +56,23 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // leading token would be mistaken for an E-string. The lookbehind excludes identifier
 // characters (PG_IDENT_CONT), so an E after any non-ASCII identifier character is not
 // mistaken for a string start. pg concatenates adjacent string constants separated only by
-// whitespace that includes a newline, and each continuation part keeps the E-rules without
-// a repeated E prefix - so the tail `(?:\s*[\r\n]\s*'...')*` consumes those parts under
-// the same escape mode (a \' inside a continuation is still an escaped quote, not the end).
-const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'(?:\s*[\r\n]\s*'(?:[^'\\]|\\[\s\S]|'')*')*`, 'u')
+// whitespace that includes a newline - and a -- line comment in that gap counts as one
+// whitespace character (its terminating newline satisfies the rule) - and each continuation
+// part keeps the E-rules without a repeated E prefix, so the tail `(?:${PG_STRING_GAP}'...')*`
+// consumes those parts under the same escape mode (a \' inside a continuation is still an
+// escaped quote, not the end). PG_STRING_GAP is shared with the comment-masking pass below so
+// the two passes agree on what separates a continuation.
+const PG_GAP_COMMENT = String.raw`--[^\r\n]*(?:\r\n|\n|\r)`
+// Whitespace in a pg string-continuation gap: `\s` plus a -- line comment, which pg treats
+// as a single whitespace character there (its terminating newline satisfies the concatenation
+// rule). Both the substitution atom and the comment-masking pass must skip it, or they close
+// the E-string at the comment and re-scan the continuation part as a fresh literal.
+const PG_GAP_WS = String.raw`\s`
+// The gap between two concatenated string constants: whitespace and/or -- line comments, with
+// at least one newline (a comment's terminator counts). The leading run is lazy so it does not
+// eat the newline that the middle alternative must find.
+const PG_STRING_GAP = String.raw`(?:${PG_GAP_WS}|${PG_GAP_COMMENT})*?(?:\r|\n|${PG_GAP_COMMENT})(?:${PG_GAP_WS}|${PG_GAP_COMMENT})*`
+const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'(?:${PG_STRING_GAP}'(?:[^'\\]|\\[\s\S]|'')*')*`, 'u')
 // pg's dollar-quoted strings ($tag$...$tag$, or the empty tag $$...$$): the tag is
 // back-referenced so the closer must match the opener, and - like an unquoted identifier -
 // may contain any non-ASCII character. This is pg-only - in mssql, oracle and firebird
@@ -179,12 +192,16 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	return scan
 }
 
-// Sentinel for "the previous significant token was a string/quoted identifier (or any other
-// atom that is not a comment)": inside [ ... ] a :name only binds right after `[` or `,`, so
-// this must differ from both. It is also never a real code character in the `between` slice
-// (control characters are not legal SQL, and a literal/identifier is matched whole as an
-// atom, so its body never reaches the code scan).
-const ATOM = '\u0000'
+// Inside [ ... ], whether the previous significant code character leaves the next token in
+// operand position (a :name there is a bind) rather than after a value (a colon there is the
+// slice separator, arr[lo:hi], and the name is a column reference). `[` and `,` start a
+// subscript, `(` and the operators are followed by an operand; anything else - identifier,
+// number, string, `)`, `]` - is a completed value.
+function expectsOperand(ch: string): boolean {
+	return ch === '[' || ch === ',' || ch === '(' || ch === '+' || ch === '-' || ch === '*' ||
+		ch === '/' || ch === '%' || ch === '=' || ch === '<' || ch === '>' || ch === '|' ||
+		ch === '&' || ch === '^' || ch === '~' || ch === '!' || ch === '?'
+}
 
 // End index (exclusive) of a masked-comment token at s[i], or -1. A token is
 // `<sep><idx><sep>` with sep a control character (maskBlockComments picks one from the
@@ -217,26 +234,28 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		throw new Error('mapPlaceholders: standard_conforming_strings = off is not supported')
 	}
 	const scan = scanFor(atom, quoted)
-	// Bracket depth and the last significant code character, tracked BETWEEN matches so a
-	// comment that is skipped whole (matched as an atom) still leaves the bind position
-	// intact: in ARRAY[/* note */ :a] the comment is whitespace, not a token, and :a binds
-	// because the previous significant character is still `[`. A string or quoted identifier
-	// IS a significant token - a :name right after it is not a bind position - so it is
-	// recorded as ATOM (never `[` or `,`). Inside [ ... ] a colon is a slice separator unless
-	// it opens a bind right after `[` or `,`: arr[lo:hi] names column hi (the upper bound),
-	// while arr[:i] and ARRAY[:a, :b] bind. `last` is the offset just past the previous match.
+	// Bracket depth and operand position, tracked BETWEEN matches so a comment that is skipped
+	// whole (matched as an atom) still leaves the bind position intact: in ARRAY[/* note */ :a]
+	// the comment is whitespace, not a token, and :a binds because the previous significant
+	// character is still `[`. A string or quoted identifier IS a significant token - a :name
+	// right after it is not a bind position - so it clears the operand flag. Inside [ ... ] a
+	// colon is a slice separator only when it follows a completed value (arr[lo:hi] names
+	// column hi, the upper bound); in operand position it is a bind: arr[:i], ARRAY[:a, :b],
+	// and an operand after an operator or `(` (ARRAY[1 + :delta], arr[(:idx)]) all bind. `last`
+	// is the offset just past the previous match.
 	let depth = 0
 	let last = 0
-	let lastSignificant = ''
+	let operandExpected = true
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
 		// groups), so the name comes from groups and the offset sits two before the end.
 		const groups = args[args.length - 1] as { ph?: string }
 		const offset = args[args.length - 3] as number
-		// Advance depth over the code since the previous match and remember the last
-		// significant code character. A masked-comment token (`<sep><idx><sep> `) is skipped
-		// as whitespace, so a comment inside brackets does not move the bind position.
+		// Advance depth over the code since the previous match and remember whether the last
+		// significant code character expects an operand. A masked-comment token
+		// (`<sep><idx><sep> `) is skipped as whitespace, so a comment inside brackets does not
+		// move the bind position.
 		const between = query.slice(last, offset)
 		for (let k = 0; k < between.length; k++) {
 			const tokenEnd = maskTokenEnd(between, k)
@@ -244,20 +263,22 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			const ch = between.charAt(k)
 			if (ch === '[') depth++
 			else if (ch === ']' && depth > 0) depth--
-			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r' && ch !== '\f' && ch !== '\v') lastSignificant = ch
+			if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\f' && ch !== '\v') operandExpected = expectsOperand(ch)
 		}
 		last = offset + match.length
 		if (groups.ph === undefined) {
-			// An atom match: a comment is whitespace (leaves lastSignificant untouched), a
-			// string/quoted identifier (any other atom) is a significant token.
-			if (!match.startsWith('--') && !match.startsWith('/*')) lastSignificant = ATOM
+			// An atom match: a comment is whitespace (leaves operandExpected untouched), a
+			// string/quoted identifier (any other atom) is a significant token - a value.
+			if (!match.startsWith('--') && !match.startsWith('/*')) operandExpected = false
 			return match
 		}
 		if (to !== undefined && offset >= to) return match
-		if (depth > 0 && lastSignificant !== '[' && lastSignificant !== ',') return match
-		// A bind parameter is a significant token: after :lo the next colon in arr[:lo:hi]
-		// is a slice separator (hi names a column), not another bind.
-		lastSignificant = ATOM
+		// A colon after a completed value inside [ ... ] is the slice separator, not a bind;
+		// in operand position (after `[`, `,`, an operator or `(`) it is a bind.
+		if (depth > 0 && !operandExpected) return match
+		// A bind parameter is a significant token (a value): after :lo the next colon in
+		// arr[:lo:hi] is a slice separator (hi names a column), not another bind.
+		operandExpected = false
 		return fn(groups.ph)
 	})
 }
@@ -331,12 +352,24 @@ export function maskBlockComments(
 					if (sql[i + 1] === "'") { out += "'"; i += 2; continue }
 					i++
 					// pg concatenates adjacent constants separated only by whitespace that
-					// includes a newline; each continuation part keeps the E-rules.
+					// includes a newline; a -- line comment in that gap counts as one whitespace
+					// character (its terminating newline satisfies the rule), so it is skipped
+					// too, or the continuation part would be re-scanned as a fresh literal.
+					// Each continuation part keeps the E-rules.
 					let k = i
 					let nl = false
-					while (k < sql.length && (sql[k] === ' ' || sql[k] === '	' || sql[k] === '\n' || sql[k] === '\r' || sql[k] === '\f' || sql[k] === '\v')) {
-						if (sql[k] === '\n' || sql[k] === '\r') nl = true
-						k++
+					while (k < sql.length) {
+						const ch = sql[k]
+						if (ch === ' ' || ch === '	' || ch === '\f' || ch === '\v') { k++; continue }
+						if (ch === '\n' || ch === '\r') { nl = true; k++; continue }
+						if (ch === '-' && sql[k + 1] === '-') {
+							// The comment runs to the next newline (or EOF); lineCommentEnd
+							// returns the index of the terminator, which the next iteration
+							// consumes as the newline.
+							k = lineCommentEnd(sql, k)
+							continue
+						}
+						break
 					}
 					if (nl && sql[k] === "'") { out += sql.slice(i, k + 1); i = k + 1; continue }
 					break

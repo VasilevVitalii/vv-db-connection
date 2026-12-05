@@ -82,7 +82,11 @@ function pgCategory(t: string): TypeCategory {
 	// без модификатора длины (bpchar) вместо character(n). Суффикс массива срезается выше,
 	// поэтому bpchar[] тоже попадает сюда; классификация по имени должна совпадать с
 	// классификацией по OID (1042 → string).
-	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text'].includes(base)) return 'string'
+	// «"char"» — точное написание внутреннего однобайтового типа (OID 18): format_type()
+	// возвращает его в кавычках, и имя (после среза суффикса массива — «"char"[]» → «"char"»)
+	// должно классифицироваться как string, согласованно с OID 18/1002. Кавычки с
+	// произвольных имён при этом не снимаются — это точный литерал, а не правило.
+	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text', '"char"'].includes(base)) return 'string'
 	if (base === 'bytea') return 'binary'
 	if (base === 'boolean') return 'boolean'
 	if (base === 'date') return 'date'

@@ -111,7 +111,7 @@ interface OraImplicitResults {
 	error?: unknown
 }
 
-async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>): Promise<OraImplicitResults> {
+async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>, signal?: AbortSignal): Promise<OraImplicitResults> {
 	const results: TDbRes[] = []
 	const items = res.implicitResults ?? []
 	let cleanupFailed = false
@@ -120,8 +120,23 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 		// With resultSet:false each element would be a plain row array (no metadata);
 		// the adapter always executes with resultSet:true, so skip that shape defensively.
 		if (item === undefined || Array.isArray(item)) continue
+		// An abort means the connection is being torn down (break + close in flight): start
+		// no NEW cursor read (finding #18). Close this and every ResultSet still open WITHOUT
+		// reading them, and report the abort so the caller stops before materializing OUT.
+		if (signal?.aborted) {
+			for (let j = i; j < items.length; j++) {
+				const rest = items[j]
+				if (rest !== undefined && !Array.isArray(rest)) { try { await rest.close() } catch { cleanupFailed = true } }
+			}
+			return { results, cleanupFailed, error: abortError(signal.reason) }
+		}
 		try {
-			results.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(await item.getRows()) })
+			const fetched = await item.getRows()
+			// An abort landing during getRows() must stop before materializeRows (fresh Lob
+			// round-trips) starts. The catch below closes this and every remaining set and
+			// surfaces the abort (finding #18).
+			if (signal?.aborted) throw abortError(signal.reason)
+			results.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(fetched) })
 			await item.close()
 		} catch (err) {
 			// getRows() threw mid-way, or close() failed after a successful read: close
@@ -149,39 +164,85 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 // runtime value), so it cannot be used with instanceof here; a Lob is the only value that
 // carries a getData() reader - the same discriminator the driver itself keys on when
 // materializing an OUT-LOB bound with a maxSize (see its outConverter).
-async function materializeLob(value: unknown): Promise<unknown> {
+//
+// A Lob teardown (destroy()/'close') that fails leaks the descriptor and makes the session
+// unpoolable: the caller must drop it. The failure is surfaced through materializeLob, and a
+// symbol marks the thrown error so every materialization call site can tell a failed teardown
+// apart from a plain read failure BEFORE mapping the error to a TDbError (which would drop the
+// marker). When the read also failed, the read error stays the surfaced failure and only gets
+// marked; the teardown error never replaces it.
+const LOB_CLEANUP_FAILED = Symbol('ora lob cleanup failed')
+
+const markLobCleanupFailed = (err: unknown): unknown => {
+	if (err !== null && (typeof err === 'object' || typeof err === 'function')) {
+		try { (err as Record<symbol, unknown>)[LOB_CLEANUP_FAILED] = true } catch { /* frozen error: marker lost, still surfaced as a plain read error */ }
+	}
+	return err
+}
+
+const isLobCleanupFailed = (err: unknown): boolean =>
+	err !== null && (typeof err === 'object' || typeof err === 'function') &&
+	(err as Record<symbol, unknown>)[LOB_CLEANUP_FAILED] === true
+
+// The first error of a multi-value materialization is what the caller sees, but if ANY value in
+// the batch failed its Lob teardown the descriptor leaked and the session is unpoolable: mark
+// the surfaced (first) error so the caller drops the session even though a different error is
+// what it reports.
+const finalizeMaterializeError = (firstErr: unknown, anyCleanupFailed: boolean): unknown => {
+	if (firstErr === undefined) return undefined
+	return anyCleanupFailed ? markLobCleanupFailed(firstErr) : firstErr
+}
+
+export async function materializeLob(value: unknown): Promise<unknown> {
 	const lob = value as { getData?: unknown; destroy?: unknown; on?: unknown } | null
 	if (value !== null && typeof value === 'object' && typeof lob?.getData === 'function') {
+		let readErr: unknown
+		let readFailed = false
+		let result: string | Buffer | undefined
 		try {
 			// getData()/on()/destroy() must be invoked on the Lob itself: a detached method
 			// has no receiver and a real Lob (a Duplex keyed on `this`) throws, so the read
 			// never happens and the descriptor leaks.
-			return await (lob.getData as () => Promise<string | Buffer>).call(lob)
-		} finally {
-			await closeLob(lob)
+			result = await (lob.getData as () => Promise<string | Buffer>).call(lob)
+		} catch (err) {
+			readErr = err
+			readFailed = true
 		}
+		try {
+			await closeLob(lob)
+		} catch (err) {
+			// A failed teardown leaves the descriptor open and the session unpoolable: surface it
+			// so the caller drops the session. When the read also failed, the read error stays the
+			// surfaced failure (only marked), never replaced by the teardown error.
+			if (!readFailed) throw markLobCleanupFailed(err)
+			readErr = markLobCleanupFailed(readErr)
+		}
+		if (readFailed) throw readErr
+		return result
 	}
 	return value
 }
 
 // getData() reads a Lob but leaves its descriptor open; destroy() releases it and its
 // server-side resources, and the teardown is asynchronous (the Lob is a Duplex). Methods are
-// invoked on the Lob itself, and the 'close' event is awaited before the connection is handed
-// back to the pool, so the descriptor is actually released rather than fire-and-forgotten. A
-// failed teardown is swallowed so it never masks the read result; a no-op 'error' listener
-// keeps a failed close from surfacing as an unhandled 'error' (which would crash the process).
+// invoked on the Lob itself. The promise settles on the 'close' event (teardown succeeded) or
+// on the 'error' event / a throwing destroy() (teardown failed): a failed release must reach
+// the caller so the session is dropped, not be swallowed as a clean close that pools a session
+// with a leaked descriptor. The 'error' listener is registered before destroy() so an error
+// emitted during the teardown does not surface as an unhandled 'error' (which would crash the
+// process).
 async function closeLob(lob: { destroy?: unknown; on?: unknown } | null): Promise<void> {
 	const destroy = lob?.destroy
 	const on = lob?.on
 	if (typeof destroy !== 'function' || typeof on !== 'function') return
-	try {
-		let resolveClose!: () => void
-		const closed = new Promise<void>((resolve) => { resolveClose = resolve })
-		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'error', () => {}) } catch { /* no listener possible */ }
-		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'close', resolveClose) } catch { resolveClose() }
-		try { (destroy as () => unknown).call(lob) } catch { resolveClose() }
-		await closed
-	} catch { /* a failed teardown must not mask the read result */ }
+	await new Promise<void>((resolve, reject) => {
+		let settled = false
+		const ok = (): void => { if (!settled) { settled = true; resolve() } }
+		const fail = (err: unknown): void => { if (!settled) { settled = true; reject(err instanceof Error ? err : new Error(String(err))) } }
+		try { (on as (event: string, listener: (err: unknown) => void) => unknown).call(lob, 'error', fail) } catch (err) { fail(err); return }
+		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'close', ok) } catch (err) { fail(err); return }
+		try { (destroy as () => unknown).call(lob) } catch (err) { fail(err) }
+	})
 }
 
 // Materializes every Lob column in a result row into a string/Buffer. With OUT_FORMAT_OBJECT
@@ -189,17 +250,69 @@ async function closeLob(lob: { destroy?: unknown; on?: unknown } | null): Promis
 // the connection, so a row handed to the caller after the connection is released (stream path)
 // or after COMMIT (transaction path) would be unreadable. Keys are rebuilt via
 // Object.fromEntries so a column literally named '__proto__' stays an own property instead of
-// mutating Object.prototype.
-async function materializeRow(row: Record<string, unknown>): Promise<Record<string, unknown>> {
-	return Object.fromEntries(
-		await Promise.all(Object.keys(row).map(async (key) => [key, await materializeLob(row[key])] as const)),
-	)
+// mutating Object.prototype. Lobs are read SEQUENTIALLY on the connection (not in a
+// Promise.all): a single connection serializes its round-trips, and Promise.all short-circuits
+// on the first failure, leaving the other Lobs still being read/destroyed while the caller
+// closes the cursor or releases the connection. Every column is still processed (so every Lob
+// is read AND destroyed) and the FIRST failure is rethrown afterwards.
+export async function materializeRow(row: Record<string, unknown>): Promise<Record<string, unknown>> {
+	const entries: [string, unknown][] = []
+	let firstErr: unknown
+	let anyCleanupFailed = false
+	for (const key of Object.keys(row)) {
+		try {
+			entries.push([key, await materializeLob(row[key])])
+		} catch (err) {
+			if (firstErr === undefined) firstErr = err
+			if (isLobCleanupFailed(err)) anyCleanupFailed = true
+		}
+	}
+	const err = finalizeMaterializeError(firstErr, anyCleanupFailed)
+	if (err !== undefined) throw err
+	return Object.fromEntries(entries)
 }
 
 // Materializes every Lob in each row of a buffered result (a ResultSet read whole, or
-// res.rows), preserving row order.
-async function materializeRows(rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
-	return Promise.all(rows.map((row) => materializeRow(row)))
+// res.rows), preserving row order. Rows are processed sequentially for the same reason as
+// materializeRow: no Lob operation is left in flight when the materialization returns.
+export async function materializeRows(rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+	const out: Record<string, unknown>[] = []
+	let firstErr: unknown
+	let anyCleanupFailed = false
+	for (const row of rows) {
+		try {
+			out.push(await materializeRow(row))
+		} catch (err) {
+			if (firstErr === undefined) firstErr = err
+			if (isLobCleanupFailed(err)) anyCleanupFailed = true
+		}
+	}
+	const err = finalizeMaterializeError(firstErr, anyCleanupFailed)
+	if (err !== undefined) throw err
+	return out
+}
+
+// Materializes one OUT/INOUT value: a Lob is read+destroyed; an array (a DML
+// `RETURNING ... INTO` returns its values in an array even for one row) is materialized element
+// by element, preserving shape and order.
+async function materializeOutValue(value: unknown): Promise<unknown> {
+	if (Array.isArray(value)) {
+		const out: unknown[] = []
+		let firstErr: unknown
+		let anyCleanupFailed = false
+		for (const el of value) {
+			try {
+				out.push(await materializeLob(el))
+			} catch (err) {
+				if (firstErr === undefined) firstErr = err
+				if (isLobCleanupFailed(err)) anyCleanupFailed = true
+			}
+		}
+		const err = finalizeMaterializeError(firstErr, anyCleanupFailed)
+		if (err !== undefined) throw err
+		return out
+	}
+	return materializeLob(value)
 }
 
 // An OUT/INOUT CLOB/BLOB/NCLOB bind returns a driver Lob object that lives only as long as
@@ -207,15 +320,28 @@ async function materializeRows(rows: Record<string, unknown>[]): Promise<Record<
 // the connection is released (stream path) or handed back after COMMIT (transaction path).
 // Materialize every Lob in the out-binds into a plain string (CLOB/NCLOB) or Buffer (BLOB)
 // BEFORE the result is surfaced and before COMMIT, so the value stays usable after the
-// connection is gone. Non-Lob values pass through untouched (see materializeLob).
-async function materializeLobs(outBinds: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
+// connection is gone. Non-Lob values pass through untouched (see materializeLob). Sequential
+// like materializeRow, and arrays are materialized element-wise (RETURNING ... INTO returns
+// arrays even for a single row).
+export async function materializeLobs(outBinds: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
 	if (outBinds === undefined) return undefined
 	// Object.fromEntries builds a fresh object from own key/value pairs, so a bind named
 	// '__proto__' stays an own property instead of mutating Object.prototype (the old
 	// `out[key] = value` assignment was a silent prototype write for that name).
-	return Object.fromEntries(
-		await Promise.all(Object.keys(outBinds).map(async (key) => [key, await materializeLob(outBinds[key])] as const)),
-	)
+	const entries: [string, unknown][] = []
+	let firstErr: unknown
+	let anyCleanupFailed = false
+	for (const key of Object.keys(outBinds)) {
+		try {
+			entries.push([key, await materializeOutValue(outBinds[key])])
+		} catch (err) {
+			if (firstErr === undefined) firstErr = err
+			if (isLobCleanupFailed(err)) anyCleanupFailed = true
+		}
+	}
+	const err = finalizeMaterializeError(firstErr, anyCleanupFailed)
+	if (err !== undefined) throw err
+	return Object.fromEntries(entries)
 }
 
 // Reads one ResultSet in bounded chunks (ORA_READ_CHUNK rows per getRows) and emits each
@@ -289,7 +415,18 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 	// Oracle unquoted identifiers may contain '$' and '#' after the first letter; the \w
 	// shorthand stops at both and would read the name short.
 	const ident = /^[A-Za-z_][A-Za-z0-9_$#]*/
-	const bodyStart = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
+	// The REFERENCING clause always precedes FOR EACH ROW, so the search for REFERENCING
+	// must NOT stop on FOR: a compound trigger opens its event list with FOR (FOR INSERT OR
+	// UPDATE ON t) BEFORE the REFERENCING clause, and stopping there would miss the renaming
+	// and leave the renamed correlation names bound as bind parameters (finding #15). FOR only
+	// ends the clause once REFERENCING was already found - the name-scan loop below stops on
+	// FOR EACH ROW. The other body-start keywords (WHEN, BEGIN, DECLARE, CALL, COMPOUND)
+	// always come after REFERENCING, so they end the search.
+	const searchStop = new Set(['WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
+	// Ends the REFERENCING clause while scanning its correlation names: FOR EACH ROW comes
+	// right after REFERENCING in a non-compound row trigger, and the rest are the trigger
+	// body / compound-trigger keywords.
+	const clauseEnd = new Set(['FOR', 'WHEN', 'BEGIN', 'DECLARE', 'CALL', 'COMPOUND'])
 	const stop = (): { quoted: string[]; unquoted: string[] } => ({ quoted, unquoted })
 	// Index of the closing quote of a quoted identifier opened at `from`. A doubled ""
 	// inside the identifier is an escaped quote, not the end - skipping it keeps
@@ -319,7 +456,7 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 		if (!kw) { i++; continue }
 		const upper = kw[0].toUpperCase()
 		if (upper === 'REFERENCING') { i += kw[0].length; found = true; break }
-		if (bodyStart.has(upper)) return stop()
+		if (searchStop.has(upper)) return stop()
 		i += kw[0].length
 	}
 	if (!found) return stop()
@@ -339,7 +476,7 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 		const upper = w[0].toUpperCase()
 		i += w[0].length
 		if (upper !== 'OLD' && upper !== 'NEW' && upper !== 'PARENT') {
-			if (bodyStart.has(upper)) return stop()
+			if (clauseEnd.has(upper)) return stop()
 			continue
 		}
 		// Optional AS, then the correlation name - a quoted identifier or a plain word.
@@ -1021,7 +1158,12 @@ export class OraAdapter implements IDbAdapterInternal {
 								}
 							}
 						})
-						.catch((err) => finish(toDbError(err, 'query')))
+						.catch((err) => {
+						// A Lob teardown failure leaks its descriptor and must not be pooled
+						// (finding #12).
+						if (isLobCleanupFailed(err)) dropped = true
+						finish(toDbError(err, 'query'))
+					})
 					return
 				}
 				try {
@@ -1066,12 +1208,20 @@ export class OraAdapter implements IDbAdapterInternal {
 						activeRead = read
 						try {
 							const materialized = await read
+							// Clear the active-read marker BEFORE the row handler: the read has already
+							// settled, so an abort the handler fires synchronously must not break() a
+							// finished read and needlessly drop the session (finding #16). A settled
+							// read needs no interrupt.
+							if (activeRead === read) activeRead = undefined
 							// Re-check after the await: an abort or error during getData()
 							// already published finish(); the row must not be delivered after
 							// the terminal event.
 							if (done) return
 							callback({ kind: 'row', row: materialized })
 						} catch (err) {
+							// A Lob teardown failure leaks its descriptor and must not be pooled
+							// (finding #12).
+							if (isLobCleanupFailed(err)) dropped = true
 							// A Lob materialization failure is unrecoverable for this stream:
 							// destroy it explicitly so the server-side cursor is released (and
 							// 'close' fires) rather than waiting for 'end', which may never
@@ -1276,54 +1426,56 @@ export class OraAdapter implements IDbAdapterInternal {
 			// One idempotent release: every path that hands the connection back (abort teardown,
 			// a fire-and-forget timeout, a lost-connection COMMIT, normal completion) funnels
 			// through here, so two racing paths can never close()/drop the same connection twice.
-			// A single shared promise is the guard; the drop-vs-close decision is made inside,
-			// from the flags visible when the close actually runs. close() can hang or reject;
-			// either way the connection must not go back to the pool half-dead, so both the
-			// timeout (boundedWait false) and the rejection path fall through to a hard
-			// close({drop:true}).
+			// The whole settle (break + in-flight execs) runs under ONE shared deadline (a single
+			// boundedWait), and the drop-vs-close decision is made AFTER the settle, from the flags
+			// visible then: a late `dropped = true` (a stuck-exec abandon that raced this release)
+			// is still honoured, a clean break+settle still pools, and a deadline expiry drops.
+			// close() can hang or reject; either way the connection must not go back to the pool
+			// half-dead, so both the timeout (boundedWait false) and the rejection path fall
+			// through to a hard close({drop:true}).
 			let releasePromise: Promise<void> | undefined
+			// Drops the connection, waiting (bounded) for any still-running exec to settle first
+			// so the drop is not refused as busy. A drop refused because the driver still holds
+			// the statement (an exec that settles late, after the shared deadline) is retried once
+			// that exec settles, so the pool slot is not leaked (finding #17).
+			const dropConnection = (): Promise<void> => (async () => {
+				try {
+					if (await boundedWait(conn.close({ drop: true }))) return
+					// close({drop:true}) timed out and is STILL in flight: one close operation per
+					// connection - a second drop would race that pending one.
+					return
+				} catch { /* the driver refused the drop (connection still busy) */ }
+				const stillRunning = [...inFlightExecs]
+				if (stillRunning.length > 0) {
+					Promise.allSettled(stillRunning).then(() => {
+						conn.close({ drop: true }).catch(() => {})
+					})
+				}
+			})()
 			const release = (): Promise<void> => {
 				if (releasePromise === undefined) {
 					releasePromise = (async () => {
-						// A session already marked dropped needs no interrupt wait: abandonBusyExec
-						// (or a lost-connection COMMIT) already bounded the interrupt/exec waits and
-						// set dropped before calling release(); drop directly so release() does not
-						// re-wait for the same break() a second time.
-						if (dropped) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
-							return
-						}
-						// Wait for break() to land first: close() must not race an interrupted
-						// statement (the driver would answer NJS-032 and drop the slot).
-						let interruptTimedOut = false
-						if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
-						// A lost-connection path already marked the connection lost (drop:true):
-						// drop it without waiting on in-flight execs that will never settle on a
-						// dead socket.
-						if (dropped) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
-							return
-						}
-						// Wait out any in-flight execute() calls, bounded. A timeout means an
-						// execute() is still running on the server: skip the graceful close() (it
-						// would race the in-flight statement and answer NJS-032) and drop the session
-						// directly instead of closing over it.
-						if (inFlightExecs.size > 0 && !(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
-							return
-						}
-						// break() never landed: the statement may still run server-side, so drop
-						// the session rather than return a busy connection to the pool.
-						if (interruptTimedOut) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
-							return
-						}
-						// dropped may have been raised while release() was waiting for the in-flight
-						// execs above (a COMMIT that lost the connection mid-wait sets dropped = true);
-						// re-check it right before the graceful close, or a now-dropped session is pooled
-						// instead of dropped.
-						if (dropped) {
-							try { await boundedWait(conn.close({ drop: true })) } catch {}
+						// break() interrupts the statement running on the server; close() must wait
+						// for it to land, or the driver answers NJS-032 and drops the slot. Issued at
+						// most once (the `interrupt === undefined` guard), only while a statement is
+						// actually running (break() on an idle session cancels it for its next use).
+						if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
+						// Wait for break() AND every in-flight exec to settle under ONE shared
+						// deadline (a single boundedWait, not one per step): a stuck statement must
+						// not dribble out several 1s waits before release decides, and a second path
+						// (abort teardown vs. stuck-exec abandon) racing this release shares the same
+						// deadline instead of running a competing wait (finding #17). On a
+						// lost-connection COMMIT the execs already settled, so this resolves at once.
+						const waits: Promise<unknown>[] = [...inFlightExecs]
+						if (interrupt) waits.push(interrupt)
+						const settled = waits.length === 0 || await boundedWait(Promise.allSettled(waits).then(() => {}))
+						// Decide drop-vs-close AFTER the settle: a late `dropped` (a racing
+						// stuck-exec abandon) is then honoured, a clean break+settle still pools, and
+						// a deadline expiry (an exec still running) drops instead of pooling a busy
+						// session.
+						if (dropped || !settled) {
+							dropped = true
+							await dropConnection()
 							return
 						}
 						try {
@@ -1333,54 +1485,29 @@ export class OraAdapter implements IDbAdapterInternal {
 							// close on the same connection. The pending close settles on its own.
 							return
 						} catch { /* close() rejected (confirmed refusal) - drop below */ }
-						try { await boundedWait(conn.close({ drop: true })) } catch {}
+						dropped = true
+						await dropConnection()
 					})()
 				}
 				return releasePromise
 			}
-			// A bounded in-flight wait timed out: at least one exec() is still running on the
-			// server. Dropping the session over a still-running statement is not safe -
-			// close({drop:true}) on a busy connection can be refused by the driver and leave the
-			// pool slot unavailable forever - so interrupt it with break() (valid only while a
-			// statement is in flight, which is exactly this case), wait for the break AND the
-			// interrupted statement to settle under ONE shared deadline, and then mark the session
-			// dropped and release it. release() sees `dropped` first and drops directly, without
-			// re-waiting for the same break() or the execs.
-			//
-			// The interrupt+settle+drop+release is ONE idempotent operation (a stored promise)
-			// that BOTH the abort teardown and this timeout path join: if the teardown already
-			// issued break() and started release(), a later timeout-driven call must not run its
-			// own wait and set `dropped` only afterwards - release() may already have begun a
-			// graceful close, so the late flag would not change the decision and a broken session
-			// would be pooled. The drop decision is therefore made UP FRONT (synchronously), and
-			// the teardown joins this promise when it already exists. The `interrupt === undefined`
-			// guard keeps break() from ever being issued twice on the same connection.
-			let abandonPromise: Promise<void> | undefined
+			// A stuck exec's outcome is ambiguous (break() interrupted it mid-flight), so the
+			// session must be dropped. Mark it UP FRONT (synchronously) and hand the
+			// interrupt+settle+drop to the SAME shared release() procedure the abort teardown
+			// uses: both branches share one deadline and one drop decision, so a teardown that
+			// already started release() and a later abandon can never run two competing waits or
+			// pool a busy session (finding #17).
 			const abandonBusyExec = (): Promise<void> => {
-				if (abandonPromise === undefined) {
-					abandonPromise = (async () => {
-						if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
-						// A stuck exec's outcome is ambiguous (break() interrupted it mid-flight), so
-						// the session must be dropped: mark it BEFORE the bounded wait so a teardown's
-						// release() (already running, or about to run) drops instead of pooling.
-						dropped = true
-						const waits: Promise<unknown>[] = [...inFlightExecs]
-						if (interrupt) waits.push(interrupt)
-						await boundedWait(Promise.allSettled(waits).then(() => {}))
-						await release()
-					})()
-				}
-				return abandonPromise
+				dropped = true
+				return release()
 			}
 			const teardown = (): void => {
 				// Only interrupt a statement that is actually running; break() on an idle
-				// connection would leave the session cancelled and its next statement
-				// answering ORA-01013. break() is issued at most once per transaction (the
-				// `interrupt === undefined` guard). If a stuck exec already started the shared
-				// interrupt+release operation, join it (its dropped flag is already set) instead of
-				// racing a second release() that could pool the session before the drop lands.
-				if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
-				if (abandonPromise !== undefined) { void abandonPromise; return }
+				// connection would leave the session cancelled and its next statement answering
+				// ORA-01013. break() is issued at most once per transaction (inside release(), the
+				// `interrupt === undefined` guard), and the release is the SAME shared idempotent
+				// procedure abandonBusyExec uses, so an abort teardown and a stuck-exec timeout
+				// share one deadline and never race two competing close()/drop() calls (finding #17).
 				void release()
 			}
 			// A caller that aborted while getConnection() was in flight fired the event
@@ -1461,7 +1588,13 @@ export class OraAdapter implements IDbAdapterInternal {
 							if (res.resultSet) {
 								let readOk = false
 								try {
-									rows = await materializeRows(await res.resultSet.getRows())
+									const fetched = await res.resultSet.getRows()
+									// An abort during getRows() must stop before the row materialization
+									// (a fresh set of Lob round-trips) starts; the finally below closes
+									// the cursor (finding #18). The outer transaction path reports the
+									// abort itself.
+									if (signal.aborted) throw abortError(signal.reason)
+									rows = await materializeRows(fetched)
 									readOk = true
 								} finally {
 									// A close() failure must not mask a getRows() error (the row
@@ -1477,23 +1610,36 @@ export class OraAdapter implements IDbAdapterInternal {
 										if (readOk) throw err
 									}
 								}
+								// An abort during the materialization above is caught here before the
+								// implicit-set reads start (finding #18).
+								if (signal.aborted) throw abortError(signal.reason)
 							} else {
 								rows = await materializeRows((res.rows ?? []) as Record<string, unknown>[])
+								if (signal.aborted) throw abortError(signal.reason)
 							}
 							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 							// sets in res.implicitResults; surface each as its own schema+rows.
 							// A cursor that could not be closed (cleanupFailed) leaves the session
 							// unpoolable: mark it dropped, then rethrow the original read/close
 							// error so this exec fails and COMMIT is not sent over an open cursor.
-							const implicitRead = await readImplicitResults(res)
+							const implicitRead = await readImplicitResults(res, signal)
 							if (implicitRead.cleanupFailed) dropped = true
-							if (implicitRead.error !== undefined) throw implicitRead.error
+							if (implicitRead.error !== undefined) {
+								// A failed Lob teardown inside a read set leaks its descriptor and
+								// must not be pooled (finding #12).
+								if (isLobCleanupFailed(implicitRead.error)) dropped = true
+								throw implicitRead.error
+							}
 							const implicit = implicitRead.results
+							// An abort during the implicit-set reads is caught here before the
+							// OUT/INOUT LOB materialization starts (finding #18).
+							if (signal.aborted) throw abortError(signal.reason)
 							// Materialize OUT/INOUT LOBs here, before this exec resolves: the
 							// transaction commits and releases the connection after the callback
 							// returns, so a Lob handed to the caller in outParams would be unreadable
 							// (its data is fetched lazily over the session) by the time it is used.
 							const outBinds = await materializeLobs(res.outBinds)
+							if (signal.aborted) throw abortError(signal.reason)
 							const out: TDbTxResult = {
 								rows,
 								...(res.rowsAffected != null ? { rowsAffected: res.rowsAffected } : {}),
@@ -1501,12 +1647,15 @@ export class OraAdapter implements IDbAdapterInternal {
 							}
 							if (implicit.length > 0) out.implicitResults = implicit
 							return out
-						})
-						.catch((err) => {
+							})
+							.catch((err) => {
+							// A failed Lob teardown leaks its descriptor and must not be pooled
+							// (finding #12).
+							if (isLobCleanupFailed(err)) dropped = true
 							const e = toDbError(err, 'query')
 							if (firstExecError === undefined) firstExecError = e
 							throw e
-						})
+							})
 					inFlightExecs.add(p)
 					const clearInFlight = (): void => {
 						operationsInFlight -= 1

@@ -87,6 +87,14 @@ export interface ConstraintInfo {
 	type: 'primary_key' | 'unique' | 'check'
 	columns: string[]
 	expression: string | null
+	/**
+	 * Схема таблицы, которой принадлежит ограничение. В Oracle ограничение живёт на
+	 * таблице конкретного владельца, а при поиске без схемы (`schema: null`) читаются
+	 * одноимённые таблицы разных владельцев — без этого поля потребитель не отличит,
+	 * какому владельцу принадлежит запись. `null` — у СУБД без схем (Firebird); поле
+	 * опционально, чтобы адаптеры без схемы могли его не заполнять.
+	 */
+	schema?: string | null
 }
 
 export interface RoutineRef {

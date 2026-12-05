@@ -329,8 +329,11 @@ export const oraCatalog: CatalogAdapter = {
 				scale: cat === 'decimal' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
 				// DATA_DEFAULT хранит и выражение виртуальной колонки — его нельзя выдавать за
-				// DEFAULT; для виртуальных колонок defaultValue = null.
-				defaultValue: S(r, 'virtual_column')?.toUpperCase() === 'YES' ? null : S(r, 'default_value')?.trimEnd() ?? null,
+				// DEFAULT; для виртуальных колонок defaultValue = null. Хвост выражения не
+				// обрезаем: если DEFAULT оканчивается однострочным комментарием «-- …»,
+				// завершающий перевод строки обязан сохраниться, иначе следующий токен DDL
+				// попадёт в комментарий.
+				defaultValue: S(r, 'virtual_column')?.toUpperCase() === 'YES' ? null : S(r, 'default_value') ?? null,
 				isPrimaryKey: pkNames.includes(S(r, 'name')!),
 				comment: S(r, 'obj_comment'),
 			}
@@ -496,7 +499,8 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
-				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression
+				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression,
+				        ic.table_owner AS col_table_owner, ic.table_name AS col_table_name
 				 FROM all_indexes i
 				 JOIN all_ind_columns ic ON ${bin('ic.index_owner', 'i.owner')} AND ${bin('ic.index_name', 'i.index_name')}
 				 LEFT JOIN all_ind_expressions ie
@@ -578,7 +582,14 @@ export const oraCatalog: CatalogAdapter = {
 			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(exprTrim)
 			const plainName = /^"([^"]+)"$/.exec(exprTrim)?.[1]
 			const descColumn = desc?.[1] ?? (isDesc && plainName !== undefined && tableColumns.has(plainName) ? plainName : undefined)
-			if (N(r, 'expr_position') != null && descColumn === undefined) {
+			// У bitmap join index ALL_IND_COLUMNS указывает на колонку присоединённой таблицы:
+			// владелец/таблица колонки отличаются от индексируемой таблицы, и плоский список
+			// локальных колонок IndexInfo не может её представить — name: null, как у выражения.
+			const colTableOwner = S(r, 'col_table_owner')
+			const colTableName = S(r, 'col_table_name')
+			const foreignColumn =
+				colTableOwner != null && colTableName != null && (colTableOwner !== owner || colTableName !== tableName)
+			if ((N(r, 'expr_position') != null && descColumn === undefined) || foreignColumn) {
 				idx.columns.push({ name: null, descending: isDesc })
 			} else {
 				idx.columns.push({ name: descColumn ?? columnName, descending: isDesc })
@@ -617,7 +628,7 @@ export const oraCatalog: CatalogAdapter = {
 				if (want !== undefined && want !== type) continue
 				let c = map.get(key)
 				if (!c) {
-					c = { name, type, columns: [], expression: null }
+					c = { name, type, columns: [], expression: null, schema: owner }
 					map.set(key, c)
 				}
 				c.columns.push(S(r, 'column_name')!)
@@ -644,7 +655,7 @@ export const oraCatalog: CatalogAdapter = {
 				const name = S(r, 'name')!
 				let c = map.get(name)
 				if (!c) {
-					c = { name, type: 'check', columns: [], expression: S(r, 'expression') }
+					c = { name, type: 'check', columns: [], expression: S(r, 'expression'), schema: owner }
 					map.set(name, c)
 				}
 				const col = S(r, 'column_name')

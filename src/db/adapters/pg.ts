@@ -8,7 +8,7 @@ import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, aw
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
 // scalar and array types to their canonical names so `kind` is readable instead of a
 // numeric OID; anything unmapped (extension/custom types) falls back to the OID string.
-const PG_TYPE_NAME: Record<number, string> = {
+export const PG_TYPE_NAME: Record<number, string> = {
 	16: 'bool', 17: 'bytea', 18: 'char', 19: 'name', 20: 'int8', 21: 'int2', 22: 'int2vector',
 	23: 'int4', 24: 'regproc', 25: 'text', 26: 'oid', 27: 'tid', 28: 'xid', 29: 'cid',
 	30: 'oidvector', 114: 'json', 142: 'xml', 194: 'pg_node_tree', 600: 'point', 601: 'lseg',
@@ -21,6 +21,17 @@ const PG_TYPE_NAME: Record<number, string> = {
 	3615: 'tsquery', 3642: 'gtsvector', 3734: 'regconfig', 3769: 'regdictionary', 3802: 'jsonb',
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
 	3926: 'int8range', 4072: 'jsonpath', 4089: 'regnamespace', 4096: 'regrole', 5069: 'xid8',
+	// Built-in scalars whose array is listed below (the internal row types and the six
+	// multiranges): the scalar OID must be mapped too, or `kind` falls back to a raw numeric
+	// OID even though the array type is readable. oid8/regdatabase are PG 19 types, kept here
+	// for completeness next to their arrays (6442/6491) the same way their arrays already are.
+	1033: 'aclitem', 2275: 'cstring', 2970: 'txid_snapshot', 4191: 'regcollation',
+	4451: 'int4multirange', 4532: 'nummultirange', 4533: 'tsmultirange', 4534: 'tstzmultirange',
+	4535: 'datemultirange', 4536: 'int8multirange', 5038: 'pg_snapshot', 6437: 'oid8', 6490: 'regdatabase',
+	// Catalog composite row types and the `record` pseudo-type: their arrays are mapped below
+	// (210/270/272/273/2287), so the scalars must be too or `kind` would fall back to a numeric
+	// OID for a whole-row reference or a record-returning call.
+	71: 'pg_type', 75: 'pg_attribute', 81: 'pg_proc', 83: 'pg_class', 2249: 'record',
 	// built-in array types (fixed OIDs). Complete for every built-in array so `kind` never
 	// falls back to a numeric string for a supported version (e.g. oid[] 1028, xml[] 143,
 	// int4range[] 3905).
@@ -129,6 +140,43 @@ function isSingleStatement(sql: string): boolean {
 	return !toBoundaryText(sql).replace(/[\s;]+$/, '').includes(';')
 }
 
+// Splits a toBoundaryText output into top-level statements on ';'. A ';' inside a
+// BEGIN ATOMIC ... END body (the SQL-standard CREATE FUNCTION/PROCEDURE body) is part of
+// the body, not a statement separator, and the body's closing END is the body's terminator,
+// never the transaction END command - so the whole CREATE FUNCTION reads as ONE statement
+// and neither a body statement nor the closing END is mistaken for a tx-control keyword or a
+// SET/RESET of the pinned parameter. CASE ... END inside the body is tracked too, so its END
+// does not close the atomic body early. Strings, quoted identifiers, dollar-quotes and
+// comments were already flattened to 'x'/' ' by toBoundaryText, so these tokens appear only
+// as code here. A bare BEGIN (a transaction) is deliberately not tracked: its paired END must
+// still surface as a tx-control hit.
+function splitStatements(boundary: string): string[] {
+	const parts: string[] = []
+	const stack: Array<'atomic' | 'case'> = []
+	let start = 0
+	// Alternation order matters: BEGIN ATOMIC must win over a bare BEGIN. The identifier-boundary
+	// lookahead matches the WHOLE token (not a prefix), so BEGINNING/CASES/ENDING are not hits.
+	const re = /BEGIN[ \t\r\n]+ATOMIC(?![A-Za-z0-9_$\x80-\u{10FFFF}])|BEGIN(?![A-Za-z0-9_$\x80-\u{10FFFF}])|CASE(?![A-Za-z0-9_$\x80-\u{10FFFF}])|END(?![A-Za-z0-9_$\x80-\u{10FFFF}])|;/giu
+	let m: RegExpExecArray | null
+	while ((m = re.exec(boundary)) !== null) {
+		const tok = m[0].toUpperCase()
+		if (tok === ';') {
+			if (!stack.includes('atomic')) {
+				parts.push(boundary.slice(start, m.index))
+				start = m.index + 1
+			}
+		} else if (tok.startsWith('BEGIN') && tok.includes('ATOMIC')) {
+			stack.push('atomic')
+		} else if (tok === 'CASE') {
+			stack.push('case')
+		} else if (tok === 'END') {
+			stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
+		}
+	}
+	parts.push(boundary.slice(start))
+	return parts
+}
+
 // A transaction-control statement (COMMIT, ROLLBACK, BEGIN, END, START TRANSACTION, ...)
 // that would end or replace the transaction execTxDynamic manages. Matched on the leading
 // keyword of each top-level statement, in code only - strings, quoted identifiers,
@@ -142,7 +190,7 @@ function isSingleStatement(sql: string): boolean {
 const TX_CONTROL_KEYWORD = /^(?:COMMIT|ROLLBACK|END|ABORT|BEGIN|START\s+TRANSACTION|PREPARE\s+TRANSACTION)(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu
 function txControlStatement(sql: string): string | undefined {
 	const boundary = toBoundaryText(sql)
-	for (const rawStmt of boundary.split(';')) {
+	for (const rawStmt of splitStatements(boundary)) {
 		const stmt = rawStmt.replace(/^\s+/, '')
 		const m2 = TX_CONTROL_KEYWORD.exec(stmt)
 		if (m2 === null) continue
@@ -165,8 +213,8 @@ function txControlStatement(sql: string): string | undefined {
 // break the scan for every later query on the same pooled session. Detected like
 // txControlStatement: on the leading keyword of each top-level statement, in code only, so
 // a keyword inside a string, quoted identifier, dollar-quote or comment is never a hit.
-// RESET ALL is covered too: it reverts the parameter to the role/database default, which
-// may be off even though the session was started with on.
+// RESET ALL and DISCARD ALL are covered too: both revert the parameter to the role/database
+// default, which may be off even though the session was started with on.
 function changesStandardConformingStrings(sql: string): boolean {
 	// The parameter name may be written bare (standard_conforming_strings, case-insensitive)
 	// or quoted ("standard_conforming_strings" - a quoted identifier is case-sensitive, so only
@@ -177,7 +225,7 @@ function changesStandardConformingStrings(sql: string): boolean {
 	// NOT detected: this is a direct-command guard, not a guarantee of session state (accepted
 	// limitation - _clientConfig still pins the mode at connect).
 	const boundary = toBoundaryText(sql, 'standard_conforming_strings')
-	for (const rawStmt of boundary.split(';')) {
+	for (const rawStmt of splitStatements(boundary)) {
 		const stmt = rawStmt.replace(/^\s+/, '')
 		// SET [ SESSION | LOCAL ] <name> [ = | TO ] ... (any value: the mode is pinned to on,
 		// so even a redundant = on is rejected as unsupported)
@@ -187,6 +235,9 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// role/database default, which may be off even though the session started with on.
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
+		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
+		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
 	}
 	return false
 }
@@ -198,7 +249,7 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 	// Pin standard_conforming_strings = on for the scanner (see the helper above): a query
 	// that would change the mode is rejected before any pool slot is borrowed or any
 	// placeholder is resolved, so a session can never drift to off and corrupt later scans.
-	if (changesStandardConformingStrings(query)) throw new Error('pg: standard_conforming_strings is pinned to on for the adapter; SET/RESET of it is not supported')
+	if (changesStandardConformingStrings(query)) throw new Error('pg: standard_conforming_strings is pinned to on for the adapter; SET/RESET/DISCARD ALL of it is not supported')
 	const nameToIndex = new Map<string, number>()
 	const values: unknown[] = []
 	// Count each name once up front: a name that appears more than once is ambiguous wherever
@@ -253,6 +304,15 @@ const ROW_RETURNING_COMMANDS = new Set(['SELECT', 'FETCH'])
 // the first acquire's release would actually run. Unwrapping via this marker re-tracks against
 // the original release every time.
 const WRAPPED_RELEASE = Symbol('vvWrappedRelease')
+
+// One admission slot tracked per pool instance (see _poolAdmission): a queued connect() waits
+// here until a client of the SAME pool is returned, so an old pool being torn down can never
+// gate a fresh pool built by a concurrent connect().
+type TAdmissionEntry = {
+	waiter: { pool: Pool; reject: (err: Error) => void }
+	start: () => void
+	dispose: (() => void) | undefined
+}
 
 // pg's object mode silently loses a value in two shapes: same-named columns collapse into one
 // (for `SELECT 1 AS x, 2 AS x` the row carries only one `x`), and a column named `__proto__`
@@ -327,11 +387,19 @@ export class PgAdapter implements IDbAdapterInternal {
 	// Admission serialized in front of pool.connect(): pg-pool keeps its own FIFO of connect()
 	// waiters with no cancellation, so an aborted call left queued there would accumulate
 	// without bound (connectTimeout is off) and take a slot ahead of live ones. At most `max`
-	// requests reach the pool at once; the rest wait in _admission, where a cancel removes the
-	// entry before it ever enters the pool's queue. `max` is read from the pool so it stays in
-	// sync with the driver's default (10) and any poolMax the adapter grows later.
-	private _outstanding = 0
-	private _admission: Array<{ waiter: { pool: Pool; reject: (err: Error) => void }; start: () => void; dispose: (() => void) | undefined }> = []
+	// requests reach the pool at once; the rest wait in the pool's admission queue, where a
+	// cancel removes the entry before it ever enters pg-pool's queue. `max` is read from the
+	// pool so it stays in sync with the driver's default (10) and any poolMax the adapter grows
+	// later. The counter and queue are PER POOL INSTANCE: close() detaches the old pool while a
+	// concurrent connect() may build a fresh one, and each must gate its own slots - a shared
+	// counter would let the old pool's still-outstanding slots block the new pool's admission
+	// (and vice versa), a deadlock when close() runs with every old slot still checked out.
+	private _poolAdmission = new Map<Pool, { outstanding: number; queue: TAdmissionEntry[] }>()
+	private _admissionFor(pool: Pool): { outstanding: number; queue: TAdmissionEntry[] } {
+		let a = this._poolAdmission.get(pool)
+		if (!a) { a = { outstanding: 0, queue: [] }; this._poolAdmission.set(pool, a) }
+		return a
+	}
 	private pool(): Pool {
 		if (!this._pool) {
 			this._pool = new Pool(this._clientConfig())
@@ -344,16 +412,17 @@ export class PgAdapter implements IDbAdapterInternal {
 
 	// Connects through the current pool, registering the waiter so a close() that lands while
 	// this connect() is still queued rejects it instead of leaving it pending forever. Admission
-	// is serialized in front of pool.connect() (see _admission): a cancel removes a queued
+	// is serialized in front of pool.connect() (see _poolAdmission): a cancel removes a queued
 	// request before it ever reaches pg-pool's uncancellable wait queue, and each returned or
 	// dropped client frees one admission slot.
 	private connect(signal?: AbortSignal): Promise<PoolClient> {
 		const pool = this.pool()
 		const max = (pool as unknown as { options?: { max?: number } }).options?.max ?? 10
+		const admission = this._admissionFor(pool)
 		return new Promise<PoolClient>((resolve, reject) => {
 			const waiter = { pool, reject }
 			this._pendingConnects.add(waiter)
-			const entry = { waiter, start: (): void => {}, dispose: undefined as (() => void) | undefined }
+			const entry: TAdmissionEntry = { waiter, start: (): void => {}, dispose: undefined }
 			entry.start = (): void => {
 				pool.connect().then(
 					(c) => {
@@ -361,14 +430,14 @@ export class PgAdapter implements IDbAdapterInternal {
 						// connect and settled the promise: resolve(c) would be a no-op and the
 						// client would stay checked out, hanging pool.end(). Hand the healthy
 						// client back to the pool instead.
-						if (this._pendingConnects.delete(waiter)) resolve(this._track(c))
-						else { c.release(false); this._slotFreed() }
+						if (this._pendingConnects.delete(waiter)) resolve(this._track(c, pool))
+						else { c.release(false); this._slotFreed(pool) }
 					},
-					(err) => { this._pendingConnects.delete(waiter); this._slotFreed(); reject(err) },
+					(err) => { this._pendingConnects.delete(waiter); this._slotFreed(pool); reject(err) },
 				)
 			}
-			if (this._outstanding < max) {
-				this._outstanding += 1
+			if (admission.outstanding < max) {
+				admission.outstanding += 1
 				entry.start()
 			} else {
 				// A cancel while queued removes the request so it never takes a slot; once
@@ -376,14 +445,14 @@ export class PgAdapter implements IDbAdapterInternal {
 				// late client is returned by the caller. The listener only lives while queued.
 				entry.dispose = signal
 					? addAbortListener(signal, () => {
-						const i = this._admission.indexOf(entry)
+						const i = admission.queue.indexOf(entry)
 						if (i < 0) return
-						this._admission.splice(i, 1)
+						admission.queue.splice(i, 1)
 						this._pendingConnects.delete(waiter)
 						reject(abortError(signal.reason))
 					})
 					: undefined
-				this._admission.push(entry)
+				admission.queue.push(entry)
 			}
 		})
 	}
@@ -393,9 +462,9 @@ export class PgAdapter implements IDbAdapterInternal {
 	// _releaseOnce for this checkout. A mock that returns the same object across acquires would
 	// have its release already wrapped by a previous _track; unwrap through the WRAPPED_RELEASE
 	// marker so the original release runs (and the count is not lost to a chained, already-freed
-	// wrapper). The `freed` guard prevents a double release from both decrementing _outstanding
+	// wrapper). The `freed` guard prevents a double release from decrementing the admission count
 	// twice and tripping pg's own throwOnDoubleRelease.
-	private _track(raw: PoolClient): PoolClient {
+	private _track(raw: PoolClient, pool: Pool): PoolClient {
 		type ReleaseFn = (err?: boolean | Error) => void
 		type Wrapped = ReleaseFn & { [WRAPPED_RELEASE]?: ReleaseFn }
 		const asAny = raw as unknown as { release: Wrapped }
@@ -405,31 +474,35 @@ export class PgAdapter implements IDbAdapterInternal {
 		const wrapper = ((err?: boolean | Error): void => {
 			if (freed) return
 			freed = true
-			release(err)      // return the client to the pool first
-			this._slotFreed() // then free the admission slot and pump the next waiter
+			release(err)           // return the client to the pool first
+			this._slotFreed(pool)  // then free the admission slot of the pool that issued it
 		}) as Wrapped
 		wrapper[WRAPPED_RELEASE] = release
 		asAny.release = wrapper
 		return raw
 	}
 
-	private _slotFreed(): void {
-		this._outstanding = Math.max(0, this._outstanding - 1)
-		this._pump()
+	private _slotFreed(pool: Pool): void {
+		// The slot is freed against the pool that issued the client: a late release of an
+		// old-pool client must not decrement a fresh pool's counter.
+		const admission = this._poolAdmission.get(pool)
+		if (!admission) return // the pool was already closed and its admission state dropped
+		admission.outstanding = Math.max(0, admission.outstanding - 1)
+		this._pump(pool)
 	}
 
 	// Admits queued requests while a slot is free. A slot frees when a client is returned (or
 	// a connect fails), and only then is pool.connect() called for the next waiter - never while
 	// the pool could be full, which is exactly what would queue the request in pg-pool's
 	// uncancellable FIFO.
-	private _pump(): void {
-		const pool = this._pool
-		if (!pool) return
+	private _pump(pool: Pool): void {
+		const admission = this._poolAdmission.get(pool)
+		if (!admission) return
 		const max = (pool as unknown as { options?: { max?: number } }).options?.max ?? 10
-		while (this._outstanding < max && this._admission.length > 0) {
-			const entry = this._admission.shift()!
+		while (admission.outstanding < max && admission.queue.length > 0) {
+			const entry = admission.queue.shift()!
 			entry.dispose?.()
-			this._outstanding += 1
+			admission.outstanding += 1
 			entry.start()
 		}
 	}
@@ -455,15 +528,14 @@ export class PgAdapter implements IDbAdapterInternal {
 					w.reject(new Error('pg: the connection pool was closed'))
 				}
 			}
-			// Drop admission entries bound to this pool whose waiter was just rejected: a later
-			// _pump would otherwise start them against a pool being torn down, and their abort
-			// subscription would linger. Entries for a fresh pool (created by a connect() during
-			// this close) are kept.
-			this._admission = this._admission.filter((e) => {
-				if (e.waiter.pool !== pool) return true
-				e.dispose?.()
-				return false
-			})
+			// Drop this pool's admission state: its queued entries (whose waiters were just
+			// rejected) must be disposed, never started by a later _pump, and their counter must
+			// not linger to decrement against a fresh pool built by a connect() during this close.
+			const admission = this._poolAdmission.get(pool)
+			if (admission) {
+				for (const e of admission.queue) e.dispose?.()
+				this._poolAdmission.delete(pool)
+			}
 			try { await pool.end() } catch {}
 		})()
 		this._closePromise = run

@@ -2,9 +2,9 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
-import { Pool, Query, type PoolClient } from 'pg'
+import { Client, Pool, Query, type PoolClient } from 'pg'
 import { DbConnection } from '../src/index'
-import { PgAdapter, toSchema } from '../src/db/adapters/pg'
+import { PgAdapter, PG_TYPE_NAME, toSchema } from '../src/db/adapters/pg'
 import type { TConnPg } from '../src/db/connection'
 import { loadConnections, reachable, runDbSuite, connHost, connPort } from './helpers'
 
@@ -1204,4 +1204,119 @@ test('pg: a FETCH with zero columns is still the first recordset', async (t) => 
 		return undefined
 	})
 	assert.equal(r.ok, true)
+})
+
+// scan-20261205-0011 #19: the OID table mapped the arrays of several built-in scalars but not
+// the scalars themselves (aclitem 1033, pg_snapshot 5038, the multiranges), so `kind` fell back
+// to a raw numeric OID. This auto-checks the table against the live pg_type catalog: every
+// mapped built-in array must have its element (scalar) type mapped too, so the inconsistency
+// cannot return silently.
+test('pg: every mapped built-in array has its element type mapped (catalog auto-check)', { skip }, async () => {
+	const client = new Client({ host: conn!.host, port: conn!.port ?? 5432, database: conn!.database, user: conn!.user, password: conn!.password })
+	await client.connect()
+	try {
+		const res = await client.query('SELECT oid, typname, typcategory, typelem FROM pg_type WHERE oid < 16384 ORDER BY oid')
+		const rows = res.rows as Array<{ oid: number; typname: string; typcategory: string; typelem: number }>
+		const missing: string[] = []
+		for (const t of rows) {
+			if (t.typcategory !== 'A') continue
+			if (!(t.oid in PG_TYPE_NAME)) continue
+			if (t.typelem === 0 || !(t.typelem in PG_TYPE_NAME)) missing.push(`${t.typname} (${t.oid}) -> elem ${t.typelem}`)
+		}
+		assert.deepEqual(missing, [], 'a mapped built-in array must have its element type mapped')
+	} finally {
+		await client.end()
+	}
+})
+
+// scan-20261205-0011 #20: splitting on ';' treated the semicolons inside a SQL-standard
+// `BEGIN ATOMIC ... END` function/procedure body as statement boundaries, so the body's closing
+// `END` was isolated and rejected as a transaction-control statement. The whole DDL must parse
+// as a single statement and reach the driver.
+test('pg: BEGIN ATOMIC ... END body is not mistaken for a transaction-control statement (#20)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END',
+		'CREATE FUNCTION g(x int) RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; SELECT 2; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
+// scan-20261205-0011 #21: DISCARD ALL resets every session GUC - including
+// standard_conforming_strings, which the adapter pins to `on` - so it must be rejected exactly
+// like RESET ALL, before a pool slot is ever borrowed.
+test('pg: DISCARD ALL is rejected (it resets standard_conforming_strings) (#21)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of ['DISCARD ALL', 'discard all']) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
+})
+
+// scan-20261205-0011 #22: the admission counter was shared across pool instances, so close()
+// with every slot still checked out left the old pool's count gating a fresh pool built by a
+// later connect() - which then queued forever (nothing would free a slot the fresh pool never
+// issued). The counter is now per pool instance: a fresh pool admits at once.
+test("pg: a fresh pool built after close() is not gated by the closed pool's slots (#22)", { timeout: 20_000 }, async (t) => {
+	const connectCalls: Array<{ resolve: (c: PoolClient) => void }> = []
+	t.mock.method(Pool.prototype, 'connect', () => new Promise<PoolClient>((resolve) => { connectCalls.push({ resolve }) }))
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	// Hold every default-pool slot (max 10).
+	const held: Array<Promise<unknown>> = []
+	for (let i = 0; i < 10; i++) held.push(adapter.execStream('SELECT 1', [], () => {}))
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(connectCalls.length, 10, 'all ten default-pool slots are held')
+
+	// close() with every slot still checked out must drop the old pool's admission state, not
+	// leave its counter gating a future pool.
+	await boundedReal(adapter.close(), 'close() with every slot held', 5_000)
+	await Promise.all(held)
+
+	// A connect() after close() builds a fresh pool whose counter starts at zero, so it reaches
+	// pool.connect() immediately instead of queuing behind the closed pool's ten slots.
+	const fresh = adapter.execStream('SELECT 1', [], () => {})
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(connectCalls.length, 11, 'the fresh pool admitted its own slot at once')
+
+	// Resolve the fresh connect so the stream settles and nothing lingers.
+	const fakeClient = Object.assign(new EventEmitter(), {
+		release: (): void => {},
+		getTransactionStatus: (): 'I' => 'I',
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) {
+				queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))
+				return arg
+			}
+			return Promise.resolve({ fields: [], rows: [], rowCount: null })
+		},
+	})
+	connectCalls[10]!.resolve(fakeClient as unknown as PoolClient)
+	await boundedReal(fresh, 'the fresh execStream to settle', 5_000)
 })

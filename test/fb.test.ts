@@ -76,9 +76,9 @@ test('fb: an out param is rejected', async () => {
 })
 
 // review2 §3 (group A): LOB and BigInt for Firebird. node-firebird uploads a Buffer/string
-// value to a BLOB column automatically, and sends a JS bigint as INT128. Reading a BIGINT
-// beyond 2^53 exactly needs numericMode 'string'/'safe' - 'lossy' (default) decodes via
-// JS Number and silently rounds.
+// value to a BLOB column automatically. The BIGINT test below round-trips a value beyond the
+// safe JS Number range (2^53) exactly: numericMode 'string' decodes it as a string, while the
+// default 'lossy' mode decodes through JS Number and silently rounds.
 test('fb: Buffer round-trips through a BLOB column', { skip }, async () => {
 	const db = new DbConnection(conn as TConnFb)
 	// A run-wide unique name so a leftover table from an aborted run can neither fail the
@@ -201,7 +201,7 @@ const fbLive = createRequire(import.meta.url)('node-firebird') as {
 }
 
 // node-firebird wire constants used to build BLOB column metadata in the mocks below.
-const Const = createRequire(import.meta.url)('node-firebird/lib/wire/const') as { SQL_BLOB: number; isc_blob_text: number }
+const Const = createRequire(import.meta.url)('node-firebird/lib/wire/const') as { SQL_BLOB: number; isc_blob_text: number; isc_info_sql_stmt_insert: number }
 
 // Tests that mock attach() also assign to fbLive.connection, and node:test only restores
 // the mocked attach method — the connection property would otherwise leak into the next
@@ -851,4 +851,87 @@ test('fb: a loss during queryAsync skips the BLOB read and fails as query', asyn
 		assert.equal(r.error.code, 'FB_CONN_LOST')
 	}
 	assert.equal(readerCalled, false, 'the BLOB must not be read after the loss')
+})
+
+// scan-20261205-0011 #6: a loss that lands while executeAsync is pending (the driver still
+// answers, so executeAsync returns a result on a dead socket) must not send the DML
+// record-count statementInfo on that socket. failIfDown() now runs right before
+// statementInfo, so the stream fails with FB_CONN_LOST instead of queuing an info request
+// that will never be answered.
+test('fb: a loss during executeAsync stops the DML record-count statementInfo', async (t) => {
+	guardFbConnection(t)
+	let infoCalls = 0
+	const fakeSocket = { destroyed: false, destroy(): void { this.destroyed = true } }
+	const fakeConn = {
+		_isDetach: false,
+		_retry_connection_id: undefined,
+		_socket: fakeSocket,
+		startTransaction: (_iso: unknown, cb: (err: unknown, tx: unknown) => void): void => { cb(null, fakeTx) },
+	}
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({
+			output: [],
+			type: Const.isc_info_sql_stmt_insert,
+			releaseAsync: async (): Promise<void> => {},
+			executeAsync: async (): Promise<unknown> => {
+				// The connection dies while the execute is still in flight; the driver still
+				// answers, so executeAsync returns a result on a dead socket.
+				fakeSocket.destroyed = true
+				return { data: [], fetched: true }
+			},
+			connection: { statementInfo: (): void => { infoCalls += 1 } },
+		}),
+	}
+	const fakeDb = { connection: fakeConn }
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const priv = adapter as unknown as { _execStream: (db: unknown, sql: string, values: unknown[], signal: AbortSignal | undefined, cb: (e: unknown) => void, onCommitting?: () => void, markCommitting?: () => void) => Promise<void> }
+
+	await assert.rejects(
+		bounded(priv._execStream(fakeDb, 'INSERT INTO t VALUES (1)', [], undefined, () => {}, undefined, undefined), 'the DML stream to fail after the loss'),
+		(err: unknown) => (err as { kind?: string }).kind === 'query' && (err as { code?: string }).code === 'FB_CONN_LOST',
+	)
+	assert.equal(infoCalls, 0, 'statementInfo must not be sent on a connection that is already gone')
+})
+
+// scan-20261205-0011 #7: a callback that returns while an exec() is still in flight must not
+// leave the issued exec() promise pending forever. trackedExec() rejects it when the
+// transaction tears down (here the UNFINISHED_EXEC gate), so an await in the caller settles
+// instead of hanging, and the late rejection of the raw driver operation stays observed.
+test('fb: an exec still in flight when the callback returns rejects instead of hanging', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
+		// queryAsync never settles: the exec() stays in flight until the transaction ends.
+		queryAsync: async (): Promise<unknown> => new Promise<never>(() => {}),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	let abandonedOutcome: unknown = 'PENDING'
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		// Fire-and-forget on purpose: observe the late rejection so it is never unhandled.
+		void exec('SELECT 1 FROM rdb$database', []).then(
+			(): unknown => (abandonedOutcome = 'RESOLVED'),
+			(e: unknown): unknown => (abandonedOutcome = e),
+		)
+		return undefined
+	}), 'the transaction to fail with UNFINISHED_EXEC')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.code, 'UNFINISHED_EXEC')
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.notEqual(abandonedOutcome, 'PENDING', 'the abandoned exec() must settle, not hang')
+	assert.equal((abandonedOutcome as { code?: string }).code, 'UNFINISHED_EXEC')
 })

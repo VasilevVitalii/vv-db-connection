@@ -8,6 +8,9 @@ export type TMssqlAuth =
 
 export type TConnMssql = {
 	kind: 'mssql'
+	// Host, or a named instance as `host\instance`. When `server` names an instance, `port`
+	// must be omitted (the instance's port is resolved via SQL Browser); a named instance
+	// combined with an explicit `port` is rejected at construction.
 	server: string
 	port?: number
 	database?: string

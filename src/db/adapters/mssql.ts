@@ -18,6 +18,25 @@ const MSSQL_TX_DONE_WATCHDOG_FALLBACK_MS = 15_000
 // transaction (and its caller) forever behind a graceful ROLLBACK that never completes.
 const MSSQL_ROLLBACK_TIMEOUT_MS = 15_000
 
+// Fallback for a hung BEGIN TRANSACTION in a bare execTxDynamic (no deadline, no external
+// abort): the driver's requestTimeout is disabled (buildPoolConfig sets requestTimeout: 0),
+// so a server that never answers BEGIN would pin the call forever. Firing tears the
+// borrowed connection down (BEGIN was sent but never acknowledged, so a rollback on the
+// half-begun connection is pointless).
+const MSSQL_TX_BEGIN_WATCHDOG_FALLBACK_MS = 15_000
+
+// Fallback for a hung COMMIT under the same no-deadline/no-abort conditions. An
+// unacknowledged COMMIT is ambiguous (the server may already have applied it), so the
+// fallback reports COMMIT_TIMEOUT - never 'timeout' - and force-releases the connection.
+const MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS = 15_000
+
+// Marker for the COMMIT fallback watchdog (no deadline, no answer). It must be
+// distinguishable from a driver/transport error so the catch reports COMMIT_TIMEOUT
+// (ambiguous) instead of COMMIT_ABORTED, and from a server error number.
+class MssqlCommitFallback extends Error {
+	constructor() { super('mssql: COMMIT did not finish within the fallback watchdog') }
+}
+
 // Server error numbers that unambiguously mean SQL Server refused the COMMIT: it evaluated
 // the COMMIT and answered "no", so nothing was applied and a rollback is safe. A positive
 // `number` NOT in this set does not prove the COMMIT itself was refused. That includes 266
@@ -135,13 +154,26 @@ export function duplicateColumnName(columns: Record<string, unknown> | unknown[]
 	return undefined
 }
 
+// A named instance in `server` (host\instance) resolves its port through SQL Browser, while
+// an explicit `port` pins a direct TCP endpoint. tedious rejects the pair together ('Port
+// and instanceName are mutually exclusive'), and silently dropping the port would connect
+// somewhere the caller did not ask for. Reject the combination up front with a clear error
+// instead of letting either happen. The regex mirrors the driver's own named-server split
+// (mssql/lib/base/connection-pool.js), so validation matches the driver's interpretation.
+function assertServerPortCombo(p: TConnMssql): void {
+	if (p.port !== undefined && /^(.*)\\(.*)$/.test(p.server)) {
+		throw new TypeError(`mssql: server "${p.server}" names an instance (host\\instance) and cannot be combined with an explicit port; drop the port (the instance's port is resolved via SQL Browser) or drop the instance name and connect to the host with the port`)
+	}
+}
+
 export function buildPoolConfig(p: TConnMssql): sql.config {
+	assertServerPortCombo(p)
 	const base: sql.config = {
 		server:   p.server,
-		// Set the port only when it is given explicitly. mssql parses server='host\instance'
-		// into options.instanceName and tedious throws 'Port and instanceName are mutually
-		// exclusive' when a port is present, so a defaulted 1433 would break named instances.
-		// Leaving the key off lets the driver apply its own 1433 default.
+		// Set the port only when it is given explicitly. A named instance combined with an
+		// explicit port is rejected up front (assertServerPortCombo) instead of reaching
+		// tedious's 'Port and instanceName are mutually exclusive'. Leaving the key off lets
+		// the driver apply its own 1433 default.
 		...(p.port !== undefined ? { port: p.port } : {}),
 		...(p.database ? { database: p.database } : {}),
 		...(p.connectTimeout !== undefined ? { connectionTimeout: p.connectTimeout } : {}),
@@ -203,6 +235,7 @@ class MssqlStatementTracker {
 export class MssqlAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnMssql) {
 		assertTimeoutMs('mssql: connectTimeout', p.connectTimeout)
+		assertServerPortCombo(p)
 	}
 
 	// One pool per adapter, created lazily and reused across execStream calls. Building
@@ -211,10 +244,36 @@ export class MssqlAdapter implements IDbAdapterInternal {
 	// pool-level re-emit of a lost connection (the request ends on its own).
 	private _pool?: sql.ConnectionPool
 	private _poolPromise?: Promise<sql.ConnectionPool>
+	// Tracks the connection the shared pool issues to each in-flight request. The driver
+	// keeps the borrowed connection in the acquire callback's closure (mssql base/request),
+	// and the tedious Request's own `.connection` is only assigned once makeRequest() runs —
+	// after the acquire. hardStop() therefore needs this map to tear the connection down
+	// even when a request is aborted while still waiting to borrow one (see #9).
+	private readonly issuedConns = new WeakMap<object, { close(): void }>()
 	private pool(): Promise<sql.ConnectionPool> {
 		if (!this._pool) {
 			this._pool = new sql.ConnectionPool(buildPoolConfig(this.p))
 			this._pool.on('error', () => {})
+			// Wrap the shared pool's acquire so every connection it hands a request is
+			// recorded the moment it is issued: an abort can land while the request is still
+			// queued for a connection (before the driver assigns _currentRequest and its
+			// .connection), and a cancel() in that window strands the slot instead of freeing
+			// it. Tracking here gives hardStop() the real connection in every phase.
+			// Guarded: a minimal test double for connect()/reconnect does not implement
+			// acquire, and the real driver always does. Without the guard, binding a missing
+			// acquire would throw before connect() even ran.
+			const poolAcquire = (this._pool as unknown as { acquire?: (req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void) => unknown }).acquire
+			if (typeof poolAcquire === 'function') {
+				const rawAcquire = poolAcquire.bind(this._pool)
+				;(this._pool as unknown as { acquire: unknown }).acquire = (requester: unknown, callback: (err: unknown, connection?: unknown, config?: unknown) => void): unknown => {
+					return rawAcquire(requester, (err, connection, config) => {
+						if (!err && connection !== undefined && (typeof requester === 'object' || typeof requester === 'function')) {
+							this.issuedConns.set(requester as object, connection as { close(): void })
+						}
+						callback(err, connection, config)
+					})
+				}
+			}
 		}
 		// Cache the connect promise so close() can observe an in-flight connect, and a
 		// failed connect is retried on the next call instead of replayed forever.
@@ -329,10 +388,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// Tear the borrowed connection down hard. cancel() only sends an ATTN and
 			// waits for a server response that may never come, which strands the tarn
 			// slot forever (contract: "tear down without waiting"). Destroying the socket
-			// completes the request locally and releases the connection at once.
+			// completes the request locally and releases the connection at once. The
+			// connection is tracked from the moment the pool issues it (see the acquire
+			// wrap in pool()), because an abort can land while the request is still queued —
+			// before _currentRequest (and its .connection) exist. The tedious Request's
+			// .connection is only a fallback for a request already sent; cancel() is the
+			// last resort.
 			const hardStop = (): void => {
 				try {
-					const conn = (request as unknown as { _currentRequest?: { connection?: { close(): void } } })._currentRequest?.connection
+					const conn = this.issuedConns.get(request as object)
+						?? (request as unknown as { _currentRequest?: { connection?: { close(): void } } })._currentRequest?.connection
 					if (conn) conn.close()
 					else request.cancel()
 				} catch {}
@@ -474,6 +539,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// the background (see the success path below); the finally must not close() it a
 			// second time. Declared OUTSIDE the try so it is in scope in the finally.
 			let released = false
+			// A deadline (timeoutMs) bounds BEGIN and COMMIT through the signal; without one the
+			// signal never fires, so a hung BEGIN/COMMIT needs its own fallback watchdog (armed in
+			// the begin/commit phases below).
+			const hasDeadline = timeoutMs !== undefined && timeoutMs !== 0
 			// A dedicated pool is created for this transaction. An already-aborted signal
 			// must not even start it, and an abort mid-connect must stop the wait at once
 			// and hand the still-connecting pool to a background close once the driver
@@ -517,15 +586,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
 				if (conn === undefined || conn === releasedConn) return
 				releasedConn = conn
-				// Exclude the connection from re-issuance FIRST: rip the socket, or close the
-				// connection itself when there is no socket. Only then hand the borrow back, so
-				// a waiting borrower never receives a live session still carrying the unfinished
-				// transaction. release() is attempted separately so a throwing close never skips it.
-				try {
-					const c = conn as { socket?: { destroy(): void }; close?: () => void }
-					if (c.socket) c.socket.destroy()
-					else if (c.close) c.close()
-				} catch { /* best effort */ }
+				const c = conn as { socket?: { destroy(): void }; close?: () => void }
+				// Exclude the connection from re-issuance FIRST: rip the socket (falling back to
+				// close() when there is no socket, or when destroy() throws) so a waiting borrower
+				// never receives a live session still carrying the unfinished transaction. Only a
+				// connection that is no longer live is handed back; one that could not be torn down
+				// at all is left busy so the background pool.close() destroys it instead of
+				// re-issuing it. release() runs in its own try so a throwing close never skips it
+				// on an already-excluded connection.
+				let excluded = false
+				if (c.socket) {
+					try { c.socket.destroy(); excluded = true } catch { /* fall through to close() */ }
+				}
+				if (!excluded && c.close) {
+					try { c.close(); excluded = true } catch { /* best effort */ }
+				}
+				if (!excluded) return
 				try {
 					;(pool as unknown as { release(c: unknown): void }).release(conn)
 				} catch { /* best effort */ }
@@ -607,8 +683,42 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// pin the transaction here forever while teardown already handed pool.close() to
 				// the background and that close waits on the busy connection. awaitWithSignal
 				// lets go on abort; the begin() promise keeps running and is released on settle.
+				// With NO deadline and NO external abort the signal never fires, so a hung BEGIN
+				// would pin the call forever (the driver's requestTimeout is disabled) - the
+				// fallback timer below bounds it and tears the half-begun connection down.
 				beginPromise = tx.begin()
-				await awaitWithSignal(beginPromise, signal)
+				let beginWatchdog: ReturnType<typeof setTimeout> | undefined
+				try {
+					if (hasDeadline) {
+						// The deadline already bounds the BEGIN through the signal.
+						await awaitWithSignal(beginPromise, signal)
+					} else {
+						await awaitWithSignal(Promise.race([
+							beginPromise,
+							new Promise<never>((_, reject) => {
+								beginWatchdog = setTimeout(() => reject(new Error(`mssql: BEGIN TRANSACTION did not finish within ${MSSQL_TX_BEGIN_WATCHDOG_FALLBACK_MS}ms`)), MSSQL_TX_BEGIN_WATCHDOG_FALLBACK_MS)
+								beginWatchdog.unref?.()
+							}),
+						]), signal)
+					}
+				} catch (err) {
+					// A hung BEGIN (fallback fired, not an abort) leaves the borrowed connection
+					// busy waiting for a response that never came: there is nothing to roll back,
+					// so force-release instead. The abort case re-throws to the outer catch, which
+					// owns the release for it.
+					if (!signal.aborted) {
+						tornDown = toDbError(err instanceof Error ? err : new Error(String(err)), 'tx')
+						teardown()
+						// begin() keeps running: when it settles (the hung BEGIN fails or the
+						// torn-down socket rejects it), force-release the connection it acquired so
+						// the background pool.close() never waits on it. Idempotent by identity.
+						void beginPromise?.then(() => forceReleaseTx(), () => forceReleaseTx())
+						return { ok: false, error: tornDown }
+					}
+					throw err
+				} finally {
+					if (beginWatchdog !== undefined) clearTimeout(beginWatchdog)
+				}
 				// begin() may resolve after the deadline fired mid-acquire: teardown already
 				// ripped the socket (and handed pool.close() to the background). Re-check before
 				// running the callback so it does not execute side effects after the caller
@@ -908,7 +1018,28 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// server may already have committed, so a plain timeout would make a
 					// retry double-apply. The external abort still applies.
 					armCommitDeadline()
-					await transaction.commit()
+					// With NO deadline and NO external abort the signal never fires and
+					// armCommitDeadline is a no-op, so a hung COMMIT would pin the call forever
+					// (the driver's requestTimeout is disabled). The fallback timer below bounds it
+					// and reports the same ambiguous COMMIT_TIMEOUT (no answer does not mean the
+					// transaction was not committed).
+					const commitPromise = transaction.commit()
+					let commitWatchdog: ReturnType<typeof setTimeout> | undefined
+					try {
+						if (hasDeadline) {
+							await awaitWithSignal(commitPromise, signal)
+						} else {
+							await awaitWithSignal(Promise.race([
+								commitPromise,
+								new Promise<never>((_, reject) => {
+									commitWatchdog = setTimeout(() => reject(new MssqlCommitFallback()), MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS)
+									commitWatchdog.unref?.()
+								}),
+							]), signal)
+						}
+					} finally {
+						if (commitWatchdog !== undefined) clearTimeout(commitWatchdog)
+					}
 					// The abort can land while COMMIT is in flight: teardown then owns the pool
 					// and the commit was never acknowledged, so the success path below must not
 					// run (no commitConfirmed, no double close).
@@ -917,6 +1048,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// caller's result no longer waits on the pool release below.
 					commitConfirmed(result)
 				} catch (err) {
+					// The fallback COMMIT watchdog fired (no deadline, no answer): the transaction
+					// may already have committed, so report the ambiguous COMMIT_TIMEOUT and
+					// force-release - never a plain 'timeout' (a retry would double-apply).
+					if (err instanceof MssqlCommitFallback) {
+						tornDown = toDbError(new Error(`mssql: COMMIT did not finish within ${MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS}ms`), 'tx')
+						teardown()
+						return { ok: false, error: { message: 'mssql: COMMIT outcome unknown (no answer within the fallback watchdog); the transaction may or may not have been committed', kind: 'tx', code: 'COMMIT_TIMEOUT' } }
+					}
 					// Distinguish a server-acknowledged COMMIT refusal from a lost connection:
 					// only a whitelisted server error number proves the server evaluated the COMMIT
 					// and answered "no" (nothing applied, rollback safe). Any other positive number

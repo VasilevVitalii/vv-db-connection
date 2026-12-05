@@ -1019,6 +1019,13 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 		await bounded(Promise.race([waitFor(() => active.size === 1, 'the watchdog to be armed at statement send'), generatorFailure]), 'the watchdog to be armed at statement send')
 		let prevActive = active.values().next().value as unknown
 
+		// A bare execTxDynamic (no deadline) arms a BEGIN fallback watchdog before the
+		// statement watchdog (mssql #11): it is armed and cleared before the send, so the
+		// statement's clears start at clearedAll[baseCleared] and its arms at
+		// armedAll[baseArmed - 1]. Capture the baselines here (send already armed).
+		const baseArmed = armedAll.length
+		const baseCleared = clearedAll.length
+
 		// After EACH event the active timer must be replaced: the previous one cleared and a
 		// fresh one armed — assert per-event, not once after 'done'. Race each event wait
 		// against the generator's failure so a throw from req.emit() surfaces here instead
@@ -1028,7 +1035,7 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 			assert.equal(active.size, 1, `after ${order[i]}: exactly one active watchdog handle must remain`)
 			const current = active.values().next().value as unknown
 			assert.notEqual(current, prevActive, `after ${order[i]}: a fresh handle must be armed in place of the previous one`)
-			assert.equal(clearedAll[i], prevActive, `after ${order[i]}: the previously active handle must be the one cleared`)
+			assert.equal(clearedAll[baseCleared + i], prevActive, `after ${order[i]}: the previously active handle must be the one cleared`)
 			prevActive = current
 			advance[i]()
 		}
@@ -1036,13 +1043,14 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 		// 'done' must clear the last timer so none outlives the exec.
 		await bounded(Promise.race([emittedP[order.length - 1], generatorFailure]), 'the done event to be emitted')
 		assert.equal(active.size, 0, 'after done: no active watchdog timer may remain')
-		// Arm at send + re-arm on error, recordset, row and rowsaffected = 5 arms. Each
-		// re-arm clears the previous handle, and 'done' clears the last: cleared must
-		// mirror armed exactly (no active timer remains). Assert HERE, before the
+		// Arm at send + re-arm on error, recordset, row and rowsaffected = 5 statement arms,
+		// excluding the BEGIN fallback watchdog (one arm before the send). Each re-arm clears
+		// the previous handle, and 'done' clears the last: the statement clears must mirror
+		// the statement arms exactly (no active timer remains). Assert HERE, before the
 		// transaction settles: boundedRollback arms its own timer afterwards, which is a
 		// rollback bound, not the watchdog, and must not be counted as a liveness re-arm.
-		assert.equal(armedAll.length, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armedAll.length}`)
-		assert.deepEqual(clearedAll, armedAll, 'each re-arm must clear the previous timer and done must clear the last')
+		assert.equal(armedAll.length - baseArmed + 1, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armedAll.length - baseArmed + 1}`)
+		assert.deepEqual(clearedAll.slice(baseCleared), armedAll.slice(baseArmed - 1), 'each re-arm must clear the previous timer and done must clear the last')
 
 		// Await the transaction result in the SAME protected block as the event checks: if
 		// the events all passed but this wait times out, the failure must still cancel the

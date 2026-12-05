@@ -90,7 +90,10 @@ function defaultExpression(def: string): string {
 				else { i++ }
 			}
 		} else if ((ch === 'A' || ch === 'a') && def.slice(i, i + 2).toUpperCase() === 'AS' && !isWord(def[i - 1]) && !isWord(def[i + 2])) {
-			return def.slice(i + 2).trim()
+			// Только пробельный префикс после AS: хвост выражения сохраняется, чтобы
+			// завершающий перевод строки после однострочного комментария («-- …») не был
+			// срезан и следующий токен DDL не попал в комментарий.
+			return def.slice(i + 2).trimStart()
 		} else {
 			i++
 		}
@@ -392,18 +395,35 @@ export const mssqlCatalog: CatalogAdapter = {
 
 	async listIndexes(db, o) {
 		const schema = o.schema ?? 'dbo'
+		// column_store_order_ordinal появился в sys.index_columns только в SQL Server 2022:
+		// на 2019 и ранее безусловная ссылка роняла бы listIndexes даже для B-tree. Поле нужно
+		// лишь для сортировки ORDER(...) упорядоченного columnstore (в результат оно не
+		// попадает), поэтому при его отсутствии подставляем константу — порядок тогда падает
+		// на index_column_id. Наличие поля узнаём из каталога (COL_LENGTH возвращает NULL для
+		// отсутствующей колонки), а не по версии сервера.
+		const cs = await queryRows(
+			db,
+			`SELECT CASE WHEN COL_LENGTH('sys.index_columns', 'column_store_order_ordinal') IS NULL THEN 0 ELSE 1 END AS has_cs`,
+			[],
+			o,
+		)
+		if (!cs.ok) return cs
+		const hasCsOrder = Number(cs.result[0]?.has_cs) === 1
+		const csSelect = hasCsOrder
+			? 'ic.column_store_order_ordinal AS cs_order_ordinal'
+			: 'CAST(0 AS int) AS cs_order_ordinal'
 		const rows = await queryRows(
 			db,
 			`SELECT s.name AS schema_name, i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_primary,
 			        c.name AS column_name, ic.is_descending_key AS is_descending,
 			        i.type AS index_type, ic.key_ordinal AS key_ordinal, ic.index_column_id AS index_column_id,
-			        ic.column_store_order_ordinal AS cs_order_ordinal
+			        ${csSelect}
 			 FROM sys.indexes i
 			 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
-			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR (i.type IN (1, 2) AND ic.key_ordinal > 0) OR (i.type NOT IN (1, 2, 5, 6) AND ic.is_included_column = 0))
+			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR (i.type IN (1, 2) AND ic.key_ordinal > 0) OR i.type IN (3, 4) OR (i.type NOT IN (1, 2, 3, 4, 5, 6) AND ic.is_included_column = 0))
 			 ORDER BY i.name, ic.key_ordinal, ic.index_column_id`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -481,7 +501,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
-					c = { name, type, columns: [], expression: null }
+					c = { name, type, columns: [], expression: null, schema }
 					map.set(name, c)
 				}
 				c.columns.push(String(r.column_name))
@@ -510,6 +530,7 @@ export const mssqlCatalog: CatalogAdapter = {
 					type: 'check',
 					columns: colName != null ? [colName] : [],
 					expression: S(r, 'expression'),
+					schema,
 				})
 			}
 		}

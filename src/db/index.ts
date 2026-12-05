@@ -471,7 +471,14 @@ export class DbConnection {
 	// the error is given from here and the call returns at once; the adapter is only
 	// asked to drop its connection, so a driver stuck in its own teardown cannot hold
 	// it either.
-	public async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions, startProbe = true): Promise<void> {
+	// Public entry point: auto-probe is always on for an arbitrary query. The internal
+	// probe toggle (startProbe) is private, so a caller can never disable the auto-check
+	// for its own statement - only ping(), which is itself a probe, passes false.
+	public async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions): Promise<void> {
+		return this._execStream(query, params, callback, options, true)
+	}
+
+	private async _execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions, startProbe = true): Promise<void> {
 		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
 		const idleTimeout  = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		// Validate the silence deadlines first, before any driver is loaded: a negative,
@@ -591,12 +598,12 @@ export class DbConnection {
 			// the error to the callback and releases the race, all at once.
 			const finishEarly = (error: TDbError): void => {
 				if (settled) return
-				// An abort that lands while the adapter is inside COMMIT has an ambiguous outcome
-				// (the server may already have applied the changes): report COMMIT_ABORTED, not a
-				// plain ABORTED the caller might retry.
-				if (committing && error.kind === 'aborted') {
-					error = commitAbortedError(signal?.reason)
-				}
+				// The error is already classified by the caller: the signal handler turns an
+				// external abort into COMMIT_ABORTED when it lands inside COMMIT, the silence
+				// timer fires with COMMIT_TIMEOUT, and the rejection branch keeps a known
+				// commit code. finishEarly must not re-classify by kind, or an adapter that
+				// rejects with kind 'aborted' + code 'COMMIT_ABORTED' would lose its own
+				// diagnostic to a fresh commitAbortedError(signal.reason).
 				settled = true
 				clearTimeout(timer)
 				endError = error
@@ -676,12 +683,16 @@ export class DbConnection {
 				// listens to. The two awaits above (the adapter load and the shared ping) each had an
 				// aborted re-check on their other side, so by here the signal is not yet aborted.
 				if (signal) {
-					offExternal = onAbort(signal, () => finishEarly(abortError(signal.reason)))
+					// An external abort that lands while the adapter is inside COMMIT has an
+					// ambiguous outcome (the server may already have applied the changes): classify
+					// here so finishEarly receives the final error and never re-classifies by kind
+					// (which would overwrite a rejection that already carried a known commit code).
+					offExternal = onAbort(signal, () => finishEarly(committing ? commitAbortedError(signal.reason) : abortError(signal.reason)))
 				}
 				// The adapter signals it is about to send COMMIT through this separate hook (not
 				// through the stream callback, so the consumer's event type stays TDbStreamEvent).
 				// From here an abort or deadline has an ambiguous outcome, so re-arm the silence
-				// timer to report COMMIT_TIMEOUT and let finishEarly remap an external abort to
+				// timer to report COMMIT_TIMEOUT; the signal handler maps an external abort to
 				// COMMIT_ABORTED. Only the FIRST signal arms: a repeated one must not reset the
 				// COMMIT deadline and give a misbehaving adapter unlimited time.
 				const onCommitting = (): void => {
@@ -1027,7 +1038,7 @@ export class DbConnection {
 		// explicit ping is itself a probe, and the auto-probe would not be bounded by
 		// firstDataTimeoutMs. A shared probe already in flight is still awaited.
 		let error: TDbError | undefined
-		await this.execStream(adapter.pingQuery(), [], (event) => {
+		await this._execStream(adapter.pingQuery(), [], (event) => {
 			if (event.kind === 'finish') error = event.error
 		}, opts, false)
 		if (error) return { ok: false, error }
