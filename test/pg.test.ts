@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
@@ -52,16 +52,31 @@ async function boundedReal<T>(p: Promise<T>, what: string, ms = 5_000): Promise<
 	}
 }
 
+// @types/node here is pinned to the 18.19 shape, whose MockTimers.enable takes the
+// deprecated array form; Node 20+ switched to an options object ({ apis }). Pick the
+// form the running Node understands so the deadline tests work on both (the package
+// declares engines >=18.19).
+function enableMockTimers(t: TestContext): void {
+	const nodeMajor = Number(process.versions.node.split('.')[0] ?? '0')
+	if (nodeMajor >= 20) {
+		;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis: ['setTimeout'] })
+	} else {
+		t.mock.timers.enable(['setTimeout'])
+	}
+}
+
 // A colon inside a string literal is text, not a parameter: the query must come back
-// verbatim, not with the literal rewritten to '12@30'.
+// verbatim, not with the literal rewritten. The literal carries a :v of its own, so a
+// scanner that wrongly rewrites :name inside strings (and only skips :30 because '3' is
+// not a letter) must leave this inner :v alone and substitute only the outer :v param.
 test('pg: colon inside a string literal stays literal', { skip }, async (t) => {
 	const db = new DbConnection(conn!)
 	t.after(async () => { await db.close() })
-	const r = await db.exec("SELECT '12:30' AS t, :v AS v", [{ name: 'v', value: 'hello' }])
+	const r = await db.exec("SELECT '12:30 :v' AS t, :v AS v", [{ name: 'v', value: 'hello' }])
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	if (!r.ok) return
 	const row = r.result[0]!.rows[0] as Record<string, unknown>
-	assert.equal(row.t, '12:30')
+	assert.equal(row.t, '12:30 :v')
 	assert.equal(row.v, 'hello')
 })
 
@@ -118,9 +133,7 @@ test('pg: param not found fails before connecting', async (t) => {
 // and the call ends at once. The connect() promise keeps running; once it resolves, the
 // late client is healthy (BEGIN never ran), so it is returned to the pool, not destroyed.
 test('pg: execTxDynamic returns a healthy client to the pool when the deadline fires during connect', { timeout: 5000 }, async (t) => {
-	// @types/node 18.19 types enable() with the deprecated array form; the running Node
-	// uses the object form ({ apis }), so cast past the stale declaration.
-	t.mock.timers.enable({ apis: ['setTimeout'] } as never)
+	enableMockTimers(t)
 	let releaseGate!: () => void
 	const gate = new Promise<void>((resolve) => { releaseGate = resolve })
 	let released = 0
@@ -152,6 +165,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const rPromise = adapter.execTxDynamic(async () => { bodyEntered = true; throw new Error('body must not run') }, 50)
 	let r: Awaited<typeof rPromise>
+	let failed = false
 	let failure: unknown
 	try {
 		await connectP // connect() is in flight; the client-issue barrier is still closed
@@ -163,6 +177,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'timeout')
 	} catch (err) {
+		failed = true
 		failure = err
 	} finally {
 		// Always unblock the late connect() so the healthy client it delivers is returned
@@ -175,10 +190,10 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 		try {
 			await boundedReal(releasedP, 'the late-arriving client to be released')
 		} catch (cleanupErr) {
-			if (failure === undefined) throw cleanupErr
+			if (!failed) throw cleanupErr
 		}
 	}
-	if (failure !== undefined) throw failure
+	if (failed) throw failure
 
 	// The body resumed on an already-aborted signal and returned the healthy client to
 	// the pool (the abort event will not fire again).
@@ -199,7 +214,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 // is the deterministic backstop (mssql's teardown is best-effort, so it cannot be the only
 // line of defence).
 test('pg: a cb that resolves after the deadline does not commit', { timeout: 5000 }, async (t) => {
-	t.mock.timers.enable({ apis: ['setTimeout'] } as never)
+	enableMockTimers(t)
 	let commits = 0
 	let rollbacks = 0
 	let releasedSig!: () => void
@@ -254,7 +269,7 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 // socket teardown. A cb that ignores the abort and calls exec again after the deadline must
 // see a rejection (kind 'timeout'), not a statement run on the torn-down transaction.
 test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000 }, async (t) => {
-	t.mock.timers.enable({ apis: ['setTimeout'] } as never)
+	enableMockTimers(t)
 	const queries: string[] = []
 	let releasedSig!: () => void
 	const releasedP = new Promise<void>((resolve) => {
@@ -406,6 +421,7 @@ test('pg: execStream returns a healthy client to the pool when abort fires durin
 	const events: { kind: string; error?: { kind?: string } }[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => events.push(e), abort.signal)
 
+	let failed = false
 	let failure: unknown
 	try {
 		// Bound every wait: connect() entry and the aborted run. within() clears its own
@@ -422,6 +438,7 @@ test('pg: execStream returns a healthy client to the pool when abort fires durin
 		assert.equal(finishes.length, 1, 'exactly one finish must be emitted')
 		assert.equal(finishes[0]!.error?.kind, 'aborted', 'the finish reports the abort')
 	} catch (err) {
+		failed = true
 		failure = err
 	} finally {
 		// Now issue the client: it must be returned to the pool fire-and-forget without a query.
@@ -432,16 +449,21 @@ test('pg: execStream returns a healthy client to the pool when abort fires durin
 		try {
 			await within(releasedP, 5_000, 'the client must be returned to the pool')
 		} catch (cleanupErr) {
-			if (failure === undefined) throw cleanupErr
+			if (!failed) throw cleanupErr
 		}
 	}
-	if (failure !== undefined) throw failure
+	if (failed) throw failure
 
 	assert.equal(queried, 0, 'the query must not run after an abort during connect')
 	assert.equal(released, 1, 'the healthy client is returned to the pool')
 	assert.equal(releaseArgs.length, 1, 'release() is called exactly once')
 	assert.ok(!releaseArgs[0], 'release() must return the client without the deletion flag')
 	assert.equal(destroyed, 0, 'the socket is not ripped - no query ran on it')
+	// Re-check the journal after the late client was handled: the healthy return path
+	// (releaseGate → connect() resolves → release(false)) must not emit a second finish.
+	const finishesAfterRelease = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishesAfterRelease.length, 1, 'exactly one finish must be emitted after the late client is returned')
+	assert.equal(finishesAfterRelease[0]!.error?.kind, 'aborted', 'the finish still reports the abort')
 })
 
 // review22 2.1: a direct adapter consumer used to see buffered stream rows delivered after
@@ -519,6 +541,7 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 	const abort = new AbortController()
 	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
 
+	let failed = false
 	let caught: unknown
 	try {
 		await within(queryP, 5_000, 'the buffered client.query(text) to be entered')
@@ -536,6 +559,7 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 		assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
 		assert.equal(destroyed, 1, 'the socket is torn down on abort')
 	} catch (err) {
+		failed = true
 		caught = err
 	} finally {
 		// Open the gate on every path (a client.query() that arrives after a failed bounded
@@ -546,7 +570,7 @@ test('pg: execStream suppresses buffered simple-protocol rows after abort', asyn
 		abort.abort(new Error('timeout'))
 		await within(run, 5_000, 'execStream to settle after the buffered result').catch(() => {})
 	}
-	if (caught !== undefined) throw caught
+	if (failed) throw caught
 })
 
 // scan-0002 #6: a consumer abort from inside the schema callback is synchronous - the

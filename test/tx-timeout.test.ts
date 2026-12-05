@@ -443,14 +443,15 @@ test('execTxDynamic tx rowsAffected reports the DML count when it coincides with
 })
 
 // review-closing: the tracker's accepted edge — a rowsaffected equal to the just-emitted
-// SELECT's row count is attributed to the SELECT and dropped, NOT to a DML. Under SET
-// NOCOUNT ON the SELECT emits no rowsaffected of its own, so the single rowsaffected(1)
-// that follows a one-row recordset is the UPDATE's. That event stream is byte-identical to
-// a lone NOCOUNT-OFF SELECT (`recordset → row → rowsaffected(1) → done`), which the driver
-// cannot distinguish; resolving it to the SELECT (unset) keeps the common lone-SELECT case
-// correct and can only be turned into `1` by parsing the SQL text, which this adapter
-// deliberately avoids. This test pins that documented edge so it cannot silently flip.
-test('execTxDynamic tx rowsAffected stays unset for a lone count equal to a NOCOUNT-suppressed SELECT row count', async (t) => {
+// SELECT's row count is attributed to the SELECT and dropped, NOT to a DML. The SQL here is
+// a NOCOUNT-suppressed SELECT followed by an UPDATE: the SELECT emits no rowsaffected of its
+// own, so the single rowsaffected(1) that follows the one-row recordset is the UPDATE's. That
+// event stream is byte-identical to a lone NOCOUNT-OFF SELECT (`recordset → row →
+// rowsaffected(1) → done`), which the driver cannot distinguish; resolving it to the SELECT
+// (unset) keeps the common lone-SELECT case correct and can only be turned into `1` by
+// parsing the SQL text, which this adapter deliberately avoids. This test pins that ambiguous
+// NOCOUNT-suppressed SELECT/DML stream so it cannot silently flip.
+test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppressed SELECT/DML stream', async (t) => {
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
 	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {

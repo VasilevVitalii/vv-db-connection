@@ -36,16 +36,19 @@ async function within(p: Promise<unknown>, ms: number, what: string): Promise<vo
 	}
 }
 
-// A colon inside a string literal is text, not a parameter: the query must come back
-// verbatim, not with the literal rewritten to '12@30'.
+// A colon inside a string literal is text, not a parameter. ':v' inside the literal
+// must stay verbatim (not rewritten to @v) while the separate :v outside is bound, so
+// the query comes back with the literal intact and only the outer placeholder replaced.
+// '12:30' would not catch a scanner that only rewrites :name with a letter-led name (:30
+// is not a valid placeholder), so the literal itself carries a real placeholder name.
 test('mssql: colon inside a string literal stays literal', { skip }, async (t) => {
 	const db = new DbConnection(conn!)
 	t.after(async () => { await db.close() })
-	const r = await db.exec("SELECT '12:30' AS t, :v AS v", [{ name: 'v', value: 'hello' }])
+	const r = await db.exec("SELECT 'keep :v literal' AS t, :v AS v", [{ name: 'v', value: 'hello' }])
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	if (!r.ok) return
 	const row = r.result[0]!.rows[0] as Record<string, unknown>
-	assert.equal(row.t, '12:30')
+	assert.equal(row.t, 'keep :v literal')
 	assert.equal(row.v, 'hello')
 })
 
@@ -485,16 +488,34 @@ test('mssql: an unknown param type fails before connecting (streaming)', async (
 
 // SQL Server nests block comments; a :name inside an outer comment must not be read as a
 // parameter (which would otherwise fail with "param not found" before ever connecting).
+// The mock lets connect() succeed and records the params and SQL handed to the request, so
+// the test proves the outcome rather than just that connect() was reached: only :x is bound
+// and the final SQL leaves :ghost inside the comment verbatim.
 test('mssql: a :name inside a nested block comment is not a placeholder', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		inputs: Array<[string, unknown]> = []
+		sqlText = ''
+		input(name: string, value: unknown): void { this.inputs.push([name, value]) }
+		query(sqlText: string): void {
+			this.sqlText = sqlText
+			setImmediate(() => { this.emit('done', { rowsAffected: [] }) })
+		}
+	}
+	const req = new FakeRequest()
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
-	let connected = 0
-	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => { connected += 1; throw new Error('unreachable') } }
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
 	const events: { kind: string; error?: { message?: string } }[] = []
 	// :ghost sits between the inner comment's close and the outer comment's close, so only
 	// a nesting-aware scanner skips it; a flat scanner would stop at the first */ and read
 	// :ghost as a real param. Only :x is a real param.
-	await within(adapter.execStream('SELECT :x AS a /* outer /* inner */ :ghost */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the nested-comment finish')
-	assert.equal(connected, 1) // reached connect -> buildMssqlQuery did not reject :ghost
+	await within(adapter.execStream('SELECT :x AS a /* outer /* inner */ :ghost */ FROM t', [{ name: 'x', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the nested-comment done')
+
+	// Only the outer :x is bound; :ghost inside the comment is not a parameter.
+	assert.deepEqual(req.inputs, [['x', 1]], 'only :x is bound, :ghost is not a param')
+	// The rewritten SQL substitutes :x -> @x and restores the comment with :ghost intact.
+	assert.equal(req.sqlText, 'SELECT @x AS a /* outer /* inner */ :ghost */ FROM t', 'the final SQL leaves :ghost verbatim')
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
 	assert.doesNotMatch(events[0]!.error?.message ?? '', /param not found/)
@@ -705,16 +726,22 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 // into a commit after the deadline (review9 §1.1). Pin the shape against the installed
 // driver so an upgrade breaks this test loudly instead of silently.
 test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown', { skip }, async (t) => {
-	const pool = await new sql.ConnectionPool(buildPoolConfig(conn as TConnMssql)).connect()
-	t.after(async () => { await pool.close() })
+	const pool = new sql.ConnectionPool(buildPoolConfig(conn as TConnMssql))
+	// Register cleanup before the connect await: a connect() that never settles must still
+	// leave a closeable pool behind, and pool.close() itself is bounded so a busy connection
+	// cannot hang the run.
+	t.after(async () => { await within(pool.close().catch(() => {}), 15_000, 'pool.close()') })
+	await within(pool.connect(), 30_000, 'pool.connect()')
 	const tx = new sql.Transaction(pool)
-	await tx.begin()
+	await within(tx.begin(), 30_000, 'tx.begin()')
 	try {
 		const acquired = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
 		assert.ok(acquired, 'mssql Transaction must expose _acquiredConnection (teardown depends on it)')
 		assert.ok(acquired?.socket, '_acquiredConnection must expose a socket to destroy')
 		assert.equal(typeof acquired?.socket?.destroy, 'function')
 	} finally {
-		await tx.rollback()
+		// Bound so a rollback that never finishes (or leaves the connection busy) fails the
+		// test instead of blocking the run.
+		await within(tx.rollback(), 15_000, 'tx.rollback()')
 	}
 })

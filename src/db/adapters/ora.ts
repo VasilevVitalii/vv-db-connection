@@ -241,7 +241,10 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 		if (header[j] === '"') {
 			const end = quotedEnd(header, j + 1)
 			if (end < 0) return stop()
-			quoted.push(header.slice(j + 1, end))
+			// A quoted identifier decodes doubled quotes (\"A\"\"B\" -> A\"B); the bind name
+			// side does the same decode, so the two must agree or the correlation name never
+			// matches its :\"A\"\"B\" placeholder and the reference is wrongly bound (ORA-01008).
+			quoted.push(header.slice(j + 1, end).replace(/""/g, '"'))
 			i = end + 1
 			continue
 		}
@@ -313,7 +316,12 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		if (!params.some((p) => p.name === name)) throw new Error(`ora: param not found: ${name}`)
 	}
 	for (const name of usedUnquoted) {
-		if (!params.some((p) => p.name.toUpperCase() === name.toUpperCase())) throw new Error(`ora: param not found: ${name}`)
+		// An unquoted :foo is a distinct variable from a quoted :"foo": a param that exactly
+		// matches the quoted name is spoken for by that placeholder and must NOT also satisfy
+		// the unquoted one (the binding loop below skips it), so validation must skip it here
+		// too - otherwise :foo passes the check but is never bound and the server answers
+		// ORA-01008 at execution time.
+		if (!params.some((p) => !usedQuoted.has(p.name) && p.name.toUpperCase() === name.toUpperCase())) throw new Error(`ora: param not found: ${name}`)
 	}
 	// Oracle folds unquoted bind names, so two params differing only by case (:v vs :V)
 	// would silently overwrite each other's bind - reject the conflict up front. Only
@@ -396,6 +404,47 @@ export function isRowQuery(sql: string): boolean {
 		break
 	}
 	return /^(select|with)\b/i.test(sql.slice(i))
+}
+
+// A statement that would end the managed transaction or implicitly commit it. Oracle
+// implicitly commits around DDL and on COMMIT, so a callback that runs one through exec()
+// would commit work that the adapter then tries to roll back - the reported error would no
+// longer match what the server did. Matched on the leading keyword only (a keyword inside a
+// string or comment is never the leading token), on the rewritten text. ROLLBACK TO
+// [SAVEPOINT] keeps the transaction open and is allowed; ALTER SESSION/SYSTEM are session
+// or system commands, not DDL, so they do not implicitly commit and stay allowed. Exported
+// for its unit test.
+export function txTerminatingKeyword(sql: string): string | undefined {
+	let i = 0
+	const n = sql.length
+	for (;;) {
+		while (i < n && /\s/.test(sql.charAt(i))) i++
+		if (sql.startsWith('--', i)) {
+			let nl = sql.indexOf('\n', i)
+			const cr = sql.indexOf('\r', i)
+			if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr
+			if (nl < 0) return undefined
+			i = nl + 1
+			continue
+		}
+		if (sql.startsWith('/*', i)) {
+			const end = sql.indexOf('*/', i + 2)
+			if (end < 0) return undefined
+			i = end + 2
+			continue
+		}
+		break
+	}
+	const rest = sql.slice(i)
+	const tx = /^(?:commit|rollback)\b/i.exec(rest)
+	if (tx !== null) {
+		// ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] keeps the transaction open -
+		// not a terminating statement; only a bare ROLLBACK (full rollback) is.
+		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(rest)) return undefined
+		return tx[0].toUpperCase()
+	}
+	const ddl = /^(?:create|drop|truncate|rename|grant|revoke|comment|analyze|audit|noaudit|flashback|purge|alter(?!\s+(?:session|system)\b))\b/i.exec(rest)
+	return ddl === null ? undefined : ddl[0].toUpperCase()
 }
 
 export class OraAdapter implements IDbAdapterInternal {
@@ -1031,6 +1080,18 @@ export class OraAdapter implements IDbAdapterInternal {
 						// before joining inFlightExecs: a fire-and-forgot call must not leak it into an
 						// unhandledRejection, and the COMMIT below must not proceed over it.
 						const e = toDbError(err, 'query')
+						if (firstExecError === undefined) firstExecError = e
+						return rejectGuarded(e)
+					}
+					// A COMMIT/ROLLBACK/DDL would end or implicitly commit the managed
+					// transaction: block it before the driver sees it (mirrors pg's
+					// txControlStatement), so a callback that runs its own COMMIT and then
+					// throws rolls back consistently with the error it reports. Recorded in
+					// firstExecError so a callback that swallows the rejection still cannot
+					// commit over it.
+					const terminating = txTerminatingKeyword(q.sql)
+					if (terminating !== undefined) {
+						const e = toDbError(new Error(`ora: exec() received a statement (${terminating}) that would end or implicitly commit the managed transaction; COMMIT/ROLLBACK and DDL are owned by the adapter - run them outside the transaction callback`), 'tx')
 						if (firstExecError === undefined) firstExecError = e
 						return rejectGuarded(e)
 					}

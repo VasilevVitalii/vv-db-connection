@@ -129,6 +129,7 @@ export const pgCatalog: CatalogAdapter = {
 				                 WHEN 'timestamp' THEN 'timestamp without time zone'
 				                 WHEN 'timetz' THEN 'time with time zone'
 				                 WHEN 'time' THEN 'time without time zone'
+				                 WHEN 'char' THEN '"char"'
 				                 ELSE t.typname
 				               END
 				        END AS data_type,

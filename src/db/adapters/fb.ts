@@ -646,6 +646,11 @@ export class FbAdapter implements IDbAdapterInternal {
 				// connection again (idempotent) before it publishes the finish, and the original
 				// error is surfaced unchanged.
 				dropConnection(db)
+				// Release the statement even on the error path so the driver-side handle is
+				// not leaked: dropConnection already destroyed the socket, so releaseAsync
+				// rejects fast instead of hanging. Best-effort — a release failure must not
+				// mask the original error.
+				await releaseOnce().catch(() => {})
 				throw err
 			}
 			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
@@ -878,6 +883,9 @@ export class FbAdapter implements IDbAdapterInternal {
 					// server may already have committed, so a plain timeout would make a
 					// retry double-apply. The external abort still applies.
 					armCommitDeadline()
+					// connLost may have fired while the deadline was armed (or synchronously
+					// just before COMMIT): do not send COMMIT over a dead socket.
+					if (connLost) return { ok: false, error: connLost }
 					// connLost may fire while this COMMIT is already in flight: watchConnection
 					// rips the socket, and completing the commit then relies on node-firebird
 					// rejecting the pending op on the dead socket (see dropConnection). With a

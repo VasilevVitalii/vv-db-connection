@@ -390,8 +390,8 @@ test('close() does not reject when a concurrent adapter load fails', async () =>
 		// exec/close promises below can settle instead of staying unresolved.
 		rejectLoad(new Error('driver load failed'))
 	}
-	await closeP // settles once the failed load is swallowed
-	const r = await execP // settles on its own ({ ok: false, connect })
+	await settleWithin(closeP, 'close() to settle once the failed load is swallowed')
+	const r = await settleWithin(execP, 'exec() to settle on its own ({ ok: false, connect })')
 	assert.equal(r.ok, false)
 	assert.equal(r.error?.kind, 'connect')
 })
@@ -686,7 +686,7 @@ test('a query that never emits data times out on the first-data deadline', async
 		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
 		close: async () => {},
 	})
-	const r = await db.exec('SELECT 1', [], { firstDataTimeoutMs: 50 })
+	const r = await settleWithin(db.exec('SELECT 1', [], { firstDataTimeoutMs: 50 }), 'the query to time out on the first-data deadline')
 	assert.equal(r.ok, false)
 	assert.equal(r.error?.kind, 'timeout')
 })
@@ -717,19 +717,28 @@ test('no liveness ping while another query is in flight', async (t) => {
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => slowFirst()
 
 	const p1 = db.exec('SELECT 1', []) // stays in flight
+	let primaryError: unknown
 	try {
 		await settleWithin(sent, 'SELECT 1 to reach the adapter')
 		now = 31_000 // idle past the threshold, but a query is already in flight
 		const r2 = await settleWithin(db.exec('SELECT 2', []), 'SELECT 2 to run without a ping')
 		assert.equal(r2.ok, true)
 		assert.deepEqual(calls, ['SELECT 1', 'SELECT 2'], 'no ping while a query is in flight')
+	} catch (e) {
+		primaryError = e
 	} finally {
 		// Open the barrier even if a check failed, then let the released query settle so its
 		// deadline timer is cleared before the mocks are restored. A cleanup error must not
-		// mask the real assertion failure above.
+		// mask the real assertion failure above - but if the primary checks all passed, a
+		// cleanup failure must fail the test on its own.
 		release1()
-		try { await settleWithin(p1, 'SELECT 1 to settle after release') } catch { /* keep the original error */ }
+		try {
+			await settleWithin(p1, 'SELECT 1 to settle after release')
+		} catch (cleanupError) {
+			if (primaryError === undefined) throw cleanupError
+		}
 	}
+	if (primaryError !== undefined) throw primaryError
 })
 
 // A suspicion does not override the in-flight guard: while another query runs, no ping is
@@ -763,6 +772,7 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 	// A goes out first and stays in flight (blocked on gateA).
 	const pA = db.exec('SELECT A', [])
 	// B runs while A is in flight and fails -> the connection becomes suspect.
+	let primaryError: unknown
 	try {
 		await settleWithin(sent, 'SELECT A to reach the adapter')
 		const rB = await settleWithin(db.exec('SELECT B', []), 'SELECT B to run while A is in flight')
@@ -773,14 +783,22 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 		const rC = await settleWithin(db.exec('SELECT C', []), 'SELECT C to run under suspicion')
 		assert.equal(rC.ok, false)
 		assert.deepEqual(calls, ['SELECT A', 'SELECT B', 'SELECT C'], 'no ping under suspicion while a query is in flight')
+	} catch (e) {
+		primaryError = e
 	} finally {
 		// A finally finishes cleanly (it started before the suspicion, so its success does not
 		// clear it) and the connection is free: the kept suspicion now forces a ping. Open the
 		// barrier even if a check failed, then let A settle before the next query. A cleanup
-		// error must not mask the real assertion failure above.
+		// error must not mask the real assertion failure above - but if the primary checks all
+		// passed, a cleanup failure must fail the test on its own.
 		releaseA()
-		try { await settleWithin(pA, 'SELECT A to settle after release') } catch { /* keep the original error */ }
+		try {
+			await settleWithin(pA, 'SELECT A to settle after release')
+		} catch (cleanupError) {
+			if (primaryError === undefined) throw cleanupError
+		}
 	}
+	if (primaryError !== undefined) throw primaryError
 	await db.exec('SELECT D', [])
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the kept suspicion pings once the connection is free')
 })
@@ -1143,7 +1161,7 @@ test('a timed-out query holds its slot until the adapter call settles', async (t
 
 	// The adapter call for SELECT X is still hanging: its slot is held until it settles, so
 	// the next query must not start a ping over it - it runs straight away.
-	await db.exec('SELECT Y', [])
+	await settleWithinReal(db.exec('SELECT Y', []), 'SELECT Y to run without a ping while the timed-out query holds its slot')
 	assert.deepEqual(calls, ['SELECT X', 'SELECT Y'], 'no ping while the timed-out query still holds its slot')
 
 	// Once the adapter call settles, the slot goes back and the next idle query can ping
@@ -1151,7 +1169,7 @@ test('a timed-out query holds its slot until the adapter call settles', async (t
 	releaseX()
 	await flushMicrotasks()
 	now = 31_000
-	await db.exec('SELECT Z', [])
+	await settleWithinReal(db.exec('SELECT Z', []), 'SELECT Z to run with a ping once the slot is released')
 	assert.deepEqual(calls, ['SELECT X', 'SELECT Y', 'SELECT 1 AS p', 'SELECT Z'], 'the slot is released once the adapter settles, so the next idle query pings')
 })
 
@@ -1315,14 +1333,14 @@ test('an orphaned query releases its slot after the grace so liveness is not dis
 	// query (not a success) so the suspicion X's timeout raised survives for the post-grace ping.
 	await waitFor(() => armed50() >= 2, 'the orphan grace timer to be armed')
 	t.mock.timers.tick(49)
-	const r2 = await db.exec('SELECT Y', [])
+	const r2 = await settleWithinReal(db.exec('SELECT Y', []), 'SELECT Y to run without a ping while the orphan holds its slot')
 	assert.equal(r2.ok, false)
 	assert.deepEqual(calls, ['SELECT X', 'SELECT Y'], 'no ping while the orphan still holds its slot')
 
 	// Exactly at the grace the slot is released: the kept suspicion forces the next query to
 	// ping before it runs.
 	t.mock.timers.tick(1)
-	await db.exec('SELECT Z', [])
+	await settleWithinReal(db.exec('SELECT Z', []), 'SELECT Z to run with a ping once the orphan grace passes')
 	assert.deepEqual(calls, ['SELECT X', 'SELECT Y', 'SELECT 1 AS p', 'SELECT Z'], 'an orphaned query must not disable the ping forever')
 })
 
@@ -1395,7 +1413,7 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 
 	// P3 must not start while P2 is still in flight: the next query runs without a ping.
 	now = 100_000
-	await db.exec('SELECT 3', [])
+	await settleWithinReal(db.exec('SELECT 3', []), 'SELECT 3 to run without a ping while P2 is in flight')
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 2, 'no third ping while P2 is in flight')
 
 	// Once P2's grace passes, liveness is unblocked and the next idle query pings.
@@ -1403,7 +1421,7 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	t.mock.timers.tick(60) // P2 grace expires
 	assert.equal(dbAny._probesInFlight, 0, 'P2 grace released its flight slot')
 	now = 150_000
-	await db.exec('SELECT 4', [])
+	await settleWithinReal(db.exec('SELECT 4', []), 'SELECT 4 to run with a ping once P2 grace passes')
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 3, 'P3 starts only after P2 grace')
 })
 
@@ -1510,7 +1528,7 @@ test('a late finish after a timeout does not re-answer the timeout outcome', asy
 		await new Promise<void>((resolve) => { lateFinish = () => { cb({ kind: 'finish' }); resolve() } })
 	})
 	const events: TDbStreamEvent[] = []
-	await db.execStream('SELECT X', [], (e) => events.push(e), { firstDataTimeoutMs: 50 })
+	await settleWithin(db.execStream('SELECT X', [], (e) => events.push(e), { firstDataTimeoutMs: 50 }), 'the query to time out on the first-data deadline')
 	assert.equal(countFinishes(events), 1)
 	assert.equal((events[0] as { error: TDbError }).error.kind, 'timeout')
 	lateFinish() // the adapter finally emits its finish, after the timeout already won

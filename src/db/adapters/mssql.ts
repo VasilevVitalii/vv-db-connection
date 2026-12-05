@@ -778,6 +778,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// abort), roll back, and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
 					await Promise.allSettled([...inFlightExecs])
+					// An abort (or the watchdog) during the settle wait tore the socket down and
+					// teardown already handed pool.close() to the background: surface that, not
+					// UNFINISHED_EXEC, so a cancelled transaction never reports a fire-and-forget
+					// error for work the caller deliberately abandoned.
+					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					if (tornDown) return { ok: false, error: tornDown }
 					await rollbackSafe()
 					return { ok: false, error: { message: 'mssql: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}

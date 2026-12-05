@@ -113,22 +113,23 @@ test('execStream tears the borrowed connection down hard on abort', async (t) =>
 	assertAbortedFinish(events)
 })
 
-test('execStream falls back to cancel() when abort fires before the connection is borrowed', async (t) => {
+test('execStream reports a single aborted finish when abort fires before connect() completes', async (t) => {
 	let closed = 0
 	let canceled = 0
-	let request!: FakeRequest
-	let queryReached!: () => void
-	const queryReachedP = new Promise<void>((resolve) => { queryReached = resolve })
+	let connectReached!: () => void
+	let releaseConnect!: () => void
+	const connectReachedP = new Promise<void>((resolve) => { connectReached = resolve })
+	const connectGate = new Promise<void>((resolve) => { releaseConnect = resolve })
 
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) {
-		return Promise.resolve(this)
+		connectReached()
+		// Hold the connect open so the abort fires while the caller is still waiting to
+		// acquire the connection - the race the old scenario only faked by leaving
+		// _currentRequest empty after query() had already run.
+		return connectGate.then(() => this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
-		request = new FakeRequest(() => { closed += 1 }, () => { canceled += 1 })
-		// Simulate an abort that lands before the acquire completes: query() signals
-		// readiness but never sets _currentRequest (no borrowed connection).
-		request.query = () => { queryReached() }
-		return request as unknown as sql.Request
+		return new FakeRequest(() => { closed += 1 }, () => { canceled += 1 }) as unknown as sql.Request
 	})
 
 	const adapter = new MssqlAdapter(conn)
@@ -136,12 +137,17 @@ test('execStream falls back to cancel() when abort fires before the connection i
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	await within(queryReachedP, 5_000, 'the query to be reached')
+	// connect() has been entered; abort while it is still pending, so the caller must
+	// let go of the acquire without waiting for it to finish.
+	await within(connectReachedP, 5_000, 'connect() to be reached')
 	controller.abort()
-	await within(run, 5_000, 'the aborted run to settle')
+	await within(run, 5_000, 'the aborted run to settle while connect() is still pending')
+	// Release the gate only after the call has already settled: a late connect
+	// resolution must not double-settle the stream or strand the shared pool.
+	releaseConnect()
 
-	assert.equal(canceled, 1, 'must fall back to request.cancel()')
-	assert.equal(closed, 0, 'no connection to destroy')
+	assert.equal(canceled, 0, 'no request was ever created, so cancel() must not be called')
+	assert.equal(closed, 0, 'no connection was borrowed to destroy')
 	assertAbortedFinish(events)
 })
 

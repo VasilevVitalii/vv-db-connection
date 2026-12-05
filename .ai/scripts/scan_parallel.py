@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -119,19 +120,37 @@ def review_chunk(args, key, chunk_name, chunk_text, agreed, debt, findings):
             {"role": "user", "content": user},
         ],
     }
-    req = urllib.request.Request(
-        args.endpoint,
-        data=json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {key}",
-                 "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=900) as r:
-        data = json.loads(r.read())
-    msg = data["choices"][0]["message"]
-    content = msg.get("content") or ""
-    usage = data.get("usage", {})
-    return chunk_name, content, usage, data.get("model")
+    payload = json.dumps(body).encode()
+    # RouterAI периодически рвёт соединение (SSL EOF / Connection reset) на крупных
+    # участках — повтор с backoff, чтобы один флейк не терял весь чанк. Повторяем только
+    # временные сбои (5xx/429/сетевые); клиентские 4xx не повторяем.
+    last_err = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            args.endpoint,
+            data=payload,
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                data = json.loads(r.read())
+            msg = data["choices"][0]["message"]
+            content = msg.get("content") or ""
+            usage = data.get("usage", {})
+            return chunk_name, content, usage, data.get("model")
+        except urllib.error.HTTPError as e:
+            if e.code < 500 and e.code != 429:
+                raise
+            last_err = e
+        except (urllib.error.URLError, OSError) as e:
+            last_err = e
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"ревью участка «{chunk_name}» не удалось: исчерпаны повторы")
 
 
 def merge_findings(results):
@@ -237,8 +256,9 @@ def main():
     errors.sort(key=lambda e: order.get(e[0], 10**9))
 
     # Упавший участок — не молчаливый пропуск, а видимая находка в отчёте.
+    # Заголовок «## 1.» нужен, чтобы merge_findings() не отбросил строку как бесформатную.
     for name, err in errors:
-        results.append((name, f"Прочее\n\nОшибка ревью участка «{name}»: {err} — участок не проверен, проверь вручную.", None, None))
+        results.append((name, f"## 1. Прочее\n\nОшибка ревью участка «{name}»: {err} — участок не проверен, проверь вручную.", None, None))
 
     merged = merge_findings([(n, c) for n, c, _u, _m in results])
     with open(out, "w") as f:

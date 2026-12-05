@@ -578,32 +578,45 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 	const db = new DbConnection(oraConn)
 	t.after(async () => { await db.close() })
 
+	// Finding #14: exec() returning is NOT proof the statement reached the server — the
+	// driver queues the round-trip asynchronously (see the mock test above), so signalling
+	// right after exec() can abort before DBMS_LOCK.SLEEP even started, breaking an idle
+	// session and passing the test without ever exercising a mid-statement break(). Make
+	// the start observable instead: the statement INSERTs a round-unique marker, COMMITs it
+	// and only then SLEEPs, so the marker row becoming visible to a second connection is
+	// the deterministic proof the statement is actually running on the server.
+	const marker = `vv_cancel_${randomBytes(6).toString('hex')}`
+	const mk = await db.exec(`CREATE TABLE ${marker} (n NUMBER)`, [])
+	assert.equal(mk.ok, true, mk.ok ? '' : mk.error.message)
+	if (!mk.ok) return
+	t.after(async () => { try { await db.exec(`DROP TABLE ${marker}`, []) } catch {} })
+
 	for (let round = 0; round < 4; round++) {
-		// A fixed 500ms deadline cannot prove the abort landed while the statement was
-		// actually running: it could fire before the callback ran or while getConnection()
-		// queued behind a leaked slot, aborting nothing and skipping the mid-statement
-		// break() this test exists to exercise. Observe the statement reach the driver
-		// first — exec() is invoked and its promise stays pending while DBMS_LOCK.SLEEP
-		// runs on the server — and only then abort. The start wait is bounded by an
-		// independent timer so a slot that never frees fails fast instead of hanging.
-		let execStarted!: () => void
-		const execStartedP = new Promise<void>((resolve) => { execStarted = resolve })
 		const controller = new AbortController()
 		const p = db.execTxDynamic(async (exec) => {
-			const execP = exec('BEGIN DBMS_LOCK.SLEEP(10); END;', [])
-			execStarted() // the statement is on its way to the server
+			const execP = exec(`BEGIN INSERT INTO ${marker} VALUES (${round}); COMMIT; DBMS_LOCK.SLEEP(10); END;`, [])
 			await execP
 		}, { signal: controller.signal })
 		let started = false
 		try {
-			let timer!: ReturnType<typeof setTimeout>
-			const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000) })
-			started = await Promise.race([execStartedP.then(() => true as const), deadline])
-			clearTimeout(timer)
-			assert.equal(started, true, `round ${round}: the statement must reach the driver before the abort`)
+			// Wait (bounded) for the marker row to become visible: it appears only after
+			// the statement reached the server, committed the INSERT and entered
+			// DBMS_LOCK.SLEEP, so an abort from here on interrupts a statement that is
+			// genuinely running — not merely one whose execute() was invoked while the
+			// round-trip was still queued in the driver. The wait self-bounds so a
+			// statement that never starts fails fast instead of polling forever or
+			// leaving a 10s sleep to run.
+			const deadline = Date.now() + 8000
+			for (;;) {
+				const s = await db.exec(`SELECT COUNT(*) AS c FROM ${marker} WHERE n = ${round}`, [])
+				if (s.ok && Number(Object.values(s.result[0]!.rows[0] as Record<string, unknown>)[0]) === 1) { started = true; break }
+				if (Date.now() > deadline) break
+				await new Promise((resolve) => setTimeout(resolve, 5))
+			}
+			assert.equal(started, true, `round ${round}: the statement must reach the server and start running before the abort`)
 		} finally {
-			// Abort on every path: if the statement never reached the driver, the abort still
-			// tears down the (possibly queued) call instead of leaving a 10s sleep to run.
+			// Abort on every path: if the statement never started, the abort still tears
+			// down the (possibly queued) call instead of leaving a 10s sleep to run.
 			controller.abort()
 		}
 		const r = await p
