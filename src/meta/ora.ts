@@ -438,7 +438,19 @@ export const oraCatalog: CatalogAdapter = {
 				}
 			}
 			const fkCols = colMap.get(gkey(fkSchema, S(r, 'table_name'), fkName))
-			if (fkCols && fkCols.referencedColumns.some((rc) => rc == null)) {
+			// Видимое ограничение обязано иметь хотя бы одну строку в colMap: внешний ключ не
+			// может быть пустым, и отсутствие колонок означает неполноту метаданных, а не
+			// валидный FK с пустым списком.
+			if (!fkCols) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${fkSchema}.${fkName} has no visible column mapping (missing privileges on the referencing or referenced table)`,
+						kind: 'query',
+					},
+				}
+			}
+			if (fkCols.referencedColumns.some((rc) => rc == null)) {
 				return {
 					ok: false,
 					error: {
@@ -453,7 +465,7 @@ export const oraCatalog: CatalogAdapter = {
 		for (const r of meta.result) {
 			const name = S(r, 'name')!
 			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
-			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
+			const c = colMap.get(key)!
 			out.push({
 				name,
 				schema: S(r, 'schema_name'),
@@ -535,10 +547,13 @@ export const oraCatalog: CatalogAdapter = {
 			if (!idx) {
 				idx = {
 					// Индекс в Oracle живёт в схеме своей таблицы (i.owner = i.table_owner), но
-					// если каталог сообщает владельца, отличного от владельца таблицы, голое имя
-					// сделало бы одноимённые индексы из разных схем неразличимыми. Отдельного поля
-					// схемы в IndexInfo нет, поэтому квалифицируем имя владельцем.
-					name: indexOwner != null && indexOwner !== owner ? `${indexOwner}.${name}` : name,
+					// отдельного поля схемы в IndexInfo нет, а голое имя сделало бы одноимённые
+					// индексы из разных схем неразличимыми; конкатенация owner.name вдобавок
+					// теряет границы quoted identifiers ("A.B"."C" и "A"."B.C" слились бы в
+					// A.B.C и могли совпасть с голым именем, содержащим точку). Поэтому имя
+					// возвращаем единообразно квалифицированным, экранируя каждый компонент
+					// отдельно (qid): "A.B"."C" и "A"."B.C" различимы.
+					name: indexOwner != null ? `${qid(indexOwner)}.${qid(name)}` : qid(name),
 					unique: S(r, 'uniqueness')!.toUpperCase() === 'UNIQUE',
 					primary: pkIndexes.has(key),
 					columns: [],

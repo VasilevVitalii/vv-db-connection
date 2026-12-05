@@ -47,8 +47,10 @@ const catalogs: Record<TDbKind, CatalogAdapter> = {
 // for such a connection - { ok: false, error: { kind: 'connect' } } - instead of throwing
 // a TypeError out of the catalog lookup.
 function unsupportedCatalog(kind: TDbKind): CatalogAdapter {
-	// JSON.stringify throws for bigint, and a non-string kind would be coerced to a
-	// property key by the lookup — both must answer TResult, never throw.
+	// Диагностика форматируется через JSON.stringify только после проверки typeof ниже:
+	// нестроковое значение (bigint/object/symbol) заменяется на '<non-string>' и до
+	// JSON.stringify не доходит, поэтому исключение оттуда невозможно. Любой неизвестный
+	// kind отвечает TResult, не бросает.
 	const label = typeof kind === 'string' ? JSON.stringify(kind) : '<non-string>'
 	const fail = <T>(): Promise<TResult<T, TDbError>> => Promise.resolve({
 		ok: false,
@@ -77,10 +79,11 @@ function getCatalog(kind: TDbKind): CatalogAdapter {
 	// String guard: adapters are keyed by string kind only, so non-string kinds are
 	// rejected up front. Property-key coercion is not side-effect-free — an object
 	// coerces via Symbol.toPrimitive/toString/valueOf (which may throw) and a bigint
-	// stringifies — so the guard keeps such coercion off both paths. (A Symbol is a
-	// legal property key in JS, including in Object.hasOwn; it is an unsupported kind
-	// here, not a thrower.) The separate thrower is JSON.stringify in
-	// unsupportedCatalog below.
+	// stringifies — so the guard keeps such coercion off the lookup path. (A Symbol is
+	// a legal property key in JS, including in Object.hasOwn; it is an unsupported kind
+	// here, not a thrower.) JSON.stringify in unsupportedCatalog below is not a thrower
+	// either: that function has its own typeof check, so only a string ever reaches
+	// JSON.stringify there.
 	const catalog = typeof kind === 'string' && Object.hasOwn(catalogs, kind)
 		? (catalogs as Record<string, CatalogAdapter | undefined>)[kind]
 		: undefined

@@ -284,10 +284,12 @@ test('Oracle q-quote: an unterminated literal falls through to plain code', () =
 	assert.equal(mapPlaceholders("SELECT q'[abc, :v", toAt, undefined, SQL_ATOM_ORA), "SELECT q'[abc, @v")
 })
 
-// The fall-through branches of maskPgBlockComments (an unterminated /* and an unterminated
-// $tag$) copy the characters literally, so the :name after them is a real placeholder.
-test('pg: an unterminated block comment falls through', () => {
-	assert.equal(pgRewrite('SELECT 1 /* unterminated :v'), 'SELECT 1 /* unterminated @v')
+// An unterminated block comment is now masked whole, so a :name inside it is comment text and
+// stays verbatim - the server reports its own unterminated-comment error. An unterminated
+// $tag$ dollar-quote, by contrast, copies its characters literally, so the :name after it is
+// a real placeholder.
+test('pg: an unterminated block comment is masked whole', () => {
+	assert.equal(pgRewrite('SELECT 1 /* unterminated :v'), 'SELECT 1 /* unterminated :v')
 })
 
 test('pg: an unterminated dollar-quote falls through', () => {

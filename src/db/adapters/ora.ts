@@ -98,29 +98,46 @@ async function boundedWait(p: Promise<unknown>): Promise<boolean> {
 // and oracledb does not auto-close the resultSet:true form) and return one { schema, rows }
 // per result set, so the caller can emit them as their own results instead of dropping
 // the rows silently.
-async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>): Promise<TDbRes[]> {
-	const out: TDbRes[] = []
+//
+// Returns { results, cleanupFailed, error } instead of throwing directly: when a cursor
+// close fails (and its retry below also fails) the cursor is still open server-side and
+// the session cannot be pooled cleanly, so the caller must drop it - but a cleanup
+// failure must not mask the original read error. cleanupFailed carries that signal;
+// error carries the first failure (a failed getRows(), or a close that failed after a
+// successful read) for the caller to rethrow.
+interface OraImplicitResults {
+	results: TDbRes[]
+	cleanupFailed: boolean
+	error?: unknown
+}
+
+async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>): Promise<OraImplicitResults> {
+	const results: TDbRes[] = []
 	const items = res.implicitResults ?? []
+	let cleanupFailed = false
 	for (let i = 0; i < items.length; i++) {
 		const item = items[i]
 		// With resultSet:false each element would be a plain row array (no metadata);
 		// the adapter always executes with resultSet:true, so skip that shape defensively.
 		if (item === undefined || Array.isArray(item)) continue
 		try {
-			out.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(await item.getRows()) })
+			results.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(await item.getRows()) })
 			await item.close()
 		} catch (err) {
-			// getRows() threw mid-way: close this and every ResultSet still open behind it,
-			// or their cursors stay open and the connection stays busy. Best-effort - a
-			// close() that throws must not mask the original error.
+			// getRows() threw mid-way, or close() failed after a successful read: close
+			// this and every ResultSet still open behind it, or their cursors stay open
+			// and the connection stays busy. A close that ALSO fails means the cursor is
+			// still open server-side: flag cleanupFailed so the caller drops the session
+			// instead of pooling it, while the original error (read or close) still
+			// propagates unmasked.
 			for (let j = i; j < items.length; j++) {
 				const rest = items[j]
-				if (rest !== undefined && !Array.isArray(rest)) { try { await rest.close() } catch {} }
+				if (rest !== undefined && !Array.isArray(rest)) { try { await rest.close() } catch { cleanupFailed = true } }
 			}
-			throw err
+			return { results, cleanupFailed, error: err }
 		}
 	}
-	return out
+	return { results, cleanupFailed }
 }
 
 // A CLOB/BLOB/NCLOB value (an OUT/INOUT bind or a result column) returns as a driver Lob
@@ -133,10 +150,29 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 // carries a getData() reader - the same discriminator the driver itself keys on when
 // materializing an OUT-LOB bound with a maxSize (see its outConverter).
 async function materializeLob(value: unknown): Promise<unknown> {
-	const lob = value as { getData?: unknown } | null
-	return value !== null && typeof value === 'object' && typeof lob?.getData === 'function'
-		? await (lob.getData as () => Promise<string | Buffer>)()
-		: value
+	const lob = value as { getData?: unknown; destroy?: unknown; on?: unknown } | null
+	if (value !== null && typeof value === 'object' && typeof lob?.getData === 'function') {
+		try {
+			return await (lob.getData as () => Promise<string | Buffer>)()
+		} finally {
+			// getData() reads the value but leaves the Lob descriptor open; destroy()
+			// releases the descriptor and its server-side resources, so they do not
+			// accumulate over a large result set until the connection is released. It is
+			// idempotent and its asynchronous teardown must not mask the read result (a
+			// getData() error still propagates). A no-op 'error' listener keeps a failed
+			// asynchronous close from surfacing as an unhandled 'error' event on the Lob
+			// (a Duplex), which would crash the process.
+			const destroy = lob.destroy
+			if (typeof destroy === 'function') {
+				try {
+					const on = lob.on
+					if (typeof on === 'function') { try { (on as (event: string, listener: () => void) => unknown)('error', () => {}) } catch { /* no listener possible */ } }
+					(destroy as () => unknown)()
+				} catch { /* best-effort close must not mask the read */ }
+			}
+		}
+	}
+	return value
 }
 
 // Materializes every Lob column in a result row into a string/Buffer. With OUT_FORMAT_OBJECT
@@ -187,6 +223,7 @@ async function streamResultSet(
 	rs: oracledb.ResultSet<Record<string, unknown>>,
 	emitRow: (row: Record<string, unknown>) => boolean,
 	setInFlight: (v: boolean) => void,
+	shouldStop: () => boolean,
 ): Promise<void> {
 	for (;;) {
 		setInFlight(true)
@@ -201,8 +238,19 @@ async function streamResultSet(
 			// Materialize any LOB column before the row leaves this connection: a CLOB/BLOB
 			// column arrives as a driver Lob whose data is fetched lazily over the session, so
 			// it must be read into a string/Buffer while the connection is still held (see
-			// materializeRow).
-			if (!emitRow(await materializeRow(row))) return
+			// materializeRow). A Lob read is its own network round-trip, so it is marked in
+			// flight (an abort landing during getData() must break() the read), and the abort
+			// state is re-checked before starting the read: a getRows() that settled after an
+			// abort must not launch a fresh network read on a dead call.
+			if (shouldStop()) return
+			setInFlight(true)
+			let materialized: Record<string, unknown>
+			try {
+				materialized = await materializeRow(row)
+			} finally {
+				setInFlight(false)
+			}
+			if (!emitRow(materialized)) return
 		}
 	}
 }
@@ -835,7 +883,7 @@ export class OraAdapter implements IDbAdapterInternal {
 									// (finding #26) instead of buffering the whole set before
 									// the first event.
 									callback({ kind: 'schema', schema: toSchema(res.resultSet.metaData as unknown as OraMetadata[]) })
-									if (!done) await streamResultSet(res.resultSet, emitRow, setInFlight)
+									if (!done) await streamResultSet(res.resultSet, emitRow, setInFlight, () => done)
 									// Close the primary cursor before commit (finding #26): a cursor
 									// still open when the caller's close() drains the pool races
 									// pool.close() and hangs it, so it must not be left to the
@@ -875,7 +923,7 @@ export class OraAdapter implements IDbAdapterInternal {
 										if (done) return
 										callback({ kind: 'schema', schema: toSchema(item.metaData as unknown as OraMetadata[]) })
 										if (done) return
-										await streamResultSet(item, emitRow, setInFlight)
+										await streamResultSet(item, emitRow, setInFlight, () => done)
 										// Close each implicit cursor right after it is drained, before
 										// commit (finding #26): leaving it to the post-finish finally
 										// lets the cursor outlive db.exec and hang pool.close() in the
@@ -975,12 +1023,39 @@ export class OraAdapter implements IDbAdapterInternal {
 				let rowChain: Promise<void> = Promise.resolve()
 				stream.on('data', (row: object) => {
 					if (done) return
+					// Backpressure: pause the stream while this row is materialized, so a
+					// large result set cannot pile up unprocessed rows (and their Lobs) in the
+					// chain's closures while a slow getData() awaits. The chain resumes the
+					// stream after the row settles (or never, once the call is done). Guarded:
+					// the driver's QueryStream is a Readable, but a mock stream (tests) may be
+					// a bare EventEmitter without pause/resume.
+					const active = stream!
+					const pause = (active as { pause?: unknown }).pause
+					if (typeof pause === 'function') (pause as () => void).call(active)
 					rowChain = rowChain.then(async () => {
 						if (done) return
 						try {
-							callback({ kind: 'row', row: await materializeRow(row as Record<string, unknown>) })
+							const materialized = await materializeRow(row as Record<string, unknown>)
+							// Re-check after the await: an abort or error during getData()
+							// already published finish(); the row must not be delivered after
+							// the terminal event.
+							if (done) return
+							callback({ kind: 'row', row: materialized })
 						} catch (err) {
+							// A Lob materialization failure is unrecoverable for this stream:
+							// destroy it explicitly so the server-side cursor is released (and
+							// 'close' fires) rather than waiting for 'end', which may never
+							// come, then publish the error.
+							const destroy = (active as { destroy?: unknown }).destroy
+							if (typeof destroy === 'function') { try { (destroy as () => void).call(active) } catch { /* best-effort */ } }
 							finish(toDbError(err, 'query'))
+						}
+					}).finally(() => {
+						// Resume only while the call is live: after finish() the stream is
+						// being destroyed by the abort/error path and must not be resumed.
+						if (!done) {
+							const resume = (active as { resume?: unknown }).resume
+							if (typeof resume === 'function') (resume as () => void).call(active)
 						}
 					})
 				})
@@ -1225,8 +1300,10 @@ export class OraAdapter implements IDbAdapterInternal {
 			const teardown = (): void => {
 				// Only interrupt a statement that is actually running; break() on an idle
 				// connection would leave the session cancelled and its next statement
-				// answering ORA-01013.
-				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
+				// answering ORA-01013. break() is issued at most once per transaction: if
+				// abandonBusyExec() already broke the connection (a stuck exec), a second
+				// break() would race the in-progress release.
+				if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
 				void release()
 			}
 			// A bounded in-flight wait timed out: at least one exec() is still running on the
@@ -1238,13 +1315,25 @@ export class OraAdapter implements IDbAdapterInternal {
 			// wait its own second, and release() then waited for the same break() a third time),
 			// and only then mark the session dropped and release it. release() sees `dropped`
 			// first and drops directly, without re-waiting for the same break() or the execs.
-			const abandonBusyExec = async (): Promise<void> => {
-				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
-				const waits: Promise<unknown>[] = [...inFlightExecs]
-				if (interrupt) waits.push(interrupt)
-				await boundedWait(Promise.allSettled(waits).then(() => {}))
-				dropped = true
-				await release()
+			//
+			// The interrupt+settle+drop+release is ONE idempotent operation (a stored
+			// promise): if the abort teardown already issued break() and started release(), a
+			// later timeout-driven call joins that cleanup instead of issuing a second break()
+			// and a separate wait. The `interrupt === undefined` guard keeps break() from ever
+			// being issued twice on the same connection.
+			let abandonPromise: Promise<void> | undefined
+			const abandonBusyExec = (): Promise<void> => {
+				if (abandonPromise === undefined) {
+					abandonPromise = (async () => {
+						if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
+						const waits: Promise<unknown>[] = [...inFlightExecs]
+						if (interrupt) waits.push(interrupt)
+						await boundedWait(Promise.allSettled(waits).then(() => {}))
+						dropped = true
+						await release()
+					})()
+				}
+				return abandonPromise
 			}
 			// A caller that aborted while getConnection() was in flight fired the event
 			// before this listener could be registered; adding it now would pin it to an
@@ -1332,7 +1421,13 @@ export class OraAdapter implements IDbAdapterInternal {
 							}
 							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 							// sets in res.implicitResults; surface each as its own schema+rows.
-							const implicit = await readImplicitResults(res)
+							// A cursor that could not be closed (cleanupFailed) leaves the session
+							// unpoolable: mark it dropped, then rethrow the original read/close
+							// error so this exec fails and COMMIT is not sent over an open cursor.
+							const implicitRead = await readImplicitResults(res)
+							if (implicitRead.cleanupFailed) dropped = true
+							if (implicitRead.error !== undefined) throw implicitRead.error
+							const implicit = implicitRead.results
 							// Materialize OUT/INOUT LOBs here, before this exec resolves: the
 							// transaction commits and releases the connection after the callback
 							// returns, so a Lob handed to the caller in outParams would be unreadable
@@ -1363,7 +1458,12 @@ export class OraAdapter implements IDbAdapterInternal {
 				// that lands during the rollback interrupts it with break() rather than racing
 				// release()'s close() (NJS-032) or leaving a cancelled session in the pool.
 				const rollback = async (): Promise<void> => {
-					if (signal.aborted) return
+					// A session already marked for drop is owned by the teardown/abandonBusyExec
+					// path (break + close({drop:true}) in flight): rolling back here would send a
+					// statement over a connection that is being closed, race its close(), and, if
+					// the pool slot was already handed to the next caller, corrupt that caller's
+					// statement. Skip the ROLLBACK entirely on a dropped session.
+					if (dropped || signal.aborted) return
 					operationsInFlight += 1
 					// The rollback's promise joins inFlightExecs (a never-rejecting mirror) so
 					// release() waits for the rollback to settle before close() — otherwise close()
@@ -1430,7 +1530,7 @@ export class OraAdapter implements IDbAdapterInternal {
 				// aborted case falls through to the signal check inside the try, so an abort always
 				// wins over this.
 				if (firstExecError !== undefined && !signal.aborted) {
-					await rollback()
+					if (!dropped) await rollback()
 					return { ok: false, error: firstExecError }
 				}
 				try {

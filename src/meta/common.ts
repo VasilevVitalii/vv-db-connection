@@ -78,7 +78,11 @@ function pgCategory(t: string): TypeCategory {
 	if (['smallint', 'integer', 'bigint'].includes(base)) return 'integer'
 	if (['numeric', 'money'].includes(base)) return 'decimal'
 	if (['real', 'double precision'].includes(base)) return 'float'
-	if (['char', 'character', 'character varying', 'varchar', 'text'].includes(base)) return 'string'
+	// bpchar — внутреннее имя типа «character» (OID 1042): format_type() может вернуть его
+	// без модификатора длины (bpchar) вместо character(n). Суффикс массива срезается выше,
+	// поэтому bpchar[] тоже попадает сюда; классификация по имени должна совпадать с
+	// классификацией по OID (1042 → string).
+	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text'].includes(base)) return 'string'
 	if (base === 'bytea') return 'binary'
 	if (base === 'boolean') return 'boolean'
 	if (base === 'date') return 'date'

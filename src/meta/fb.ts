@@ -94,26 +94,30 @@ const FB_RESERVED = new Set(
 )
 const qident = (id: string): string => (PLAIN_IDENT.test(id) && !FB_RESERVED.has(id) ? id : `"${id.replace(/"/g, '""')}"`)
 
-// Колонки строки каталога RDB$RELATIONS, нужные вызывающим: имя (для фильтра и результата),
-// признак представления и комментарий — чтобы describeTable читал их из уже выбранной строки,
-// а не повторял запрос.
+// Колонки строки каталога RDB$RELATIONS, нужные вызывающим: имя (для фильтра и результата)
+// и признак представления. Комментарий (RDB$DESCRIPTION — текстовый BLOB) читается только
+// для describeTable: остальным методам нужно лишь имя, и лишняя выборка BLOB зря грузит
+// комментарии всех совпавших объектов (при поиске без учёта регистра — всех кандидатов).
 const RELATION_COLS =
-	`r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment`
+	`r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view`
+const RELATION_COMMENT_COL = `, r.RDB$DESCRIPTION AS comment`
 
 // Выбирает одну строку каталога RDB$RELATIONS по имени таблицы: сначала точное совпадение
 // (quoted identifiers сохраняют регистр), затем без учёта регистра — только если оно
-// однозначно. Возвращает строку целиком (relation_name, is_view, comment); пустой или
-// неоднозначный результат — ошибка. Методы с фильтром `table` запрашивают метаданные по
-// найденному имени, чтобы UPPER() не сливал объекты, различающиеся только регистром (как
-// уже делает describeTable).
+// однозначно. Возвращает строку (relation_name, is_view и, при includeComment, comment);
+// пустой или неоднозначный результат — ошибка. Методы с фильтром `table` запрашивают
+// метаданные по найденному имени, чтобы UPPER() не сливал объекты, различающиеся только
+// регистром (как уже делает describeTable).
 async function resolveRelationRow(
 	db: DbConnection,
 	o: MetaOpts,
 	table: string,
+	includeComment = false,
 ): Promise<TResult<Record<string, unknown>, TDbError>> {
+	const cols = RELATION_COLS + (includeComment ? RELATION_COMMENT_COL : '')
 	const exact = await queryRows(
 		db,
-		`SELECT ${RELATION_COLS} FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
+		`SELECT ${cols} FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
 		[p('table', table)],
 		o,
 	)
@@ -129,7 +133,7 @@ async function resolveRelationRow(
 	if (head.length === 0) {
 		const ciRows = await queryRows(
 			db,
-			`SELECT ${RELATION_COLS} FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
+			`SELECT ${cols} FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
 			[p('table', table)],
 			o,
 		)
@@ -347,7 +351,10 @@ function checkPredicate(source: string): string {
 		}
 	}
 	if (depth !== 0) return s
-	return s.slice(open + 1, i - 1).trim()
+	// Содержимое между скобками возвращаем как есть: .trim() срезал бы перевод строки,
+	// завершающий однострочный комментарий в конце предиката (`x > 0 -- пояс\n`), и при
+	// подстановке в новый CHECK (...) закрывающая скобка попала бы в комментарий.
+	return s.slice(open + 1, i - 1)
 }
 
 export const fbCatalog: CatalogAdapter = {
@@ -398,13 +405,13 @@ export const fbCatalog: CatalogAdapter = {
 		// идут по точному имени из каталога, чтобы UPPER() не сливал объекты, различающиеся
 		// только регистром; признак представления и комментарий читаем из выбранной строки
 		// без повторного запроса.
-		const head = await resolveRelationRow(db, o, o.table)
+		const head = await resolveRelationRow(db, o, o.table, true)
 		if (!head.ok) return head
 		const relName = FSN(head.result, 'relation_name')
 		if (relName === null) {
 			return { ok: false, error: { message: `catalog row without relation name: ${o.table}`, kind: 'query', code: 'UNKNOWN' } }
 		}
-		const [cols, pk] = await Promise.all([
+		const [cols, pk, dims] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT rf.RDB$FIELD_POSITION AS field_position, rf.RDB$FIELD_NAME AS name,
@@ -431,9 +438,39 @@ export const fbCatalog: CatalogAdapter = {
 				[p('table', relName)],
 				o,
 			),
+			queryRows(
+				db,
+				`SELECT rf.RDB$FIELD_NAME AS name, fd.RDB$DIMENSION AS dimension,
+				        fd.RDB$LOWER_BOUND AS lower_bound, fd.RDB$UPPER_BOUND AS upper_bound
+				 FROM RDB$FIELD_DIMENSIONS fd
+				 JOIN RDB$RELATION_FIELDS rf ON rf.RDB$FIELD_SOURCE = fd.RDB$FIELD_NAME
+				 WHERE rf.RDB$RELATION_NAME = :table
+				 ORDER BY rf.RDB$FIELD_NAME, fd.RDB$DIMENSION`,
+				[p('table', relName)],
+				o,
+			),
 		])
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
+		if (!dims.ok) return dims
+
+		// Границы измерений массива по порядку (RDB$FIELD_DIMENSIONS): INTEGER[0:9] и
+		// INTEGER[1:10] — разные допустимые индексы, и их нельзя терять до «integer[]».
+		// Ключ — имя колонки (rf.RDB$FIELD_NAME); несколько колонок могут ссылаться на один
+		// source-массив, и строки границ приходят для каждой такой колонки.
+		const dimMap = new Map<string, Array<{ lower: number; upper: number }>>()
+		for (const r of dims.result) {
+			const name = FSN(r, 'name')
+			const lower = N(r, 'lower_bound')
+			const upper = N(r, 'upper_bound')
+			if (name === null) continue
+			let arr = dimMap.get(name)
+			if (!arr) {
+				arr = []
+				dimMap.set(name, arr)
+			}
+			if (lower != null && upper != null) arr.push({ lower, upper })
+		}
 
 		const objectType: 'table' | 'view' = N(head.result, 'is_view') === 1 ? 'view' : 'table'
 		const comment = FBComment(head.result, 'comment')
@@ -447,13 +484,22 @@ export const fbCatalog: CatalogAdapter = {
 		for (const r of cols.result) {
 			const name = FSN(r, 'name')
 			if (name === null) continue
-			const dims = N(r, 'dimensions') ?? 0
-			// Массив Firebird: RDB$DIMENSIONS > 0 — отражаем в dataType, чтобы массив не
-			// выдавался за скаляр элементного типа (`integer[]` ≠ `integer`).
-			const dataType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type')) + (dims > 0 ? '[]'.repeat(dims) : '')
-			const cat = typeCategory('fb', dataType)
+			// Элементный тип: категорию, длину и precision/scale считаем от него, а не от
+			// полного имени с суффиксом массива — иначе char[1:10] потерял бы длину элемента,
+			// а typeCategory('fb', 'integer[]') не распознал бы integer.
+			const elemType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type'))
+			// Массив Firebird: границы измерений из RDB$FIELD_DIMENSIONS (по порядку
+			// измерений). Если каталог сообщает RDB$DIMENSIONS > 0, но строк границ нет,
+			// откатываемся к суффиксу «[]» без границ.
+			const bounds = dimMap.get(name) ?? []
+			const dimsCount = N(r, 'dimensions') ?? 0
+			const dataType =
+				bounds.length > 0
+					? elemType + bounds.map((b) => `[${b.lower}:${b.upper}]`).join('')
+					: elemType + (dimsCount > 0 ? '[]'.repeat(dimsCount) : '')
+			const cat = typeCategory('fb', elemType)
 			const fieldScale = N(r, 'scale')
-			const isChar = dataType === 'char' || dataType === 'varchar'
+			const isChar = elemType === 'char' || elemType === 'varchar'
 			const nullFlag = N(r, 'null_flag')
 			columns.push({
 				position: (N(r, 'field_position') ?? 0) + 1,
@@ -620,7 +666,7 @@ export const fbCatalog: CatalogAdapter = {
 			if (name === null) continue
 			let idx = map.get(name)
 			if (!idx) {
-				idx = { name, unique: N(r, 'unique_flag') === 1, primary: pkIndexes.has(name), columns: [] }
+				idx = { name, schema: null, unique: N(r, 'unique_flag') === 1, primary: pkIndexes.has(name), columns: [] }
 				map.set(name, idx)
 				// Направление задаётся для всего индекса — читаем один раз при создании записи.
 				descending.set(name, N(r, 'index_type') === 1)

@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { constants as bufferConstants } from 'node:buffer'
 import * as Firebird from 'node-firebird'
 import Connection from 'node-firebird/lib/wire/connection'
 import Const from 'node-firebird/lib/wire/const'
@@ -256,14 +257,25 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 	// literal happened to contain.
 	const { masked, restore, skip } = maskBlockComments(query, { qQuotes: true })
 	const bodyAt = execBlockBodyAt(masked, skip)
+	// Index params by name in one pass so each placeholder is a Map lookup, not a
+	// rescan of the whole params array (which cost O(placeholders × params)). The
+	// index keeps every param under its name; duplicates are only rejected when a
+	// placeholder actually resolves to that name, so duplicated params that never
+	// appear in the query stay untouched (as before).
+	const byName = new Map<string, TDbParam[]>()
+	for (const p of params) {
+		const list = byName.get(p.name)
+		if (list) list.push(p)
+		else byName.set(p.name, [p])
+	}
 	const sql = restore(mapPlaceholders(masked, (name) => {
 		// A used name must resolve to exactly one parameter: two params sharing a
-		// name would make find() silently pick the first and bind its value while the
-		// second is ignored. Reject the ambiguity instead. Only used names are looked
-		// up here, so duplicates among params that never appear in the query are left
-		// alone.
-		const matches = params.filter((p) => p.name === name)
-		if (matches.length === 0) throw new Error(`fb: param not found: ${name}`)
+		// name would make the index silently pick the first and bind its value while
+		// the second is ignored. Reject the ambiguity instead. Only used names are
+		// looked up here, so duplicates among params that never appear in the query
+		// are left alone.
+		const matches = byName.get(name)
+		if (matches === undefined || matches.length === 0) throw new Error(`fb: param not found: ${name}`)
 		if (matches.length > 1) throw new Error(`fb: ambiguous param name: ${name}`)
 		const found = matches[0]!
 		if (found.direction !== undefined && found.direction !== 'in') throw new Error(`fb: ${found.direction} parameters are not supported`)
@@ -369,15 +381,37 @@ function readBinaryBlob(read: unknown, transaction: unknown): Promise<Buffer> {
 			reject(new Error('fb: unsupported binary BLOB value'))
 			return
 		}
+		// The reader emits its chunks through event callbacks, so the outer try/catch
+		// around the reader invocation never sees a throw from a 'data'/'end' handler.
+		// Guard each handler and settle the promise once (a late event after a
+		// rejection must not resolve/reject again); Buffer.concat can throw when the
+		// accumulated bytes exceed the buffer ceiling, and the running total is
+		// checked per chunk so an over-long BLOB is rejected while it streams rather
+		// than by an allocation throw inside the 'end' handler.
+		let settled = false
+		const fail = (err: unknown): void => { if (!settled) { settled = true; reject(err) } }
+		const succeed = (buf: Buffer): void => { if (!settled) { settled = true; resolve(buf) } }
 		try {
 			(read as FbBlobReader)(transaction, (err, _name, emitter): void => {
-				if (err) { reject(err); return }
+				if (err) { fail(err); return }
 				const chunks: Buffer[] = []
-				emitter.on('data', (chunk): void => { chunks.push(chunk) })
-				emitter.on('error', (e): void => { reject(e) })
-				emitter.on('end', (): void => { resolve(Buffer.concat(chunks)) })
+				let total = 0
+				emitter.on('data', (chunk): void => {
+					try {
+						total += chunk.length
+						if (total > bufferConstants.MAX_LENGTH) {
+							fail(new Error(`fb: binary BLOB exceeds the maximum buffer size (${bufferConstants.MAX_LENGTH} bytes)`))
+							return
+						}
+						chunks.push(chunk)
+					} catch (e) { fail(e) }
+				})
+				emitter.on('error', (e): void => { fail(e) })
+				emitter.on('end', (): void => {
+					try { succeed(Buffer.concat(chunks)) } catch (e) { fail(e) }
+				})
 			})
-		} catch (err) { reject(err) }
+		} catch (err) { fail(err) }
 	})
 }
 
@@ -607,6 +641,18 @@ export class FbAdapter implements IDbAdapterInternal {
 	 */
 	private async _execStream(db: Firebird.Database, sql: string, values: unknown[], signal: AbortSignal | undefined, callback: (event: TDbStreamEvent) => void, onCommitting?: () => void, markCommitting?: () => void): Promise<void> {
 		const conn = (db as unknown as { connection: Connection }).connection
+		// The facade tears the socket down on connection loss and on abort (see
+		// watchConnection / onAbort): dropConnection sets _isDetach and destroys the
+		// socket, and the close handler later nulls the socket, so _isDetach is the
+		// durable "no more network ops" flag while the socket's destroyed bit is the
+		// same state read through the proxy. Both are checked before any BLOB read or
+		// network release so no operation is queued on a connection that is gone.
+		const connState = conn as unknown as { _isDetach?: boolean; _socket?: { destroyed?: boolean } | null }
+		const connDown = (): boolean => connState._isDetach === true || connState._socket?.destroyed === true
+		const failIfDown = (): void => {
+			if (signal?.aborted) throw abortError(signal.reason)
+			if (connDown()) throw { message: 'fb: connection lost', kind: 'query', code: 'FB_CONN_LOST' } as TDbError
+		}
 		let tx: Transaction | undefined
 		try {
 			// A transaction is mandatory (Firebird has no autocommit), but the driver
@@ -626,6 +672,11 @@ export class FbAdapter implements IDbAdapterInternal {
 			const releaseOnce = async (): Promise<void> => {
 				if (released) return
 				released = true
+				// A row handler may have aborted (or the connection been lost) while the
+				// batch was still being emitted: a network release queued on the torn
+				// socket would never be answered. Skip it — the server frees the handle
+				// on disconnect.
+				if (connDown() || signal?.aborted) return
 				await statement.releaseAsync()
 			}
 			try {
@@ -666,10 +717,16 @@ export class FbAdapter implements IDbAdapterInternal {
 					const emit = async (batch: { data?: unknown[] } | undefined): Promise<void> => {
 						const rows = batch?.data ?? []
 						if (rows.length === 0) return
+						// Do not start a network read (resolveTextBlobs) on a connection a
+						// previous handler already tore down.
+						failIfDown()
 						await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, batch, (err?: unknown) => (err ? reject(err) : resolve())))
 						for (const row of rows) {
 							const obj = row as Record<string, unknown>
 							for (const key of binaryBlobCols) {
+								// An abort / loss from a previous row handler has closed the
+								// socket; do not queue a BLOB read on it.
+								failIfDown()
 								const cell = obj[key]
 								if (cell == null) continue
 								obj[key] = await readBinaryBlob(cell, transaction)
@@ -874,12 +931,29 @@ export class FbAdapter implements IDbAdapterInternal {
 						// returned. Prepare the statement to check its output metadata (the same check
 						// execStream applies), then release it back to the statement cache so
 						// queryAsync() reuses the prepared handle.
-						const stmt = await transaction.newStatementAsync(q.sql) as unknown as { output?: { alias?: string }[]; releaseAsync(): Promise<void> }
+						const stmt = await transaction.newStatementAsync(q.sql) as unknown as { output?: FbColMeta[]; releaseAsync(): Promise<void> }
+						const output = stmt.output ?? []
+						// #13: identify the non-text BLOB columns from stmt.output (numeric
+						// type/subType codes) BEFORE the statement is released, exactly as the
+						// streaming path does. withMeta's res.fields reports the type by name,
+						// so the numeric Const.SQL_BLOB comparison there never matched and the
+						// driver's reader function escaped to the consumer.
+						const binaryBlobCols = output
+							.filter((m) => m.type === Const.SQL_BLOB && m.subType !== Const.isc_blob_text)
+							.map((m) => m.alias ?? '')
 						try {
-							assertNoDuplicateAliases(stmt.output ?? [])
+							assertNoDuplicateAliases(output)
 						} finally {
-							await stmt.releaseAsync()
+							// #14: the connection may have been lost (or the signal aborted)
+							// while the statement was being prepared; a network release queued
+							// on a torn socket would never be answered. The server frees the
+							// handle on disconnect, so skip the release.
+							if (!signal.aborted && !connLost) await stmt.releaseAsync()
 						}
+						// #14: prepare/release may have awaited past a loss or an abort; do
+						// not queue queryAsync on a connection that is already gone.
+						if (signal.aborted) throw abortError(signal.reason)
+						if (connLost) throw connLost
 						// withMeta requests the per-verb DML counts (one lightweight
 						// statementInfo round-trip) so a DML statement reports rowsAffected
 						// exactly as execStream does. The field is set only when the driver
@@ -888,13 +962,6 @@ export class FbAdapter implements IDbAdapterInternal {
 						// explicit `rowsAffected: undefined` when affectedRows was missing, and
 						// gating on affectedRows alone reported a count for a SELECT too.
 						const res = await transaction.queryAsync<Record<string, unknown>>(q.sql, q.values, { withMeta: true })
-						// withMeta also delivers the output metadata; materialize non-text
-						// BLOBs (driver reader functions) into Buffers before the consumer
-						// sees the rows, exactly as the streaming path does (#12).
-						const binaryBlobCols: string[] = []
-						for (const f of res.fields ?? []) {
-							if (f.type === Const.SQL_BLOB && f.subType !== Const.isc_blob_text) binaryBlobCols.push(f.alias ?? '')
-						}
 						const rows = res.rows == null ? [] : (Array.isArray(res.rows) ? res.rows : [res.rows])
 						for (const row of rows) {
 							const obj = row

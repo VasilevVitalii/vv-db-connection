@@ -134,6 +134,9 @@ export const pgCatalog: CatalogAdapter = {
 				                 WHEN 'timestamp' THEN format_type(a.atttypid, a.atttypmod)
 				                 WHEN 'timetz' THEN format_type(a.atttypid, a.atttypmod)
 				                 WHEN 'time' THEN format_type(a.atttypid, a.atttypmod)
+				                 -- interval: typmod кодирует набор полей и точность (interval year to month,
+				                 -- interval day to second(3)); t.typname отдал бы только голое «interval».
+				                 WHEN 'interval' THEN format_type(a.atttypid, a.atttypmod)
 				                 WHEN 'char' THEN '"char"'
 				                 ELSE t.typname
 				               END

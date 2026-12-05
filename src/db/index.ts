@@ -45,6 +45,17 @@ const ORPHAN_GRACE_MS = 10_000
 // facade - is an unknown outcome once COMMIT has started and is remapped to COMMIT_ABORTED.
 const KNOWN_COMMIT_CODES: ReadonlySet<string> = new Set(['COMMIT_ABORTED', 'COMMIT_TIMEOUT', 'COMMIT_ROLLED_BACK'])
 
+// Applies the module default to a per-call timeout option ONLY for `undefined`. The `??`
+// operator this replaces also swallowed an explicit `null` (from a JavaScript caller or a
+// JSON settings object): `??` treats null as "unset" and substituted the default BEFORE the
+// value reached validation, so an invalid timeout silently ran with the default deadline
+// instead of failing as the programming error it is. `null` is not a number, so it must
+// flow into assertTimeoutMs and throw a TypeError there. The value is read exactly once (a
+// getter is not re-read), and the default is applied only when it is actually `undefined`.
+function timeoutOption(value: number | undefined, fallback: number): number {
+	return value === undefined ? fallback : value
+}
+
 function humanMs(ms: number): string {
 	const round = (n: number): number => Math.round(n * 100) / 100
 	if (ms < 1000) return `${ms} ms`
@@ -413,8 +424,8 @@ export class DbConnection {
 		// Read the silence deadlines once: a getter answering a valid value to this
 		// validation and a different one to execStream's re-read would escape it. Snapshot
 		// the validated values and hand execStream that snapshot.
-		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
-		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		const idleTimeout = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		assertTimeoutMs('exec: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('exec: idleTimeoutMs', idleTimeout)
 		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
@@ -458,8 +469,8 @@ export class DbConnection {
 	// asked to drop its connection, so a driver stuck in its own teardown cannot hold
 	// it either.
 	public async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions): Promise<void> {
-		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
-		const idleTimeout  = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		const idleTimeout  = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		// Validate the silence deadlines first, before any driver is loaded: a negative,
 		// NaN or infinite value would otherwise fire at once (or never) instead of failing
 		// as the programming error it is. 0 means "no deadline for this phase". A bad value
@@ -563,9 +574,6 @@ export class DbConnection {
 			// reported as a plain ABORTED / TIMEOUT a retry loop would re-run.
 			let committing = false
 			const gaveUp = new Promise<void>((resolve) => { giveUp = resolve })
-			// How the call ended, for _markUsed: a timeout, connect failure or abort leaves the
-			// connection in an unknown state (it may be exactly the half-open socket the ping is
-			// meant to catch) and flags it suspect; a success or query error marks it live.
 
 			const timeoutError = (phase: 'first' | 'idle', ms: number): TDbError => ({
 				message: phase === 'first'
@@ -651,19 +659,22 @@ export class DbConnection {
 				code: 'COMMIT_ABORTED',
 				message: `${cause.message} (COMMIT outcome unknown)`,
 			})
-			arm(firstTimeout, firstError)
-
-			// Forward the external signal to the internal controller, which is what the adapter
-			// listens to. The two awaits above (the adapter load and the shared ping) each had an
-			// aborted re-check on their other side, so by here the signal is not yet aborted.
 			let offExternal: (() => void) | undefined
-			if (signal) {
-				offExternal = onAbort(signal, () => finishEarly(abortError(signal.reason)))
-			}
-
 			// From here the connection is demonstrably busy: concurrent callers see _active > 0
-			// and skip the ping while a real query is running.
+			// and skip the ping while a real query is running. The first-response timer and the
+			// external-abort subscription are set up INSIDE the protected region below (not before
+			// it): the finally clears the timer and removes the listener, and if onAbort() throws
+			// - e.g. a JavaScript caller passing a non-AbortSignal object - that cleanup must still
+			// run, otherwise the armed first-response timer would stay active for its whole deadline
+			// and keep the process alive long after the finish was published.
 			try {
+				arm(firstTimeout, firstError)
+				// Forward the external signal to the internal controller, which is what the adapter
+				// listens to. The two awaits above (the adapter load and the shared ping) each had an
+				// aborted re-check on their other side, so by here the signal is not yet aborted.
+				if (signal) {
+					offExternal = onAbort(signal, () => finishEarly(abortError(signal.reason)))
+				}
 				// The adapter signals it is about to send COMMIT through this separate hook (not
 				// through the stream callback, so the consumer's event type stays TDbStreamEvent).
 				// From here an abort or deadline has an ambiguous outcome, so re-arm the silence
@@ -821,8 +832,8 @@ export class DbConnection {
 		// Validate the silence deadlines before loading the adapter: an unknown `kind`
 		// together with a bad timeout must fail as the programming error it is (TypeError),
 		// not as a 'connect' error from a driver that never should have been loaded.
-		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
-		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		const idleTimeout = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		assertTimeoutMs('version: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('version: idleTimeoutMs', idleTimeout)
 		const signal = options?.signal
@@ -990,8 +1001,8 @@ export class DbConnection {
 	public async ping(options?: TExecOptions): Promise<TResult<null, TDbError>> {
 		// Same as version(): a bad timeout must fail as a TypeError before any driver is
 		// loaded, not surface as a 'connect' error.
-		const firstTimeout = options?.firstDataTimeoutMs ?? FIRST_DATA_TIMEOUT_MS
-		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
+		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		const idleTimeout = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		assertTimeoutMs('ping: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('ping: idleTimeoutMs', idleTimeout)
 		const signal = options?.signal

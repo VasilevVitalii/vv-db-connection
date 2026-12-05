@@ -70,6 +70,13 @@ export interface IndexColumn {
 
 export interface IndexInfo {
 	name: string
+	/**
+	 * Схема, в которой живёт индекс. В Oracle индекс может находиться в схеме, отличной от
+	 * схемы таблицы, и одноимённые индексы разных владельцев по голому имени неразличимы.
+	 * `null` — у СУБД без схем (Firebird); поле опционально, чтобы адаптеры без схемы
+	 * (или ещё не обновлённые) могли его не заполнять.
+	 */
+	schema?: string | null
 	unique: boolean
 	primary: boolean
 	columns: IndexColumn[]
@@ -122,8 +129,10 @@ export interface SequenceRef {
  *
  * Каждый метод возвращает TResult — ошибка выполнения не бросается, а приходит как
  * `{ ok: false, error: TDbError }`, консистентно с exec/version/ping. TResult покрывает
- * только ошибки выполнения: неверные или отсутствующие обязательные аргументы бросают
- * TypeError до отправки запроса.
+ * только ошибки выполнения. Адаптер получает уже проверенный обязательный аргумент
+ * `table` (string): невалидное или отсутствующее значение отклоняет публичный фасад
+ * (DbMeta) с TypeError до обращения к адаптеру, поэтому сам адаптер за валидность
+ * обязательных аргументов не отвечает.
  */
 export interface CatalogAdapter {
 	listSchemas(db: DbConnection, o: MetaOpts): Promise<TResult<string[], TDbError>>

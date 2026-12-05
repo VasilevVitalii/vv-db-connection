@@ -404,51 +404,78 @@ export function abortError(reason: unknown): TDbError {
 // long first load (driver import, pool connect) ends the call as aborted instead of waiting
 // out the load and then mislabelling its outcome. The underlying promise keeps running - a
 // shared lazy load must not be cancelled for everyone - only this waiter lets go early.
+//
+// Exactly ONE settlement pair is attached to the underlying promise (once per promise, keyed
+// in awaitStates below), and each waiter lives only in a Set it is removed from on
+// cancellation. Previously every call chained its own `catch` and `then` onto the promise,
+// so a shared load that kept hanging accumulated two sets of reactions per cancelled waiter,
+// unbounded. The single pair also keeps the promise "handled" for its whole life, so a later
+// rejection with no waiter left does not surface as an unhandledRejection (no per-waiter
+// no-op catch is needed). A waiter whose signal is already aborted registers nothing: no
+// waiter, no signal subscription, no extra handler on the promise.
+interface Waiter {
+	off: () => void
+	resolve: (value: unknown) => void
+	reject: (error: unknown) => void
+}
+interface AwaitState {
+	result?: { ok: true; value: unknown } | { ok: false; error: unknown }
+	waiters: Set<Waiter>
+}
+const awaitStates = new WeakMap<object, AwaitState>()
+
 export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
 	if (!signal) return p
-	// The waiter below may let go on abort (or never attach, on the pre-aborted path) while
-	// p is still running; if p later rejects with nobody left awaiting it, Node >= 15 treats
-	// it as an unhandledRejection. This no-op rejection handler keeps the promise "handled"
-	// without swallowing its value for the real waiters above.
-	p.catch(() => {})
-	if (signal.aborted) return Promise.reject(abortError(signal.reason))
-	return new Promise<T>((resolve, reject) => {
-		// The pending wait lives in one clearable cell holding the abort subscription and
-		// the two settlement callbacks. onAbort (addAbortListener) so a previously-registered
-		// listener cannot block this cancellation with stopImmediatePropagation(). When the
-		// signal aborts first, the handler clears the cell and unsubscribes before rejecting;
-		// p's .then handlers stay attached to p for the rest of its (possibly long) load, but
-		// they now find a null cell and become no-ops - so they no longer pin off, the
-		// signal, resolve or reject alive after cancellation. When p settles first, its
-		// handler clears the cell, unsubscribes and settles; the abort listener is removed
-		// with it, so there is nothing left to fire.
-		let cell: { off: () => void; resolve: (v: T) => void; reject: (e: unknown) => void } | undefined
-		cell = {
-			off: onAbort(signal, () => {
-				const s = cell
-				cell = undefined
-				s?.off()
-				s?.reject(abortError(signal.reason))
-			}),
-			resolve,
-			reject,
-		}
+	let state = awaitStates.get(p)
+	if (state === undefined) {
+		const fresh: AwaitState = { waiters: new Set() }
+		state = fresh
+		awaitStates.set(p, fresh)
+		// The single pair. It is attached even on the pre-aborted path: this is the only place
+		// the promise is observed, so skipping it there would leave p's later rejection (with
+		// every waiter already gone) unhandled. The waiters are snapshotted before the set is
+		// cleared, so a resolve/reject callback that re-enters awaitWithSignal for the same
+		// promise cannot observe a half-settled state.
 		p.then(
 			(value) => {
-				const s = cell
-				cell = undefined
-				if (!s) return
-				s.off()
-				s.resolve(value)
+				fresh.result = { ok: true, value }
+				const settled = [...fresh.waiters]
+				fresh.waiters.clear()
+				for (const w of settled) { w.off(); w.resolve(value) }
 			},
-			(err) => {
-				const s = cell
-				cell = undefined
-				if (!s) return
-				s.off()
-				s.reject(err)
+			(error) => {
+				fresh.result = { ok: false, error }
+				const settled = [...fresh.waiters]
+				fresh.waiters.clear()
+				for (const w of settled) { w.off(); w.reject(error) }
 			},
 		)
+	}
+	const s = state
+	// An already-aborted signal settles at once without registering a waiter or a signal
+	// subscription, and without attaching anything else to p.
+	if (signal.aborted) return Promise.reject(abortError(signal.reason))
+	// p has already settled: hand its outcome straight back, again without touching the signal.
+	if (s.result !== undefined) {
+		return s.result.ok ? Promise.resolve(s.result.value as T) : Promise.reject(s.result.error)
+	}
+	return new Promise<T>((resolve, reject) => {
+		let waiter: Waiter | undefined
+		waiter = {
+			// onAbort (addAbortListener), so a previously-registered listener cannot block this
+			// cancellation with stopImmediatePropagation(). The handler removes the waiter from
+			// the shared set before rejecting, so p's later settlement finds no waiter and skips
+			// it; the single pair stays attached and keeps p handled.
+			off: onAbort(signal, () => {
+				if (waiter === undefined) return
+				s.waiters.delete(waiter)
+				waiter = undefined
+				reject(abortError(signal.reason))
+			}),
+			resolve: (value) => resolve(value as T),
+			reject,
+		}
+		s.waiters.add(waiter)
 	})
 }
 

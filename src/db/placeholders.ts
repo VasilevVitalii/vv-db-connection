@@ -42,9 +42,11 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // in a plain '...' literal a backslash is an ordinary character and only '' ends the
 // string, so a backslash before the closing quote does not escape it. The legacy
 // standard_conforming_strings = off mode, where a backslash DOES escape the closing quote
-// in an ordinary literal, is deliberately NOT implemented: a query scanned under that
-// setting would be mis-read (the lexer would take the backslash-quote as the end of the
-// string). Callers on such a server must set the parameter on.
+// in an ordinary literal, is not supported: a query scanned under that setting would be
+// mis-read (the lexer would take the backslash-quote as the end of the string). Both passes
+// (maskBlockComments and mapPlaceholders) therefore accept the mode and reject off before
+// touching the text, instead of silently scanning it with on-rules. Callers on such a server
+// must set the parameter on.
 //
 // SQL_ATOM plus pg's escape strings (E'' or e''), the one place where a backslash does
 // escape the next character: E'C:\\' holds a single backslash, not the end of the string.
@@ -174,16 +176,55 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	return scan
 }
 
-export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false): string {
+// Sentinel for "the previous significant token was a string/quoted identifier (or any other
+// atom that is not a comment)": inside [ ... ] a :name only binds right after `[` or `,`, so
+// this must differ from both. It is also never a real code character in the `between` slice
+// (control characters are not legal SQL, and a literal/identifier is matched whole as an
+// atom, so its body never reaches the code scan).
+const ATOM = '\u0000'
+
+// End index (exclusive) of a masked-comment token at s[i], or -1. A token is
+// `<sep><idx><sep>` with sep a control character (maskBlockComments picks one from the
+// control range; the private-use fallback only covers a degenerate all-control input). A
+// control character is not legal SQL, so a `<sep>digits<sep>` run in the code between matches
+// can only be a mask token. The trailing space the masker appends is included, so the run is
+// swallowed as whitespace whole.
+function maskTokenEnd(s: string, i: number): number {
+	const sep = s.charCodeAt(i)
+	const isControl = sep < 0x20 && sep !== 0x09 && sep !== 0x0a && sep !== 0x0d
+	const isPrivateUse = sep >= 0xe000 && sep <= 0xf8ff
+	if (!isControl && !isPrivateUse) return -1
+	let j = i + 1
+	while (j < s.length) {
+		const d = s.charCodeAt(j)
+		if (d >= 0x30 && d <= 0x39) { j++; continue }
+		break
+	}
+	if (j === i + 1) return -1 // no digits: not a token
+	if (s.charCodeAt(j) !== sep) return -1 // the closer must repeat the opener
+	return j + 2 // past the token and the ASCII space the masker appends
+}
+
+export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false, standardConformingStrings = true): string {
+	// A plain '...' literal is scanned with standard_conforming_strings = on rules (a
+	// backslash is an ordinary character). The off mode would need a different string atom, so
+	// a caller on such a server must be rejected here rather than have its query silently
+	// mis-read as code. Rejecting before scanFor() also keeps the cache clean.
+	if (!standardConformingStrings) {
+		throw new Error('mapPlaceholders: standard_conforming_strings = off is not supported')
+	}
 	const scan = scanFor(atom, quoted)
-	// Bracket depth over the code between matches. Atom matches (strings, comments, quoted
-	// identifiers) are skipped whole, so a [ or ] inside them never counts. Inside [ ... ]
-	// a colon is a slice separator unless it opens a bind right after `[` or `,`: arr[lo:hi]
-	// names column hi (the upper bound), while arr[:i] and ARRAY[:a, :b] bind. A placeholder
-	// is therefore only substituted inside brackets when the previous non-whitespace CODE
-	// character is `[` or `,`; otherwise the :name is a slice bound and is left verbatim.
+	// Bracket depth and the last significant code character, tracked BETWEEN matches so a
+	// comment that is skipped whole (matched as an atom) still leaves the bind position
+	// intact: in ARRAY[/* note */ :a] the comment is whitespace, not a token, and :a binds
+	// because the previous significant character is still `[`. A string or quoted identifier
+	// IS a significant token - a :name right after it is not a bind position - so it is
+	// recorded as ATOM (never `[` or `,`). Inside [ ... ] a colon is a slice separator unless
+	// it opens a bind right after `[` or `,`: arr[lo:hi] names column hi (the upper bound),
+	// while arr[:i] and ARRAY[:a, :b] bind. `last` is the offset just past the previous match.
 	let depth = 0
 	let last = 0
+	let lastSignificant = ''
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
@@ -191,20 +232,26 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		const groups = args[args.length - 1] as { ph?: string }
 		const offset = args[args.length - 3] as number
 		// Advance depth over the code since the previous match and remember the last
-		// non-whitespace code character (empty when the colon directly follows a matched
-		// atom, i.e. a string/comment/identifier - never a bind position inside brackets).
+		// significant code character. A masked-comment token (`<sep><idx><sep> `) is skipped
+		// as whitespace, so a comment inside brackets does not move the bind position.
 		const between = query.slice(last, offset)
-		let prev = ''
 		for (let k = 0; k < between.length; k++) {
+			const tokenEnd = maskTokenEnd(between, k)
+			if (tokenEnd !== -1) { k = tokenEnd - 1; continue }
 			const ch = between.charAt(k)
 			if (ch === '[') depth++
 			else if (ch === ']' && depth > 0) depth--
-			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r') prev = ch
+			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r') lastSignificant = ch
 		}
 		last = offset + match.length
-		if (groups.ph === undefined) return match
+		if (groups.ph === undefined) {
+			// An atom match: a comment is whitespace (leaves lastSignificant untouched), a
+			// string/quoted identifier (any other atom) is a significant token.
+			if (!match.startsWith('--') && !match.startsWith('/*')) lastSignificant = ATOM
+			return match
+		}
 		if (to !== undefined && offset >= to) return match
-		if (depth > 0 && prev !== '[' && prev !== ',') return match
+		if (depth > 0 && lastSignificant !== '[' && lastSignificant !== ',') return match
 		return fn(groups.ph)
 	})
 }
@@ -216,11 +263,11 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 // so the placeholder scan cannot see into it); the caller restores the tokens after
 // mapPlaceholders. Strings, quoted identifiers and line comments are copied through verbatim
 // and stay in place for the dialect atom to handle, so a /* inside a string or identifier is
-// not treated as a comment. An unterminated block comment that holds a nested (closed)
-// /* ... */ is masked whole - the flat placeholder scan would otherwise stop at the inner
-// */ and rewrite a :name in the remaining tail as a placeholder - while a plain
-// unterminated comment with no inner */ is left as-is (a SQL error, not this parser's to
-// fix). The separator is picked below from control characters absent from
+// not treated as a comment. An unterminated block comment is masked whole - the flat
+// placeholder scan would otherwise stop at an inner */ (or, with no inner */, fail to
+// recognise the comment) and rewrite a :name in the tail as a placeholder - so the server
+// reports its own unterminated-comment error instead. The separator is picked below from
+// control characters absent from
 // the input, so it cannot collide with the text being masked - including a literal NUL, which
 // would otherwise break restore().
 //
@@ -231,8 +278,14 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 // is text). Oracle needs none of these here (it does not nest block comments).
 export function maskBlockComments(
 	sql: string,
-	opts: { escapeStrings?: boolean; dollarQuotes?: boolean; brackets?: boolean; qQuotes?: boolean } = {},
+	opts: { escapeStrings?: boolean; dollarQuotes?: boolean; brackets?: boolean; qQuotes?: boolean; standardConformingStrings?: boolean } = {},
 ): { masked: string; sep: string; restore: (s: string) => string; skip: (s: string, i: number) => number } {
+	// A plain '...' literal is copied below with standard_conforming_strings = on rules (a
+	// backslash is an ordinary character). The off mode would need a different scan, so reject
+	// it here rather than mis-read the query.
+	if (opts.standardConformingStrings === false) {
+		throw new Error('maskBlockComments: standard_conforming_strings = off is not supported')
+	}
 	const comments: string[] = []
 	// The mask token is `<sep><index><sep>`. sep must never occur in the input, or
 	// restore() would split a literal copy of it and rewrite that text into a comment.
@@ -359,11 +412,10 @@ export function maskBlockComments(
 		if (c === '/' && sql[i + 1] === '*') {
 			// Block comment, possibly nested: balance /* against */.
 			let depth = 1
-			let sawClose = false
 			let j = i + 2
 			while (j < sql.length && depth > 0) {
 				if (sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; continue }
-				if (sql[j] === '*' && sql[j + 1] === '/') { depth--; sawClose = true; j += 2; continue }
+				if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; continue }
 				j++
 			}
 			if (depth === 0) {
@@ -377,17 +429,14 @@ export function maskBlockComments(
 				continue
 			}
 			// Unterminated: everything from the opener to the end of the input is comment text
-			// (a SQL error, not this parser's to fix). A nested (closed) /* ... */ inside it
-			// (sawClose) must be masked whole, or the flat placeholder scan would stop at that
-			// inner */ and rewrite a :name in the remaining tail as a placeholder. A plain
-			// unterminated comment with no inner */ has nothing for the flat scan to stop at,
-			// so it stays as code (its :name still binds, as the falls-through tests expect).
-			if (sawClose) {
-				comments.push(sql.slice(i))
-				out += `${sep}${comments.length - 1}${sep} `
-			} else {
-				out += sql.slice(i)
-			}
+			// (a SQL error, not this parser's to fix). Mask the whole tail regardless of whether
+			// an inner */ closes some nested level: the flat placeholder scan would otherwise
+			// stop at that inner */ - or, with no inner */ at all, fail to recognise the comment
+			// - and rewrite a :name in the tail as a placeholder. restore() puts the tail back
+			// unchanged, so the server reports its unterminated-comment error, not this parser's
+			// missing-parameter error.
+			comments.push(sql.slice(i))
+			out += `${sep}${comments.length - 1}${sep} `
 			break
 		}
 		out += c
@@ -445,6 +494,6 @@ export function maskBlockComments(
 
 // pg-specific wrapper: pg nests block comments and adds E'' strings and $tag$ dollar quotes
 // on top of the common literals.
-export function maskPgBlockComments(sql: string): { masked: string; restore: (s: string) => string } {
-	return maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
+export function maskPgBlockComments(sql: string, standardConformingStrings = true): { masked: string; restore: (s: string) => string } {
+	return maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true, standardConformingStrings })
 }

@@ -36,6 +36,15 @@ const PG_TYPE_NAME: Record<number, string> = {
 	2951: 'uuid[]', 3221: 'pg_lsn[]', 3643: 'tsvector[]', 3644: 'gtsvector[]', 3645: 'tsquery[]',
 	3735: 'regconfig[]', 3770: 'regdictionary[]', 3807: 'jsonb[]', 3905: 'int4range[]', 3907: 'numrange[]',
 	3909: 'tsrange[]', 3911: 'tstzrange[]', 3913: 'daterange[]', 3927: 'int8range[]', 4090: 'regnamespace[]', 4097: 'regrole[]',
+	// The rest of the built-in arrays, verified against pg_type.dat (array_type_oid) for
+	// the supported versions: the catalog composite types (pg_type/pg_attribute/pg_proc/
+	// pg_class), the internal row types (xid8/oid8/pg_snapshot/txid_snapshot/aclitem/
+	// cstring/jsonpath/regcollation/regdatabase) and the six multiranges (PG14+).
+	210: 'pg_type[]', 270: 'pg_attribute[]', 271: 'xid8[]', 272: 'pg_proc[]', 273: 'pg_class[]',
+	1034: 'aclitem[]', 1263: 'cstring[]', 2949: 'txid_snapshot[]', 4073: 'jsonpath[]',
+	4192: 'regcollation[]', 5039: 'pg_snapshot[]', 6150: 'int4multirange[]', 6151: 'nummultirange[]',
+	6152: 'tsmultirange[]', 6153: 'tstzmultirange[]', 6155: 'datemultirange[]', 6157: 'int8multirange[]',
+	6442: 'oid8[]', 6491: 'regdatabase[]',
 }
 
 // RowDescription carries the type OID plus a dataTypeModifier (the catalog's atttypmod)
@@ -145,10 +154,36 @@ function txControlStatement(sql: string): string | undefined {
 	return undefined
 }
 
+// The placeholder scanner below assumes standard_conforming_strings = on: an escape inside
+// a literal is only parsed that way when the server is in that mode, and a doubled quote
+// only exists where the server treats the literal accordingly. The session is pinned to on
+// at connect (_clientConfig), so a statement that would change the mode away from on would
+// break the scan for every later query on the same pooled session. Detected like
+// txControlStatement: on the leading keyword of each top-level statement, in code only, so
+// a keyword inside a string, quoted identifier, dollar-quote or comment is never a hit.
+// RESET ALL is covered too: it reverts the parameter to the role/database default, which
+// may be off even though the session was started with on.
+function changesStandardConformingStrings(sql: string): boolean {
+	const boundary = toBoundaryText(sql)
+	for (const rawStmt of boundary.split(';')) {
+		const stmt = rawStmt.replace(/^\s+/, '')
+		// SET [ SESSION | LOCAL ] standard_conforming_strings [ = | TO ] ... (any value:
+		// the mode is pinned to on, so even a redundant = on is rejected as unsupported)
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		// RESET [ SESSION | LOCAL ] (standard_conforming_strings | ALL)
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
+	}
+	return false
+}
+
 // Converts :name placeholders to $1, $2, ... and collects values.
 // Same :name used multiple times maps to the same $N. A colon inside a string literal, a
 // quoted identifier or a comment is left as it is.
 function buildQuery(query: string, params: TDbParam[]): { text: string; values: unknown[] } {
+	// Pin standard_conforming_strings = on for the scanner (see the helper above): a query
+	// that would change the mode is rejected before any pool slot is borrowed or any
+	// placeholder is resolved, so a session can never drift to off and corrupt later scans.
+	if (changesStandardConformingStrings(query)) throw new Error('pg: standard_conforming_strings is pinned to on for the adapter; SET/RESET of it is not supported')
 	const nameToIndex = new Map<string, number>()
 	const values: unknown[] = []
 	// pg nests block comments; mask them (nesting included) before the placeholder scan
@@ -158,6 +193,11 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 		if (!nameToIndex.has(name)) {
 			const found = params.find((p) => p.name === name)
 			if (!found) throw new Error(`pg: param not found: ${name}`)
+			// A placeholder may only bind an unambiguous name: two parameters sharing it
+			// would otherwise have the array order silently pick which value is sent and
+			// which direction is checked. Unused duplicate names are left alone - only a
+			// name a placeholder actually references is resolved here.
+			if (params.some((p) => p !== found && p.name === name)) throw new Error(`pg: duplicate parameter name: ${name}`)
 			if (found.direction !== undefined && found.direction !== 'in') throw new Error(`pg: ${found.direction} parameters are not supported`)
 			values.push(found.value)
 			nameToIndex.set(name, values.length)
@@ -263,7 +303,14 @@ export class PgAdapter implements IDbAdapterInternal {
 			const waiter = { pool, reject }
 			this._pendingConnects.add(waiter)
 			pool.connect().then(
-				(c) => { this._pendingConnects.delete(waiter); resolve(c) },
+				(c) => {
+					// If the waiter is no longer registered, close() already rejected this
+					// connect and settled the promise: resolve(c) would be a no-op and the
+					// client would stay checked out, hanging pool.end(). Hand the healthy
+					// client back to the pool instead.
+					if (this._pendingConnects.delete(waiter)) resolve(c)
+					else c.release(false)
+				},
 				(err) => { this._pendingConnects.delete(waiter); reject(err) },
 			)
 		})
@@ -321,7 +368,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			password: this.p.password,
 			ssl:      this._sslConfig(),
 			...(this.p.connectTimeout ? { connectionTimeoutMillis: this.p.connectTimeout } : {}),
-			options:  '-c client_encoding=UTF8',
+			options:  '-c client_encoding=UTF8 -c standard_conforming_strings=on',
 		}
 	}
 
@@ -674,6 +721,10 @@ export class PgAdapter implements IDbAdapterInternal {
 			// same signal can call stopImmediatePropagation() and silently cancel this one. The
 			// returned disposer releases the subscription in the finally below.
 			const disposeTeardown = addAbortListener(signal, teardown)
+			// Set up just before cb() is raced (see below): an abort must also settle the race,
+			// not only a connection loss. Declared here so the finally can dispose it even when
+			// the callback never starts (the connLost early-return above the race).
+			let disposeRaceAbort: (() => void) | undefined
 			try {
 				await client.query('BEGIN')
 				// BEGIN may have resolved after the deadline fired mid-await: teardown already
@@ -735,11 +786,17 @@ export class PgAdapter implements IDbAdapterInternal {
 							if (Array.isArray(res)) {
 								// README contract: a transaction statement returns a single set —
 								// the first recordset, the rest dropped (same as mssql). A DML
-								// statement contributes no recordset (empty fields), so "first
-								// recordset" = the first set that has columns. A set with zero
-								// columns (e.g. `SELECT FROM t` without a column list) has no fields
-								// and is skipped — such a shape is not a recordset callers rely on.
-								const first = res.find((r) => (r.fields?.length ?? 0) > 0)
+								// statement contributes no recordset, so "first recordset" = the
+								// first set the server sent a RowDescription for. pg exposes that
+								// only as `fields`, and a SELECT with an empty target list
+								// (`SELECT FROM generate_series(1, 2)`) has a RowDescription with
+								// zero columns — `fields` is [] exactly like a DML command's. Key
+								// off the command tag, not the column count: a row-returning
+								// command (SELECT) is a recordset even with zero columns, while a
+								// DML without RETURNING never reports SELECT and stays a
+								// no-recordset command. (A DML with RETURNING carries columns, so
+								// `fields` already catches it.)
+								const first = res.find((r) => (r.fields?.length ?? 0) > 0 || r.command === 'SELECT')
 								const colErr = first ? columnError(first.fields ?? []) : undefined
 								if (colErr !== undefined) throw colErr
 								const dml = res.filter((r) => isDmlCommand(r.command))
@@ -790,15 +847,33 @@ export class PgAdapter implements IDbAdapterInternal {
 				// run against a connection that is already dead. Checked synchronously before cb()
 				// is invoked - the race below only covers a loss that lands while cb is running.
 				if (connLost) return { ok: false, error: connLost }
+				// The check above is synchronous, but cb() runs in a later microtask: a loss
+				// or abort that lands between here and the invocation would still let the
+				// callback run its side effects outside the DB. Re-check both inside the
+				// microtask, immediately before cb(), so a callback is never entered once the
+				// caller already holds the outcome. The abort is also added to the race itself
+				// (not only connection loss): a callback that ignores its signal and never
+				// settles would otherwise keep this await - and therefore the finally that
+				// releases the client and disposes the listeners - hanging forever, even though
+				// the caller already got its error. The abort rejection settles the race and
+				// lets the catch below classify the outcome; the finally disposes its listener.
+				let rejectOnAbort!: (e: TDbError) => void
+				const abortPromise = new Promise<never>((_, reject) => { rejectOnAbort = reject })
+				disposeRaceAbort = addAbortListener(signal, () => rejectOnAbort(abortError(signal.reason)))
 				try {
-					// Race the callback against connection loss: when the connection dies while the
-					// callback is still running, return the connection error immediately instead of
-					// waiting for a callback that may never observe the abort (no deadline).
-					// Promise.race keeps its rejection handler on the loser, so a callback that
+					// Race the callback against connection loss and the abort signal: a loss or
+					// abort lands as a rejection, so neither a callback that never observes the
+					// abort (no deadline) nor one that never settles can keep this await pending.
+					// Promise.race keeps its rejection handler on the losers, so a callback that
 					// rejects later is still observed (no unhandledRejection).
 					result = await Promise.race([
-						Promise.resolve().then(() => cb(exec, cbController.signal)),
+						Promise.resolve().then(() => {
+							if (connLost) throw connLost
+							if (signal.aborted) throw abortError(signal.reason)
+							return cb(exec, cbController.signal)
+						}),
 						connLostPromise.then((error: TDbError): never => { throw error }),
+						abortPromise,
 					])
 				} catch (err) {
 					// A callback that threw may still have saved exec: close it before the
@@ -926,6 +1001,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			} finally {
 				disposeTeardown()
 				disposeLink()
+				disposeRaceAbort?.()
 				client.removeListener('error', onError)
 				// Same as execStream: a client whose socket was ripped emits 'error' later,
 				// and a released client has no pool listener - the stub from dropClient keeps

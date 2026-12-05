@@ -159,20 +159,37 @@ export const mssqlCatalog: CatalogAdapter = {
 
 	async describeTable(db, o) {
 		const schema = o.schema ?? 'dbo'
-		const [head, cols, pk] = await Promise.all([
-			queryRows(
-				db,
-				// Only the types this API actually describes: an unconstrained sys.objects
-				// lookup reported a stored procedure (type 'P') as an existing table.
-				`SELECT o.type AS object_type, s.name AS schema_name, o.name AS object_name, CAST(ep.value AS nvarchar(4000)) AS comment
-				 FROM sys.objects o
-				 JOIN sys.schemas s ON s.schema_id = o.schema_id
-				 LEFT JOIN sys.extended_properties ep
-				   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
-				 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V','ET')`,
-				[p('table', o.table), p('schema', schema)],
-				o,
-			),
+		// Сначала резолвим объект в один object_id (только описываемые типы U/V/ET), затем
+		// читаем колонки и PK по этому object_id: если дочерние запросы фильтруют только по
+		// name+type, они могут подобрать одноимённый объект другого namespace (например,
+		// DML-триггер с тем же именем, что и таблица).
+		const head = await queryRows(
+			db,
+			// Only the types this API actually describes: an unconstrained sys.objects
+			// lookup reported a stored procedure (type 'P') as an existing table.
+			`SELECT o.object_id AS object_id, o.type AS object_type, s.name AS schema_name, o.name AS object_name, CAST(ep.value AS nvarchar(4000)) AS comment
+			 FROM sys.objects o
+			 JOIN sys.schemas s ON s.schema_id = o.schema_id
+			 LEFT JOIN sys.extended_properties ep
+			   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description' AND ep.class = 1
+			 WHERE o.name = :table AND s.name = :schema AND o.type IN ('U','V','ET')`,
+			[p('table', o.table), p('schema', schema)],
+			o,
+		)
+		if (!head.ok) return head
+
+		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
+		// проглотил бы опечатку в имени схемы/таблицы.
+		if (head.result.length === 0) {
+			return { ok: false, error: { message: `no such object: ${schema}.${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
+		}
+		const headRow = head.result[0]!
+		const objectId = N(headRow, 'object_id')
+		if (objectId == null) {
+			return { ok: false, error: { message: `catalog row without object id: ${schema}.${o.table}`, kind: 'query', code: 'UNKNOWN' } }
+		}
+
+		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.name AS name, CASE WHEN ty.is_user_defined = 1 THEN QUOTENAME(SCHEMA_NAME(ty.schema_id)) + '.' + QUOTENAME(ty.name) ELSE ty.name END AS data_type,
@@ -184,8 +201,6 @@ export const mssqlCatalog: CatalogAdapter = {
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 				 LEFT JOIN sys.types bt ON bt.user_type_id = ty.system_type_id
-				 JOIN sys.objects o ON o.object_id = c.object_id
-				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 -- Standalone DEFAULT (sp_bindefault) может быть привязан не к столбцу, а к его
 				 -- пользовательскому alias-типу. Привязка типа через sp_bindefault с
 				 -- @futureonly = 'futureonly' действует только на будущие столбцы и не описывает
@@ -194,9 +209,9 @@ export const mssqlCatalog: CatalogAdapter = {
 				 LEFT JOIN sys.sql_modules sm ON sm.object_id = NULLIF(c.default_object_id, 0)
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
-				 WHERE o.name = :table AND s.name = :schema
+				 WHERE c.object_id = :object_id
 				 ORDER BY c.column_id`,
-				[p('table', o.table), p('schema', schema)],
+				[p('object_id', objectId)],
 				o,
 			),
 			queryRows(
@@ -205,25 +220,15 @@ export const mssqlCatalog: CatalogAdapter = {
 				 FROM sys.index_columns ic
 				 JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id
 				 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-				 JOIN sys.objects o ON o.object_id = ic.object_id
-				 JOIN sys.schemas s ON s.schema_id = o.schema_id
-				 WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0 AND o.name = :table AND s.name = :schema
+				 WHERE i.is_primary_key = 1 AND ic.key_ordinal > 0 AND ic.object_id = :object_id
 				 ORDER BY ic.key_ordinal`,
-				[p('table', o.table), p('schema', schema)],
+				[p('object_id', objectId)],
 				o,
 			),
 		])
-		if (!head.ok) return head
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		// Пустой head — объекта в каталоге нет: { ok: true } с пустым columns молча
-		// проглотил бы опечатку в имени схемы/таблицы.
-		if (head.result.length === 0) {
-			return { ok: false, error: { message: `no such object: ${schema}.${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
-		}
-
-		const headRow = head.result[0]!
 		const objectType: 'table' | 'view' = S(headRow, 'object_type')?.trim() === 'V' ? 'view' : 'table'
 		const comment = S(headRow, 'comment')
 		const pkNames = pk.result.map((r) => String(r.name))
@@ -355,7 +360,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		const schema = o.schema ?? 'dbo'
 		const rows = await queryRows(
 			db,
-			`SELECT i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_primary,
+			`SELECT s.name AS schema_name, i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_primary,
 			        c.name AS column_name, ic.is_descending_key AS is_descending
 			 FROM sys.indexes i
 			 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
@@ -374,7 +379,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			const name = String(r.name)
 			let idx = map.get(name)
 			if (!idx) {
-				idx = { name, unique: B(r, 'is_unique'), primary: B(r, 'is_primary'), columns: [] }
+				idx = { name, schema: S(r, 'schema_name'), unique: B(r, 'is_unique'), primary: B(r, 'is_primary'), columns: [] }
 				map.set(name, idx)
 			}
 			idx.columns.push({ name: S(r, 'column_name'), descending: B(r, 'is_descending') })

@@ -34,7 +34,9 @@ export type TDbRes = {
 	// affected, by that database's own counting rules (e.g. pg counts an UPDATE that assigns
 	// unchanged values as affected); SELECT results leave it unset.
 	rowsAffected?: number
-	// Oracle out/inout bind values, keyed by parameter name (oracledb outBinds).
+	// Output (and input/output) parameter values, keyed by parameter name, for the drivers
+	// that support them: for Oracle these come from oracledb outBinds. Statements with no
+	// output parameters leave it unset.
 	outParams?: Record<string, unknown>
 }
 
@@ -121,9 +123,11 @@ export type TDbTxResult = {
 // the server code it invokes - a PL/SQL block, a stored procedure) itself issues COMMIT
 // or ROLLBACK, it ends the transaction on its own terms: COMMIT fixes the changes made so
 // far, a full ROLLBACK undoes them, and both close the transaction the library opened. DDL
-// may also end the transaction implicitly - whether it commits the pending work depends on
-// the DBMS. In all these cases the library's later rollback cannot undo what the statement
-// itself already ended, so there is no atomic-rollback guarantee for such statements.
+// may also end the transaction implicitly, but whether it does depends on the DBMS and the
+// specific statement: Oracle commits on DDL, whereas a plain CREATE TABLE in PostgreSQL is
+// transactional and rolls back with the enclosing transaction. In all these cases the
+// library's later rollback cannot undo what the statement itself already ended, so there is
+// no atomic-rollback guarantee for such statements.
 export type TDbTxExec   = (query: string, params: TDbParam[]) => Promise<TDbTxResult>
 // The transaction body. Its resolved value is carried out of execTxDynamic as the
 // result's `result`, so a value computed inside the transaction (a new id, a computed
