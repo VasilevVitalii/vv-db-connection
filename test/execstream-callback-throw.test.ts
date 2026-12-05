@@ -52,6 +52,20 @@ class FakeRequest {
 	}
 }
 
+// reviewN #90: awaiting execStream() directly would hang the run forever if the guard it
+// checks regresses (a missed resolve() after the finish-callback throw). Bound every wait
+// so a hang fails fast with a diagnostic instead of stalling the suite.
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	return new Promise<T>((resolve, reject) => {
+		timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+		p.then(
+			(v) => { clearTimeout(timer); resolve(v) },
+			(e) => { clearTimeout(timer); reject(e) },
+		)
+	})
+}
+
 test('a throw from the row callback becomes a finish error, not an uncaughtException', async (t) => {
 	let canceled = 0
 	let fakeRequest!: FakeRequest
@@ -65,10 +79,10 @@ test('a throw from the row callback becomes a finish error, not an uncaughtExcep
 
 	const db = new DbConnection(conn)
 	const events: TDbStreamEvent[] = []
-	await db.execStream('SELECT 1', [], (event) => {
+	await withTimeout(db.execStream('SELECT 1', [], (event) => {
 		if (event.kind === 'row') throw new Error('consumer boom')
 		events.push(event)
-	})
+	}), 5_000, 'execStream (row throw)')
 
 	const finishes = events.filter((e): e is Extract<TDbStreamEvent, { kind: 'finish' }> => e.kind === 'finish')
 	assert.equal(finishes.length, 1, 'exactly one finish must be delivered after the throw')
@@ -94,12 +108,12 @@ test('a throw from the finish callback itself is dropped, not re-thrown', async 
 
 	const db = new DbConnection(conn)
 	let finishCalls = 0
-	await db.execStream('SELECT 1', [], (event) => {
+	await withTimeout(db.execStream('SELECT 1', [], (event) => {
 		if (event.kind === 'finish') {
 			finishCalls += 1
 			throw new Error('always throws')
 		}
-	})
+	}), 5_000, 'execStream (finish throw)')
 	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
 	// Reaching here is the assertion: the throw must not reject execStream nor propagate
 	// into the driver. The fake request records any exception thrown out of a handler —
@@ -123,12 +137,12 @@ test('a throw from the finish callback on a direct adapter still resolves execSt
 
 	const adapter = new MssqlAdapter(conn)
 	let finishCalls = 0
-	await adapter.execStream('SELECT 1', [], (event) => {
+	await withTimeout(adapter.execStream('SELECT 1', [], (event) => {
 		if (event.kind === 'finish') {
 			finishCalls += 1
 			throw new Error('finish boom')
 		}
-	})
+	}), 5_000, 'execStream (direct adapter finish throw)')
 	assert.equal(finishCalls, 1, 'the finish callback must run exactly once')
 	// Reaching here is the assertion: the throw must not reject execStream nor skip the
 	// adapter's resolve() (which would hang the call forever). The fake request records

@@ -99,7 +99,11 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 		() => { outcomes.set('x2', { ok: true }) },
 		(err: unknown) => { outcomes.set('x2', { ok: false, err }) },
 	)
-	let caught: unknown
+	// reviewN #93: the failure fact is a boolean, not `caught: unknown` with an undefined
+	// sentinel — `throw undefined` is a legal (if pathological) rejection value and would
+	// otherwise be indistinguishable from "no error", silently skipping the rethrow.
+	let caught = false
+	let caughtErr: unknown = null
 	try {
 		await withTimeout(bothEnteredP, 5000, 'both calls to enter the pool-getting path')
 		// Open the pool-creation barrier so both calls proceed to getConnection. The
@@ -110,7 +114,8 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 		releasePool()
 		await withTimeout(bothAcquiringP, 5000, 'both queries to reach getConnection concurrently')
 	} catch (err) {
-		caught = err
+		caught = true
+		caughtErr = err
 	} finally {
 		// Force-open both gates and bounded-wait the launched calls on every path
 		// (including a failed/timed-out wait above), so no acquire is left blocked while
@@ -121,7 +126,7 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 		bothAcquiring()
 		await withTimeout(Promise.allSettled([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
 	}
-	if (caught !== undefined) throw caught
+	if (caught) throw caughtErr
 	await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries')
 
 	assert.equal(createPoolCalls, 1, 'both requests must share a single pool')
@@ -162,7 +167,12 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	// not-yet-started one (which close() would skip and later leak).
 	let closing: Promise<void> | undefined
 	let closeOutcome: { ok: boolean; err?: unknown } | undefined
-	let caught: unknown
+	// reviewN #93: boolean failure flag, not an undefined sentinel (see the first test).
+	// If close() ever threw synchronously, `closing` would stay undefined and the
+	// `if (closing !== undefined)` guard below prevents passing that uninitialized value
+	// to withTimeout(), which would substitute the real cause with a TypeError.
+	let caught = false
+	let caughtErr: unknown = null
 	try {
 		await withTimeout(createPoolEnteredP, 5000, 'createPool to start during execStream')
 		closing = adapter.close().then(() => { closeResolved = true })
@@ -180,23 +190,25 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 		await new Promise((resolve) => setImmediate(resolve))
 		assert.equal(closeResolved, false, 'close() must wait for the in-flight createPool')
 	} catch (err) {
-		caught = err
+		caught = true
+		caughtErr = err
 	} finally {
 		// Open the barrier on every path: otherwise the launched execStream/close() would
 		// hang forever on an unopened gate.
 		release()
 	}
-	if (caught !== undefined) {
+	if (caught) {
 		// Bounded-wait the launched operations before rethrowing the original error, so
 		// they settle before node:test restores the mocks. A cleanup timeout is secondary.
 		await withTimeout(p, 5000, 'execStream during pool creation').catch(() => {})
 		if (closing !== undefined) await withTimeout(closing, 5000, 'close() during pool creation').catch(() => {})
-		throw caught
+		throw caughtErr
 	}
-	// Wait for the launched operations under a separate bound so a regression that
-	// deadlocks (createPool never issued) fails fast instead of hanging the suite.
-	await withTimeout(p, 5000, 'execStream during pool creation')
-	await withTimeout(closing!, 5000, 'close() during pool creation')
+	// reviewN #94: wait for BOTH launched operations under a single bound. Waiting for p
+	// then closing sequentially would let a rejection/timeout of p abort the test before
+	// close() was awaited, leaving it in flight while node:test restores the mocks.
+	// allSettled waits for both; each outcome is asserted separately below.
+	await withTimeout(Promise.allSettled([p, closing!]), 5000, 'execStream and close() during pool creation')
 
 	assert.equal(createPoolCalls, 1, 'a single pool must be created')
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')

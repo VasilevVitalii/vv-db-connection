@@ -141,7 +141,7 @@ test('pg: a nested block comment hides a :name inside it', () => {
 })
 
 test('pg: a nested comment containing $ is restored verbatim', () => {
-	assert.equal(pgRewrite('SELECT 1 /* $1 $tag$ :x */ , :a'), 'SELECT 1 /* $1 $tag$ :x */ , @a')
+	assert.equal(pgRewrite('SELECT 1 /* outer /* inner */ $1 $tag$ :x */ , :a'), 'SELECT 1 /* outer /* inner */ $1 $tag$ :x */ , @a')
 })
 
 test('pg: a /* inside a string literal is not a comment', () => {
@@ -245,6 +245,17 @@ test('pg: a /* inside a dollar-quote with a combining-mark tag is text, not a co
 // (or the old token) survives the round-trip unchanged.
 test('pg: a literal NUL token in the input is not mistaken for a comment mask', () => {
 	assert.equal(pgRewrite('SELECT 1 /* a */ \u00000\u0000 :x'), 'SELECT 1 /* a */ \u00000\u0000 @x')
+})
+
+test('pg: an exhausted separator set keeps the token boundary flush before a dollar-quote', () => {
+	// Every control character the masker tries as a separator is present, forcing the
+	// private-use fallback: a non-ASCII code point that pg reads as an identifier
+	// continuation. The space the masker appends after the token must still terminate it,
+	// so the $tag$...$tag$ flush after `*/` stays one literal (its :x stays text), the
+	// comment round-trips verbatim, and only :v binds.
+	const controls = '\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000B\u000C\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F'
+	const sql = `SELECT '${controls}' AS ctl, 1 /* a */$tag$ :x $tag$ , :v`
+	assert.equal(pgRewrite(sql), `SELECT '${controls}' AS ctl, 1 /* a */$tag$ :x $tag$ , @v`)
 })
 
 // The q-quote alternative lists the bracket forms first and falls back to the generic

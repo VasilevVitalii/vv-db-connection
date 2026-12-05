@@ -39,6 +39,12 @@ const LIVENESS_TIMEOUT_MS = 5_000
 // liveness on the pool's other, equally idle sockets.
 const ORPHAN_GRACE_MS = 10_000
 
+// The COMMIT outcome codes the facade itself classifies. A finish error landing after
+// onCommitting() stays as-is only when its code is one of these exact strings; any other
+// code - including one that merely starts with 'COMMIT_' but was not emitted by this
+// facade - is an unknown outcome once COMMIT has started and is remapped to COMMIT_ABORTED.
+const KNOWN_COMMIT_CODES: ReadonlySet<string> = new Set(['COMMIT_ABORTED', 'COMMIT_TIMEOUT', 'COMMIT_ROLLED_BACK'])
+
 function humanMs(ms: number): string {
 	const round = (n: number): number => Math.round(n * 100) / 100
 	if (ms < 1000) return `${ms} ms`
@@ -48,19 +54,41 @@ function humanMs(ms: number): string {
 }
 
 // A stream-event consumer is an observer, not control flow: a throw from it must not
-// escape the adapter or the facade. try/catch around the call covers only a synchronous
-// throw - an async handler (or one returning a rejected thenable) would reject unhandled.
-// This helper calls the consumer synchronously and hands its return value straight to
-// Promise.resolve, which assimilates a thenable (or a promise from another JS realm, which
+// escape the adapter or the facade into the driver. "Isolated" does not mean inert though -
+// onThrow itself only carries the error, but execStream's main event path hands it to
+// finishEarly(), which ends the request with a 'query' error finish and tears the connection
+// down. That is limited to a throw on a non-terminal event before COMMIT: on the terminal
+// finish event (already guarded by `settled`) and inside COMMIT (where the adapter's own
+// outcome is the one to report), the error is dropped. try/catch around the call covers only
+// a synchronous throw - an async handler (or one returning a rejected thenable) would reject
+// unhandled. This helper calls the consumer synchronously and hands its return value straight
+// to Promise.resolve, which assimilates a thenable (or a promise from another JS realm, which
 // `instanceof Promise` misses) and, on rejection, routes it to onThrow instead of crashing
-// the process as an unhandled rejection. The value is NOT pre-checked for a callable
-// `.then`: Promise.resolve reads it exactly once, so a thenable with a throwing or stateful
-// `.then` getter cannot be double-read.
+// the process as an unhandled rejection. The value is NOT pre-checked for a callable `.then`:
+// Promise.resolve reads it exactly once, so a thenable with a throwing or stateful `.then`
+// getter cannot be double-read.
 function invokeConsumer(callback: (event: TDbStreamEvent) => void, event: TDbStreamEvent, onThrow: (err: unknown) => void): void {
 	try {
 		void Promise.resolve(callback(event) as unknown).catch(onThrow)
 	} catch (err) {
 		onThrow(err)
+	}
+}
+
+// A throw/rejection from the consumer is the caller's own bug, not a database or connection
+// failure. It ends the call as kind 'query' and must NOT carry a service code that a retry
+// loop or _markUsed keys on (COMMIT_*, CONNECTION_LOST, TIMEOUT, ABORTED, ...): the consumer
+// may have re-thrown an already-classified TDbError it received from an earlier event, and
+// toDbError would otherwise fold that code straight into the finish and change how the
+// connection's health is judged. Build a fresh error that keeps the thrown value's message
+// (and its code, folded into the message for diagnosis) but drops the structured code field.
+function consumerError(err: unknown): TDbError {
+	const base = toDbError(err, 'query')
+	const detail = base.code !== undefined && base.code !== 'UNKNOWN' ? ` (code ${base.code})` : ''
+	return {
+		message: `${base.message}${detail}`,
+		kind: 'query',
+		...(base.stack ? { stack: base.stack } : {}),
 	}
 }
 
@@ -161,7 +189,10 @@ export class DbConnection {
 			}
 			default: {
 				const kind = (connection as { kind: unknown }).kind
-				const kindDesc = typeof kind === 'string' ? kind : Object.prototype.toString.call(kind)
+				// Read the kind without touching any of its properties: Object.prototype.toString
+				// calls Symbol.toStringTag, so an object with a throwing (or hostile) getter would
+				// turn this diagnostic path into its own crash instead of describing the value.
+				const kindDesc = typeof kind === 'string' ? kind : kind === null ? 'null' : typeof kind
 				throw new Error(`unsupported db kind: ${kindDesc}`)
 			}
 		}
@@ -657,11 +688,13 @@ export class DbConnection {
 						// been applied) must not surface as a plain query/timeout/abort a retry
 						// loop would re-run: remap it to the ambiguous commit outcome, symmetric
 						// with the promise-rejection path. Only an explicitly classified COMMIT
-						// outcome stays as-is (COMMIT_ABORTED/COMMIT_TIMEOUT/COMMIT_ROLLED_BACK):
-						// a bare kind 'tx' is not enough, since a non-COMMIT tx error (e.g. a lost
-						// connection the adapter labels "not committed") is still an unknown
-						// outcome once COMMIT has started.
-						if (committing && endError && !endError.code?.startsWith('COMMIT_')) {
+						// outcome stays as-is - an exact match against KNOWN_COMMIT_CODES
+						// (COMMIT_ABORTED/COMMIT_TIMEOUT/COMMIT_ROLLED_BACK). Anything else is an
+						// unknown outcome once COMMIT has started, including a bare kind 'tx' (a
+						// non-COMMIT tx error, e.g. a lost connection the adapter labels "not
+						// committed") and a code that merely *starts with* 'COMMIT_' but is not
+						// one the facade itself emits.
+						if (committing && endError && !KNOWN_COMMIT_CODES.has(endError.code ?? '')) {
 							endError = commitFailedError(endError)
 						}
 						endMark = endError && { kind: endError.kind, code: endError.code }
@@ -690,7 +723,7 @@ export class DbConnection {
 						// with a throwing getter): fall back like the outer catch instead of letting
 						// the error escape into the driver or surface as an unhandled rejection.
 						let e: TDbError
-						try { e = toDbError(err, 'query') } catch { e = { message: 'unknown error', kind: 'query' } }
+						try { e = consumerError(err) } catch { e = { message: 'unknown error', kind: 'query' } }
 						finishEarly(e)
 					})
 				}, abort.signal, onCommitting)

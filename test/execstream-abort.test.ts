@@ -89,6 +89,26 @@ async function flushAsync(): Promise<void> {
 	await new Promise<void>((resolve) => setImmediate(resolve))
 }
 
+// Wait for a barrier (query()/connect() being reached) while observing the launched run.
+// The run's rejection must be subscribed the moment it is launched, not only when the
+// settle wait below runs: a run that rejects before query()/connect() is reached would
+// otherwise surface as an unhandledRejection, and the barrier wait would report a
+// misleading timeout instead of the real error. Racing the barrier against the run's
+// rejection fails this wait with the run's own reason.
+async function awaitReached(barrier: Promise<void>, run: Promise<unknown>, ms: number, what: string): Promise<void> {
+	await within(
+		new Promise<void>((resolve, reject) => {
+			barrier.then(() => resolve(), (err: unknown) => reject(err))
+			run.then(
+				() => {},
+				(err: unknown) => { reject(err) },
+			)
+		}),
+		ms,
+		what,
+	)
+}
+
 test('execStream tears the borrowed connection down hard on abort', async (t) => {
 	let closed = 0
 	let canceled = 0
@@ -110,8 +130,10 @@ test('execStream tears the borrowed connection down hard on abort', async (t) =>
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
 	// The adapter has sent the query and borrowed the connection (_currentRequest is
-	// set); only now fire the abort, so the test fails if query() is ever deferred.
-	await within(queryReachedP, 5_000, 'the query to be reached')
+	// set); only now fire the abort, so the test fails if query() is ever deferred. The
+	// run's rejection is observed from launch (see awaitReached), so an early rejection
+	// surfaces here as its own error, not an unhandledRejection or a barrier timeout.
+	await awaitReached(queryReachedP, run, 5_000, 'the query to be reached')
 	controller.abort()
 	await within(run, 5_000, 'the aborted run to settle')
 
@@ -146,26 +168,42 @@ test('execStream reports a single aborted finish when abort fires before connect
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	// connect() has been entered; abort while it is still pending, so the caller must
-	// let go of the acquire without waiting for it to finish.
-	await within(connectReachedP, 5_000, 'connect() to be reached')
-	controller.abort()
-	await within(run, 5_000, 'the aborted run to settle while connect() is still pending')
+	let bodyFailed = false
+	let bodyErr: unknown = null
+	try {
+		// connect() has been entered; abort while it is still pending, so the caller must
+		// let go of the acquire without waiting for it to finish. The run's rejection is
+		// observed from launch (see awaitReached).
+		await awaitReached(connectReachedP, run, 5_000, 'connect() to be reached')
+		controller.abort()
+		await within(run, 5_000, 'the aborted run to settle while connect() is still pending')
 
-	// The call has settled while connect() was still pending: exactly one aborted finish
-	// must already be published and no request may have been created yet. Asserting this
-	// BEFORE releasing the gate proves the settle did not wait on the late connect.
-	assertAbortedFinish(events)
-	assert.equal(requests, 0, 'no request must be created before the acquire completes')
+		// The call has settled while connect() was still pending: exactly one aborted finish
+		// must already be published and no request may have been created yet. Asserting this
+		// BEFORE releasing the gate proves the settle did not wait on the late connect.
+		assertAbortedFinish(events)
+		assert.equal(requests, 0, 'no request must be created before the acquire completes')
+	} catch (err) {
+		bodyFailed = true
+		bodyErr = err
+	} finally {
+		// Release the gate on every path: if the settle wait or a pre-release assertion
+		// fails, the late connect must not stay blocked while node:test restores the mocks.
+		// A cleanup failure is secondary to the primary error (or becomes the error if the
+		// body passed). Bounded so a late connect that never processes fails fast.
+		releaseConnect()
+		try {
+			await within(flushAsync(), 5_000, 'the late connect to be processed')
+		} catch (err) {
+			if (!bodyFailed) { bodyFailed = true; bodyErr = err }
+		}
+	}
+	if (bodyFailed) throw bodyErr
 
-	// Release the gate only after the call has already settled: a late connect resolution
-	// must not double-settle the stream nor create a request for a call that already ended
-	// as aborted. Wait for the late connect to be fully processed first — the zero
-	// cancel()/close() counters alone would not catch a request that was created but whose
-	// teardown had not run yet.
-	releaseConnect()
-	await flushAsync()
-
+	// The gate was released in the finally above and the late connect was processed under
+	// a bound: a late connect resolution must not double-settle the stream nor create a
+	// request for a call that already ended as aborted. The zero cancel()/close() counters
+	// alone would not catch a request that was created but whose teardown had not run yet.
 	assert.equal(requests, 0, 'a late connect must not create a request for an already-aborted call')
 	assert.equal(canceled, 0, 'no request was ever created, so cancel() must not be called')
 	assert.equal(closed, 0, 'no connection was borrowed to destroy')
@@ -197,7 +235,7 @@ async function runHardCloseAbort(t: TestContext, terminal: 'error' | 'done'): Pr
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1', [], (e) => { events.push(e) }, controller.signal)
 
-	await within(queryReachedP, 5_000, 'the query to be reached')
+	await awaitReached(queryReachedP, run, 5_000, 'the query to be reached')
 	controller.abort()
 	await within(run, 5_000, 'the aborted run to settle')
 

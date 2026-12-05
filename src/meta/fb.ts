@@ -625,7 +625,10 @@ export const fbCatalog: CatalogAdapter = {
 				// Направление задаётся для всего индекса — читаем один раз при создании записи.
 				descending.set(name, N(r, 'index_type') === 1)
 			}
-			idx.columns.push({ name: FSN(r, 'column_name'), descending: descending.get(name) ?? false })
+			const col = FSN(r, 'column_name')
+			// Вычисляемый индекс (по выражению) даёт сегмент с NULL-именем поля; контракт
+			// IndexColumn не имеет поля для выражения — не выдаём NULL за имя колонки.
+			if (col !== null) idx.columns.push({ name: col, descending: descending.get(name) ?? false })
 		}
 		return { ok: true, result: [...map.values()] }
 	},

@@ -99,7 +99,21 @@ test('version/ping/execTxDynamic end as aborted when the signal aborts during th
 		}
 		const ac = new AbortController()
 		const p = call(db, ac.signal)
-		await withWatchdog(loadStarted, 2_000, 'the adapter load never started')
+		// Attach the rejection handler immediately: an early rejection (before _adapter()
+		// runs) must be observed here, or it surfaces as an unhandledRejection while the
+		// test waits on loadStarted. Raced into the barrier wait, an early settle fails the
+		// test with the call's own outcome instead of a loadStarted timeout.
+		void p.catch(() => {})
+		await withWatchdog(
+			Promise.race([
+				loadStarted.then(() => true),
+				p.then(() => false),
+			]).then((loaded) => {
+				if (!loaded) throw new Error('the call settled before the adapter load started')
+			}),
+			2_000,
+			'the adapter load never started',
+		)
 		ac.abort()
 		const r = await withWatchdog(p, 2_000, 'the aborted call did not settle in time')
 		assert.equal(r.ok, false)
@@ -186,6 +200,45 @@ test('mssql: a rejected streaming query promise still ends the call with one fin
 	assert.equal(events.length, 1, 'a late done after the stream settled must not emit a second finish')
 })
 
+// The reverse order of the test above: the stream settles via 'done' first, and only then
+// does the still-pending query() promise reject. The settle() guard must swallow that late
+// rejection without re-running the tail - no second close, no second finish.
+test('mssql: a late query() rejection after done does not close again or emit a second finish', async () => {
+	let rejectQuery!: (err: unknown) => void
+	let queryEntered!: () => void
+	const queryEnteredP = new Promise<void>((resolve) => { queryEntered = resolve })
+	const queryPromise = new Promise<never>((_, reject) => { rejectQuery = reject })
+	class ControlledRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		query(): Promise<never> { queryEntered(); return queryPromise }
+	}
+	const req = new ControlledRequest()
+	let closes = 0
+	;(req as unknown as { _currentRequest: { connection: { close(): void } } })._currentRequest = {
+		connection: { close: () => { closes += 1 } },
+	}
+	const adapter = new MssqlAdapter(mssqlConn())
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
+	const events: TDbStreamEvent[] = []
+	const run = adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e))
+	// The stream must finish via 'done' while the query() promise is still pending.
+	await withWatchdog(queryEnteredP, 2_000, 'the request.query() call was never entered')
+	req.emit('done')
+	await withWatchdog(run, 2_000, 'the mssql stream did not settle on done')
+	assert.equal(events.length, 1)
+	assert.equal((events[0] as { kind: string }).kind, 'finish')
+	assert.equal((events[0] as { kind: 'finish'; error?: TDbError }).error, undefined, 'a clean done settles the stream without an error')
+	assert.equal(closes, 0, 'a clean done settles the stream without closing the connection')
+
+	// Now reject the still-pending query() promise: the settle() guard must swallow the
+	// late rejection without re-running the tail.
+	rejectQuery(new Error('late boom'))
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(closes, 0, 'a late query() rejection after done must not close the connection')
+	assert.equal(events.length, 1, 'a late query() rejection after done must not emit a second finish')
+})
+
 // --- 9. ora: comments after an opening paren; rows on res.resultSet -----------------------
 
 test('ora: isRowQuery skips comments after an opening paren', () => {
@@ -200,6 +253,8 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	let commits = 0
 	let rowsRead = 0
 	let eof = false
+	let eofAtClose = false
+	let rowsReadAtClose = 0
 	let commitAfterRead = false
 	let executeOpts: { autoCommit?: boolean } | undefined
 	// The adapter must await the cursor close before it commits and hands the connection
@@ -233,7 +288,17 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 							return page
 						}
 					})(),
-					close: async () => { closed += 1; closeEntered(); await cursorGate },
+					close: async () => {
+						closed += 1
+						// Record the read state at the moment close() is entered: the adapter
+						// must have reached EOF before it starts closing the cursor, or a
+						// "close early, read after" regression would pass the assertions below
+						// unnoticed.
+						eofAtClose = eof
+						rowsReadAtClose = rowsRead
+						closeEntered()
+						await cursorGate
+					},
 				},
 				rowsAffected: undefined,
 				implicitResults: undefined,
@@ -260,6 +325,8 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	try {
 		await withWatchdog(closeEnteredP, 2_000, 'the cursor close was never reached')
 		assert.equal(closed, 1, 'the cursor close must be entered exactly once')
+		assert.equal(eofAtClose, true, 'the cursor must be closed only after the read reached EOF')
+		assert.equal(rowsReadAtClose, 3, 'the cursor must be closed only after all three rows were read')
 		assert.equal(finished, false, 'the stream must not settle before the awaited cursor close completes')
 		assert.equal(commits, 0, 'COMMIT must not run before the awaited cursor close completes')
 		assert.equal(connClosed, 0, 'the connection must not return to the pool before the awaited cursor close completes')

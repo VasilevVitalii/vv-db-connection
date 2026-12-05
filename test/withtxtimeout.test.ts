@@ -9,8 +9,8 @@ import { withTxTimeout } from '../src/db/helpers'
 
 // Flush the microtask queue repeatedly so a timer that fired during tick() has its whole
 // .then chain settled before we assert on `settled` - a single Promise.resolve() drains only
-// one round and can hide a premature firing. process.nextTick is not mocked, so it still
-// works under t.mock.timers.enable({ apis: ['setTimeout'] }).
+// one round and can hide a premature firing. process.nextTick is not mocked by the managed
+// timer mocks below, so it still works while setTimeout/clearTimeout are replaced.
 const flushMicrotasks = async (): Promise<void> => {
 	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => process.nextTick(resolve))
 }
@@ -20,8 +20,12 @@ const flushMicrotasks = async (): Promise<void> => {
 // (a stray timer would never fire it and would outlive the call). Only once that holds is
 // the body released and its returned result checked - a body that finishes at once would
 // prove nothing about the timer, since a deadline fired before the body settled would not
-// be observable.
+// be observable. The barrier is opened in a finally so a failing timer-count assertion cannot
+// leave the body blocked while its mock is restored underneath it, and the released body is
+// awaited with a bounded timer so a regression that leaves it unsettled fails instead of
+// hanging the run.
 async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | undefined, result: number): Promise<void> {
+	const realSetTimeout = globalThis.setTimeout.bind(globalThis)
 	const setTimeoutMock = t.mock.method(globalThis, 'setTimeout', () => ({} as unknown as ReturnType<typeof setTimeout>))
 	try {
 		let releaseBody!: () => void
@@ -32,12 +36,23 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 			bodyRan = true
 			return { ok: true as const, result }
 		})
-		await flushMicrotasks() // run the body up to the barrier
-		assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer')
-		releaseBody()
-		const r = await rPromise
+		try {
+			await flushMicrotasks() // run the body up to the barrier
+			assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer while the body is blocked')
+		} finally {
+			// Release the body on every path: a failing timer-count assertion above must not
+			// leave the body blocked while its mock is restored underneath it.
+			releaseBody()
+		}
+		const r = await Promise.race([
+			rPromise,
+			new Promise<never>((_, reject) => realSetTimeout(() => reject(new Error('withTxTimeout did not settle after the body was released')), 5_000)),
+		])
 		assert.deepEqual(r, { ok: true, result })
 		assert.equal(bodyRan, true, 'the body must run and deliver its result')
+		// Re-check after the call settled: a timer armed only after the body left the barrier
+		// would be invisible to the pre-release check above.
+		assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer after the call settles')
 	} finally {
 		setTimeoutMock.mock.restore()
 	}
@@ -69,6 +84,15 @@ test('withTxTimeout rejects NaN and Infinity deadlines', () => {
 	)
 })
 
+// A positive fractional value is finite and non-negative, so only the integer check can
+// reject it - proving the integer test is distinct from the finite/non-negative test.
+test('withTxTimeout rejects a positive fractional deadline as a TypeError', () => {
+	assert.throws(
+		() => withTxTimeout(0.5, async () => ({ ok: true as const, result: 1 })),
+		(err: unknown) => err instanceof TypeError && /non-negative integer number/.test((err as Error).message),
+	)
+})
+
 test('a rejected body is reported as a tx error, not as TIMEOUT or a retryable query', async () => {
 	const r = await withTxTimeout(5000, async () => {
 		throw new Error('boom')
@@ -83,10 +107,13 @@ test('a rejected body is reported as a tx error, not as TIMEOUT or a retryable q
 // review2 §3 (group B): execTxDynamic gained an external AbortSignal. The body's signal
 // must also fire when the caller aborts it, and the call must end as 'aborted' - not as
 // 'timeout' (that kind is reserved for the deadline) and not as the body's own result.
-test('an external signal aborts the transaction with kind aborted', async () => {
+test('an external signal aborts the transaction with kind aborted', { timeout: 5_000 }, async () => {
 	const controller = new AbortController()
-	const rPromise = withTxTimeout(undefined, async (signal) => {
-		await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+	let bodyRan = false
+	const rPromise = withTxTimeout(undefined, async () => {
+		// A non-blocking body: if a regression ran it after the abort, an await on an event
+		// that already fired would hang the test instead of failing it.
+		bodyRan = true
 		return { ok: true as const, result: 1 }
 	}, controller.signal)
 	controller.abort(new Error('cancelled by caller'))
@@ -96,6 +123,7 @@ test('an external signal aborts the transaction with kind aborted', async () => 
 		assert.equal(r.error.kind, 'aborted')
 		assert.equal(r.error.message, 'cancelled by caller')
 	}
+	assert.equal(bodyRan, false, 'the body must not run for a call aborted before it started')
 })
 
 // scan-0004 #13: the abort tests above fire the external signal synchronously, before the
@@ -156,7 +184,35 @@ test('withTxTimeout without a deadline reports a throwing body as tx', async () 
 // separate "hard" timer reporting an ambiguous outcome (kind 'tx', code 'COMMIT_TIMEOUT')
 // - the server may already have committed, so a retry must be idempotent.
 test('withTxTimeout: a hanging commit is bounded by the hard timer', { timeout: 5_000 }, async (t) => {
-	t.mock.timers.enable({ apis: ['setTimeout'] })
+	// Managed mocks with a virtual clock instead of t.mock.timers.enable({ apis: [...] }):
+	// the object form is unsupported on Node 18.19 and 20.4-20.10, where enable() expects an
+	// array, so the test would crash before withTxTimeout even runs. Each timer is recorded
+	// with its due instant; tick() fires them in schedule order, re-scanning after every fire
+	// so a timer that re-arms another (armCommitDeadline does) is picked up correctly.
+	let now = 0
+	const pending = new Map<object, { fn: () => void; due: number }>()
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay = 0) => {
+		const handle = {}
+		pending.set(handle, { fn, due: now + delay })
+		return handle as unknown as ReturnType<typeof setTimeout>
+	})
+	const clearT = t.mock.method(globalThis, 'clearTimeout', (handle: unknown) => {
+		if (typeof handle === 'object' && handle !== null) pending.delete(handle as object)
+	})
+	const tick = (ms: number): void => {
+		const target = now + ms
+		for (;;) {
+			let soonest: { handle: object; fn: () => void; due: number } | undefined
+			for (const [handle, entry] of pending) {
+				if (entry.due <= target && (soonest === undefined || entry.due < soonest.due)) soonest = { handle, fn: entry.fn, due: entry.due }
+			}
+			if (soonest === undefined) break
+			pending.delete(soonest.handle)
+			now = soonest.due
+			soonest.fn()
+		}
+		now = target
+	}
 	try {
 		let settled = false
 		let armSig!: () => void
@@ -174,14 +230,14 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', { timeout: 
 
 		// The body is invoked from a microtask; flush it so its 10ms delay is registered.
 		await Promise.resolve()
-		await t.mock.timers.tick(10) // budget spent, armCommitDeadline now runs
+		tick(10) // budget spent, armCommitDeadline now runs
 		// tick() returns void: it queues the body continuation as microtasks but does not
 		// guarantee armCommitDeadline() has armed the hard timer before we advance the clock.
 		await armP // hard timer armed at t=10, scheduled to fire at t=40
-		await t.mock.timers.tick(29) // t=39: a fresh full interval must not have fired
-		await flushMicrotasks() // let the promise chain settle without advancing mock time
+		tick(29) // t=39: a fresh full interval must not have fired
+		await flushMicrotasks() // let the promise chain settle without advancing virtual time
 		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
-		await t.mock.timers.tick(1) // t=40: exactly timeoutMs after arming
+		tick(1) // t=40: exactly timeoutMs after arming
 		await flushMicrotasks() // the deadline settlement must already be visible after a flush
 		assert.equal(settled, true, 'the call must settle at the hard deadline')
 		const r = await rPromise
@@ -191,7 +247,8 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', { timeout: 
 			assert.equal(r.error.code, 'COMMIT_TIMEOUT')
 		}
 	} finally {
-		t.mock.timers.reset()
+		clearT.mock.restore()
+		setT.mock.restore()
 	}
 })
 
@@ -263,11 +320,15 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 
 		// Now release the body and wait for its late armCommitDeadline() to finish: it must
 		// not throw and must not arm a fresh timer (cleanup() has already run, so a new
-		// timer would outlive the call and keep the event loop alive).
+		// timer would outlive the call and keep the event loop alive). The set-size check
+		// alone would pass if armCommitDeadline armed a timer and immediately cleared it, so
+		// also pin the setTimeout call count across the late call.
+		const callsBeforeLateArm = setT.mock.callCount()
 		releaseBody()
 		await armDoneP
 		assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
 		assert.equal(active.size, 0, 'a late armCommitDeadline must not arm a new timer')
+		assert.equal(setT.mock.callCount(), callsBeforeLateArm, 'a late armCommitDeadline must not call setTimeout')
 	} finally {
 		clearT.mock.restore()
 		setT.mock.restore()
@@ -277,10 +338,13 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 // review9 §3: an external abort whose reason is not an Error (a plain string, an object)
 // used to build a synthetic TDbError with no code/stack, so isDbError() would re-label it
 // 'user'. The synthetic abort now carries code 'ABORTED' so it stays structured.
-test('an abort with a non-Error reason still carries an error code', async () => {
+test('an abort with a non-Error reason still carries an error code', { timeout: 5_000 }, async () => {
 	const controller = new AbortController()
-	const rPromise = withTxTimeout(undefined, async (signal) => {
-		await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+	let bodyRan = false
+	const rPromise = withTxTimeout(undefined, async () => {
+		// Non-blocking (see the sibling test): a body that awaited the abort event could
+		// hang the test if a regression ran it after cancellation.
+		bodyRan = true
 		return { ok: true as const, result: 1 }
 	}, controller.signal)
 	controller.abort('plain-string reason')
@@ -290,6 +354,7 @@ test('an abort with a non-Error reason still carries an error code', async () =>
 		assert.equal(r.error.kind, 'aborted')
 		assert.equal(r.error.code, 'ABORTED')
 	}
+	assert.equal(bodyRan, false, 'the body must not run for a call aborted before it started')
 })
 
 // A NON-async body that throws synchronously used to escape withTxTimeout: the throw

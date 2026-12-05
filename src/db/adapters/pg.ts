@@ -21,12 +21,21 @@ const PG_TYPE_NAME: Record<number, string> = {
 	3615: 'tsquery', 3642: 'gtsvector', 3734: 'regconfig', 3769: 'regdictionary', 3802: 'jsonb',
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
 	3926: 'int8range', 4089: 'regnamespace', 4096: 'regrole',
-	// built-in array types (fixed OIDs)
-	199: 'json[]', 651: 'cidr[]', 775: 'macaddr8[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
-	1005: 'int2[]', 1007: 'int4[]', 1009: 'text[]', 1014: 'bpchar[]', 1015: 'varchar[]',
-	1016: 'int8[]', 1021: 'float4[]', 1022: 'float8[]', 1040: 'macaddr[]', 1041: 'inet[]',
+	// built-in array types (fixed OIDs). Complete for every built-in array so `kind` never
+	// falls back to a numeric string for a supported version (e.g. oid[] 1028, xml[] 143,
+	// int4range[] 3905).
+	143: 'xml[]', 195: 'pg_node_tree[]', 199: 'json[]', 629: 'line[]', 651: 'cidr[]', 719: 'circle[]',
+	775: 'macaddr8[]', 791: 'money[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
+	1005: 'int2[]', 1006: 'int2vector[]', 1007: 'int4[]', 1008: 'regproc[]', 1009: 'text[]',
+	1010: 'tid[]', 1011: 'xid[]', 1012: 'cid[]', 1013: 'oidvector[]', 1014: 'bpchar[]', 1015: 'varchar[]',
+	1016: 'int8[]', 1017: 'point[]', 1018: 'lseg[]', 1019: 'path[]', 1020: 'box[]', 1021: 'float4[]',
+	1022: 'float8[]', 1027: 'polygon[]', 1028: 'oid[]', 1040: 'macaddr[]', 1041: 'inet[]',
 	1115: 'timestamp[]', 1182: 'date[]', 1183: 'time[]', 1185: 'timestamptz[]', 1187: 'interval[]',
-	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]', 4090: 'regnamespace[]', 4097: 'regrole[]',
+	1231: 'numeric[]', 1270: 'timetz[]', 1561: 'bit[]', 1563: 'varbit[]', 2201: 'refcursor[]',
+	2207: 'regprocedure[]', 2208: 'regoper[]', 2209: 'regoperator[]', 2210: 'regclass[]', 2211: 'regtype[]',
+	2951: 'uuid[]', 3221: 'pg_lsn[]', 3643: 'tsvector[]', 3644: 'gtsvector[]', 3645: 'tsquery[]',
+	3735: 'regconfig[]', 3770: 'regdictionary[]', 3807: 'jsonb[]', 3905: 'int4range[]', 3907: 'numrange[]',
+	3909: 'tsrange[]', 3911: 'tstzrange[]', 3913: 'daterange[]', 3927: 'int8range[]', 4090: 'regnamespace[]', 4097: 'regrole[]',
 }
 
 // RowDescription carries the type OID plus a dataTypeModifier (the catalog's atttypmod)
@@ -112,7 +121,12 @@ function isSingleStatement(sql: string): boolean {
 // keyword of each top-level statement, in code only - strings, quoted identifiers,
 // dollar-quotes and comments are atoms, so a keyword inside them is never a hit. Returns
 // the offending keyword (upper-cased) or undefined when every statement is safe.
-const TX_CONTROL_KEYWORD = /^(?:COMMIT|ROLLBACK|END|ABORT|BEGIN|START\s+TRANSACTION|PREPARE\s+TRANSACTION)\b/i
+// A pg unquoted identifier continues through $ and any non-ASCII code point (the server's
+// ident_cont class includes them), so JS \b - an ASCII word boundary - is the wrong test
+// here: it reads `COMMIT$foo` / `COMMIT🙂` as the keyword COMMIT plus a boundary. Match the
+// WHOLE leading token instead: the negative lookahead rejects a keyword that is only the
+// prefix of a longer identifier (START/PREPARE must still be followed by TRANSACTION).
+const TX_CONTROL_KEYWORD = /^(?:COMMIT|ROLLBACK|END|ABORT|BEGIN|START\s+TRANSACTION|PREPARE\s+TRANSACTION)(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu
 function txControlStatement(sql: string): string | undefined {
 	const boundary = toBoundaryText(sql)
 	for (const rawStmt of boundary.split(';')) {
@@ -123,8 +137,9 @@ function txControlStatement(sql: string): string | undefined {
 		// not a control statement; only a bare ROLLBACK (full rollback) is. Comments were
 		// flattened to spaces in toBoundaryText, so `ROLLBACK /* c */ TO SAVEPOINT s` (even
 		// with the comment flush against both keywords) still matches the whitespace
-		// separator and is not mistaken for a full rollback.
-		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(stmt)) continue
+		// separator and is not mistaken for a full rollback. TO is matched as a whole token
+		// for the same identifier-boundary reason as TX_CONTROL_KEYWORD.
+		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) continue
 		return m2[0].toUpperCase()
 	}
 	return undefined
@@ -225,6 +240,11 @@ export class PgAdapter implements IDbAdapterInternal {
 	pingQuery(): string { return 'SELECT 1 AS p' }
 
 	private _pool?: Pool
+	// connect() calls still waiting for a pool slot, each tagged with the pool instance it
+	// waits on. pg-pool's end() tears down idle and checked-out clients but leaves queued
+	// borrowers hanging forever, so close() must reject the waiters bound to the pool it is
+	// ending - otherwise an exec()/execStream() that is queued when close() runs never settles.
+	private _pendingConnects = new Set<{ pool: Pool; reject: (err: Error) => void }>()
 	private pool(): Pool {
 		if (!this._pool) {
 			this._pool = new Pool(this._clientConfig())
@@ -235,22 +255,49 @@ export class PgAdapter implements IDbAdapterInternal {
 		return this._pool
 	}
 
+	// Connects through the current pool, registering the waiter so a close() that lands while
+	// this connect() is still queued rejects it instead of leaving it pending forever.
+	private connect(): Promise<PoolClient> {
+		const pool = this.pool()
+		return new Promise<PoolClient>((resolve, reject) => {
+			const waiter = { pool, reject }
+			this._pendingConnects.add(waiter)
+			pool.connect().then(
+				(c) => { this._pendingConnects.delete(waiter); resolve(c) },
+				(err) => { this._pendingConnects.delete(waiter); reject(err) },
+			)
+		})
+	}
+
 	private _closePromise?: Promise<void>
 	async close(): Promise<void> {
-		// One shared close promise: concurrent close() calls must not both end() the same
-		// pool (a second end() rejects) or clear _pool mid-flight and then have the first
-		// call wipe a pool that was created in between. Clear the reference only for the
-		// pool instance this close is actually ending.
-		if (!this._pool) return
+		// A close() that overlaps a previous close() waits for it first, then re-checks: a
+		// pool created in between (a connect() during the previous close built a fresh one)
+		// must be closed too, not left behind.
+		while (this._closePromise) await this._closePromise
 		const pool = this._pool
-		if (!this._closePromise) {
-			this._closePromise = (async () => {
-				try { await pool.end() } catch {}
-				if (this._pool === pool) this._pool = undefined
-				this._closePromise = undefined
-			})()
+		if (!pool) return
+		// Detach the closing pool BEFORE the first await: a concurrent connect() must get a
+		// fresh pool (created on demand by pool()), never the one being torn down - otherwise
+		// it queues behind a pool whose end() never drains the wait queue.
+		this._pool = undefined
+		const run = (async () => {
+			// Reject every waiter bound to this pool instance, then end it. end() itself does
+			// not finish queued borrowers, so without this they would hang forever.
+			for (const w of [...this._pendingConnects]) {
+				if (w.pool === pool) {
+					this._pendingConnects.delete(w)
+					w.reject(new Error('pg: the connection pool was closed'))
+				}
+			}
+			try { await pool.end() } catch {}
+		})()
+		this._closePromise = run
+		try {
+			await run
+		} finally {
+			this._closePromise = undefined
 		}
-		await this._closePromise
 	}
 
 	private _sslConfig() {
@@ -323,7 +370,7 @@ export class PgAdapter implements IDbAdapterInternal {
 		// Race the slot wait against the signal so an abort during connect() ends the call at
 		// once instead of waiting out the queue. The connect() promise keeps running; if it
 		// later resolves, that client is returned to the pool (it is healthy - no query ran).
-		const connectP = this.pool().connect()
+		const connectP = this.connect()
 		try {
 			client = signal ? await awaitWithSignal(connectP, signal) : await connectP
 		} catch (err) {
@@ -522,6 +569,10 @@ export class PgAdapter implements IDbAdapterInternal {
 			// client healthy and is released back normally. A dropped client keeps a no-op
 			// 'error' listener (dropClient): the torn-down socket emits 'error' later, and
 			// an 'error' on a released, listener-less client would throw.
+			// Session state a statement set on the connection (search_path after SET SESSION,
+			// timezone, ...) is NOT reset before the client returns to the pool: the next
+			// borrower inherits it. Accepted contract limitation - a per-release session reset
+			// would cost a round-trip per query and still miss state set outside the adapter.
 			if (releaseGracefully) client.release(false)
 			else dropClient(client)
 		}
@@ -536,7 +587,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			// at once instead of waiting out the queue. The connect() promise keeps running; if
 			// it later resolves, that client is returned to the pool (it is healthy - no query
 			// ran on it).
-			const connectP = this.pool().connect()
+			const connectP = this.connect()
 			try {
 				client = await awaitWithSignal(connectP, signal)
 			} catch (err) {
@@ -734,6 +785,11 @@ export class PgAdapter implements IDbAdapterInternal {
 					return p
 				}
 				let result!: T
+				// A connection lost between BEGIN and here (the await gap) must not run the
+				// callback at all: its side effects (exec, a decision that reaches COMMIT) would
+				// run against a connection that is already dead. Checked synchronously before cb()
+				// is invoked - the race below only covers a loss that lands while cb is running.
+				if (connLost) return { ok: false, error: connLost }
 				try {
 					// Race the callback against connection loss: when the connection dies while the
 					// callback is still running, return the connection error immediately instead of
@@ -793,6 +849,11 @@ export class PgAdapter implements IDbAdapterInternal {
 				// agree instead of one of them downgrading to a plain abort.
 				let commitSent = false
 				try {
+					// A connection lost after the callback returned must not reach COMMIT: the
+					// socket died before COMMIT was sent, so the transaction is definitively NOT
+					// committed - report the loss, not a COMMIT that would have to fail (or be
+					// mislabelled as the ambiguous COMMIT_ABORTED).
+					if (connLost) return { ok: false, error: connLost }
 					// The deadline may already have fired while cb was still running: if
 					// the signal is aborted, do NOT commit - the caller already holds
 					// 'timeout'/'aborted' and a commit now would double-apply on retry.
@@ -870,6 +931,9 @@ export class PgAdapter implements IDbAdapterInternal {
 				// and a released client has no pool listener - the stub from dropClient keeps
 				// that late event from throwing. Skip when teardown already dropped it (the
 				// abort path releases the slot itself, so this must not double-release).
+				// Session state set by the transaction (SET SESSION, search_path, ...) is NOT
+				// reset before the client returns to the pool - the next borrower inherits it
+				// (the same accepted contract limitation as execStream).
 				if (!released) {
 					if (broken) dropClient(client)
 					else client.release(false)

@@ -107,7 +107,7 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 		// the adapter always executes with resultSet:true, so skip that shape defensively.
 		if (item === undefined || Array.isArray(item)) continue
 		try {
-			out.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await item.getRows() })
+			out.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(await item.getRows()) })
 			await item.close()
 		} catch (err) {
 			// getRows() threw mid-way: close this and every ResultSet still open behind it,
@@ -123,26 +123,54 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 	return out
 }
 
+// A CLOB/BLOB/NCLOB value (an OUT/INOUT bind or a result column) returns as a driver Lob
+// object that lives only as long as the connection: its data is fetched lazily over the same
+// session, so it cannot be read once the connection is released (stream path) or handed back
+// after COMMIT (transaction path). Materialize every Lob into a plain string (CLOB/NCLOB) or
+// Buffer (BLOB) BEFORE the value is surfaced, so it stays usable after the connection is gone.
+// Non-Lob values pass through untouched. The oracledb types declare Lob as an interface (not a
+// runtime value), so it cannot be used with instanceof here; a Lob is the only value that
+// carries a getData() reader - the same discriminator the driver itself keys on when
+// materializing an OUT-LOB bound with a maxSize (see its outConverter).
+async function materializeLob(value: unknown): Promise<unknown> {
+	const lob = value as { getData?: unknown } | null
+	return value !== null && typeof value === 'object' && typeof lob?.getData === 'function'
+		? await (lob.getData as () => Promise<string | Buffer>)()
+		: value
+}
+
+// Materializes every Lob column in a result row into a string/Buffer. With OUT_FORMAT_OBJECT
+// the driver returns CLOB/BLOB/NCLOB columns as Lob objects whose data is fetched lazily over
+// the connection, so a row handed to the caller after the connection is released (stream path)
+// or after COMMIT (transaction path) would be unreadable. Keys are rebuilt via
+// Object.fromEntries so a column literally named '__proto__' stays an own property instead of
+// mutating Object.prototype.
+async function materializeRow(row: Record<string, unknown>): Promise<Record<string, unknown>> {
+	return Object.fromEntries(
+		await Promise.all(Object.keys(row).map(async (key) => [key, await materializeLob(row[key])] as const)),
+	)
+}
+
+// Materializes every Lob in each row of a buffered result (a ResultSet read whole, or
+// res.rows), preserving row order.
+async function materializeRows(rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+	return Promise.all(rows.map((row) => materializeRow(row)))
+}
+
 // An OUT/INOUT CLOB/BLOB/NCLOB bind returns a driver Lob object that lives only as long as
 // the connection: its data is fetched lazily over the same session, so it cannot be read once
 // the connection is released (stream path) or handed back after COMMIT (transaction path).
 // Materialize every Lob in the out-binds into a plain string (CLOB/NCLOB) or Buffer (BLOB)
 // BEFORE the result is surfaced and before COMMIT, so the value stays usable after the
-// connection is gone. Non-Lob values pass through untouched. The oracledb types declare Lob
-// as an interface (not a runtime value), so it cannot be used with instanceof here; a Lob is
-// the only out-bind value that carries a getData() reader - the same discriminator the driver
-// itself keys on when materializing an OUT-LOB bound with a maxSize (see its outConverter).
+// connection is gone. Non-Lob values pass through untouched (see materializeLob).
 async function materializeLobs(outBinds: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
 	if (outBinds === undefined) return undefined
-	const out: Record<string, unknown> = {}
-	for (const key of Object.keys(outBinds)) {
-		const value = outBinds[key]
-		const lob = value as { getData?: unknown } | null
-		out[key] = value !== null && typeof value === 'object' && typeof lob?.getData === 'function'
-			? await (lob.getData as () => Promise<string | Buffer>)()
-			: value
-	}
-	return out
+	// Object.fromEntries builds a fresh object from own key/value pairs, so a bind named
+	// '__proto__' stays an own property instead of mutating Object.prototype (the old
+	// `out[key] = value` assignment was a silent prototype write for that name).
+	return Object.fromEntries(
+		await Promise.all(Object.keys(outBinds).map(async (key) => [key, await materializeLob(outBinds[key])] as const)),
+	)
 }
 
 // Reads one ResultSet in bounded chunks (ORA_READ_CHUNK rows per getRows) and emits each
@@ -170,7 +198,11 @@ async function streamResultSet(
 		}
 		if (rows.length === 0) return
 		for (const row of rows) {
-			if (!emitRow(row)) return
+			// Materialize any LOB column before the row leaves this connection: a CLOB/BLOB
+			// column arrives as a driver Lob whose data is fetched lazily over the session, so
+			// it must be read into a string/Buffer while the connection is still held (see
+			// materializeRow).
+			if (!emitRow(await materializeRow(row))) return
 		}
 	}
 }
@@ -515,9 +547,28 @@ export function txTerminatingKeyword(sql: string): string | undefined {
 		if (second === 'SESSION' || second === 'SYSTEM') return undefined
 		return 'ALTER'
 	}
+	// ASSOCIATE STATISTICS / DISASSOCIATE STATISTICS are two-word DDL that implicitly
+	// commit; the leading keyword alone is not in the single-keyword DDL set, so match the
+	// pair explicitly (the second keyword must be STATISTICS for it to be that DDL, not an
+	// unrelated ASSOCIATE/DISASSOCIATE statement).
+	if (firstUpper === 'ASSOCIATE' || firstUpper === 'DISASSOCIATE') {
+		if (nextWord().toUpperCase() === 'STATISTICS') return `${firstUpper} STATISTICS`
+		return undefined
+	}
 	const ddl = new Set(['CREATE', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'COMMENT', 'ANALYZE', 'AUDIT', 'NOAUDIT', 'FLASHBACK', 'PURGE'])
 	if (ddl.has(firstUpper)) return firstUpper
 	return undefined
+}
+
+// Easy Connect syntax is host:port/service, so an unbracketed IPv6 literal makes the
+// host:port split ambiguous (`2001:db8::1:1521`). An IPv6 literal (contains ':') must be
+// wrapped in brackets; a host already bracketed keeps its own pair instead of gaining a
+// second one. Hostnames and IPv4 literals (no ':') are left verbatim.
+function easyConnectHost(host: string): string {
+	if (host.includes(':')) {
+		return host.startsWith('[') && host.endsWith(']') ? host : `[${host}]`
+	}
+	return host
 }
 
 export class OraAdapter implements IDbAdapterInternal {
@@ -548,7 +599,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			SYSRAC:    oracledb.SYSRAC,
 		}
 		return {
-			connectString: `${this.p.host}:${this.p.port ?? 1521}/${this.p.service}`,
+			connectString: `${easyConnectHost(this.p.host)}:${this.p.port ?? 1521}/${this.p.service}`,
 			user:      this.p.user,
 			password:  this.p.password,
 			...(this.p.privilege && { privilege: privilegeMap[this.p.privilege] }),
@@ -916,16 +967,30 @@ export class OraAdapter implements IDbAdapterInternal {
 					if (done) return
 					callback({ kind: 'schema', schema: toSchema(meta) })
 				})
+				// Rows are materialized through a promise chain rather than a bare async 'data'
+				// handler: a Lob column's getData() is its own round-trip on the connection, so an
+				// async handler would let a later chunk overtake a slow Lob read and reorder rows.
+				// The chain emits each row only after the previous one settled, preserving order;
+				// a real Readable delivers one 'data' event per tick, so the chain keeps up.
+				let rowChain: Promise<void> = Promise.resolve()
 				stream.on('data', (row: object) => {
 					if (done) return
-					callback({ kind: 'row', row: row as Record<string, unknown> })
+					rowChain = rowChain.then(async () => {
+						if (done) return
+						try {
+							callback({ kind: 'row', row: await materializeRow(row as Record<string, unknown>) })
+						} catch (err) {
+							finish(toDbError(err, 'query'))
+						}
+					})
 				})
 				stream.on('error', (err: Error) => finish(toDbError(err, 'query')))
 				// node-oracledb's QueryStream does not auto-close after 'end': the server-side
 				// cursor stays open until destroy() is called, which is what finally releases it
 				// and emits 'close'. destroy() on 'end' therefore makes the successful finish land
-				// on 'close' below, as the release logic expects.
-				stream.on('end', () => stream!.destroy())
+				// on 'close' below, as the release logic expects. destroy() must not race the last
+				// row's Lob materialization, so wait for the row chain first.
+				stream.on('end', async () => { await rowChain; stream!.destroy() })
 				// node-oracledb requires waiting for the stream's 'close' (after 'end') before
 				// closing the connection, otherwise close() races the in-flight statement and
 				// throws NJS-032. finish() resolves the interrupt awaited in finally, so doing
@@ -1020,7 +1085,12 @@ export class OraAdapter implements IDbAdapterInternal {
 			// cannot hang execStream()'s release.
 			try {
 				if (await boundedWait(conn.close())) return
-			} catch { /* close() rejected - drop below */ }
+				// boundedWait returned false: close() timed out and is STILL in flight. One close
+				// operation per connection - issuing close({drop:true}) here would race that pending
+				// close on the same connection. The pending close settles on its own; nothing more is
+				// safe to do.
+				return
+			} catch { /* close() rejected (confirmed refusal) - drop below */ }
 			try { await boundedWait(conn.close({ drop: true })) } catch {}
 		}
 	}
@@ -1099,6 +1169,14 @@ export class OraAdapter implements IDbAdapterInternal {
 			const release = (): Promise<void> => {
 				if (releasePromise === undefined) {
 					releasePromise = (async () => {
+						// A session already marked dropped needs no interrupt wait: abandonBusyExec
+						// (or a lost-connection COMMIT) already bounded the interrupt/exec waits and
+						// set dropped before calling release(); drop directly so release() does not
+						// re-wait for the same break() a second time.
+						if (dropped) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							return
+						}
 						// Wait for break() to land first: close() must not race an interrupted
 						// statement (the driver would answer NJS-032 and drop the slot).
 						let interruptTimedOut = false
@@ -1134,7 +1212,11 @@ export class OraAdapter implements IDbAdapterInternal {
 						}
 						try {
 							if (await boundedWait(conn.close())) return
-						} catch { /* close() rejected - drop below */ }
+							// boundedWait returned false: close() timed out and is STILL in flight. One
+							// close operation per connection - close({drop:true}) would race that pending
+							// close on the same connection. The pending close settles on its own.
+							return
+						} catch { /* close() rejected (confirmed refusal) - drop below */ }
 						try { await boundedWait(conn.close({ drop: true })) } catch {}
 					})()
 				}
@@ -1151,14 +1233,16 @@ export class OraAdapter implements IDbAdapterInternal {
 			// server. Dropping the session over a still-running statement is not safe -
 			// close({drop:true}) on a busy connection can be refused by the driver and leave the
 			// pool slot unavailable forever - so interrupt it with break() (valid only while a
-			// statement is in flight, which is exactly this case), wait for the break and the
-			// interrupted statement to settle within the SAME bounded budget, and only then mark
-			// the session dropped and release it. release() sees `dropped` and skips the graceful
-			// close, so the drop runs over an idle session.
+			// statement is in flight, which is exactly this case), wait for the break AND the
+			// interrupted statement to settle under ONE shared deadline (the old code gave each
+			// wait its own second, and release() then waited for the same break() a third time),
+			// and only then mark the session dropped and release it. release() sees `dropped`
+			// first and drops directly, without re-waiting for the same break() or the execs.
 			const abandonBusyExec = async (): Promise<void> => {
 				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
-				if (interrupt) await boundedWait(interrupt)
-				await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {}))
+				const waits: Promise<unknown>[] = [...inFlightExecs]
+				if (interrupt) waits.push(interrupt)
+				await boundedWait(Promise.allSettled(waits).then(() => {}))
 				dropped = true
 				await release()
 			}
@@ -1227,20 +1311,24 @@ export class OraAdapter implements IDbAdapterInternal {
 							if (res.resultSet) {
 								let readOk = false
 								try {
-									rows = await res.resultSet.getRows()
+									rows = await materializeRows(await res.resultSet.getRows())
 									readOk = true
 								} finally {
 									// A close() failure must not mask a getRows() error (the row
 									// read is the real failure); but after a successful read, a failed
 									// close leaves the cursor open and must fail the exec (the catch
 									// below records it in firstExecError) so COMMIT is not sent over an
-									// unclosed cursor.
+									// unclosed cursor. Whichever way the close fails, the cursor is still
+									// open server-side, so the session cannot be returned to the pool
+									// cleanly: mark it dropped (release() drops it) while preserving the
+									// original getRows() error when the read itself failed.
 									try { await res.resultSet.close() } catch (err) {
+										dropped = true
 										if (readOk) throw err
 									}
 								}
 							} else {
-								rows = (res.rows ?? []) as Record<string, unknown>[]
+								rows = await materializeRows((res.rows ?? []) as Record<string, unknown>[])
 							}
 							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 							// sets in res.implicitResults; surface each as its own schema+rows.

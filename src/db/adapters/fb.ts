@@ -257,8 +257,15 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 	const { masked, restore, skip } = maskBlockComments(query, { qQuotes: true })
 	const bodyAt = execBlockBodyAt(masked, skip)
 	const sql = restore(mapPlaceholders(masked, (name) => {
-		const found = params.find((p) => p.name === name)
-		if (!found) throw new Error(`fb: param not found: ${name}`)
+		// A used name must resolve to exactly one parameter: two params sharing a
+		// name would make find() silently pick the first and bind its value while the
+		// second is ignored. Reject the ambiguity instead. Only used names are looked
+		// up here, so duplicates among params that never appear in the query are left
+		// alone.
+		const matches = params.filter((p) => p.name === name)
+		if (matches.length === 0) throw new Error(`fb: param not found: ${name}`)
+		if (matches.length > 1) throw new Error(`fb: ambiguous param name: ${name}`)
+		const found = matches[0]!
 		if (found.direction !== undefined && found.direction !== 'in') throw new Error(`fb: ${found.direction} parameters are not supported`)
 		values.push(found.value)
 		return '?'
@@ -343,6 +350,36 @@ function assertNoDuplicateAliases(output: readonly { alias?: string }[]): void {
 	}
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+// node-firebird leaves a non-text BLOB (subType !== isc_blob_text: binary, BLR, ACL, ...)
+// in the row as a driver reader function (fetch_blob_async) bound to the transaction. The
+// function is dropped by JSON.stringify once the connection closes, so the value would
+// vanish from the result. Read it into a Buffer while the transaction is still open; a
+// value that is not a readable reader (some unsupported representation) is rejected
+// explicitly instead of silently passing a dead function through.
+type FbBlobEmitter = {
+	on(event: 'data', listener: (chunk: Buffer) => void): unknown
+	on(event: 'error', listener: (err: unknown) => void): unknown
+	on(event: 'end', listener: () => void): unknown
+}
+type FbBlobReader = (transaction: unknown, callback: (err: unknown, name: unknown, emitter: FbBlobEmitter, row: number) => void) => void
+function readBinaryBlob(read: unknown, transaction: unknown): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		if (typeof read !== 'function') {
+			reject(new Error('fb: unsupported binary BLOB value'))
+			return
+		}
+		try {
+			(read as FbBlobReader)(transaction, (err, _name, emitter): void => {
+				if (err) { reject(err); return }
+				const chunks: Buffer[] = []
+				emitter.on('data', (chunk): void => { chunks.push(chunk) })
+				emitter.on('error', (e): void => { reject(e) })
+				emitter.on('end', (): void => { resolve(Buffer.concat(chunks)) })
+			})
+		} catch (err) { reject(err) }
+	})
+}
 
 export class FbAdapter implements IDbAdapterInternal {
 	constructor(private readonly p: TConnFb) {
@@ -582,6 +619,10 @@ export class FbAdapter implements IDbAdapterInternal {
 			tx = transaction
 			const statement = await transaction.newStatementAsync(sql)
 			let released = false
+			// Local-only release: marks the statement released without sending a network
+			// release. Used on the error path where the socket is already destroyed (a
+			// release op queued on a dead connection would never be answered).
+			const markReleased = (): void => { released = true }
 			const releaseOnce = async (): Promise<void> => {
 				if (released) return
 				released = true
@@ -614,11 +655,27 @@ export class FbAdapter implements IDbAdapterInternal {
 					const isCursor =
 						t === Const.isc_info_sql_stmt_select ||
 						t === Const.isc_info_sql_stmt_select_for_upd
+					// resolveTextBlobs below only resolves text blobs; a non-text BLOB stays
+					// in the row as a driver reader function bound to the transaction. Read
+					// those into Buffers before the row reaches the consumer, or the value
+					// would be dropped by JSON serialization after the connection closes.
+					const binaryBlobCols: string[] = []
+					for (const m of output) {
+						if (m.type === Const.SQL_BLOB && m.subType !== Const.isc_blob_text) binaryBlobCols.push(m.alias ?? '')
+					}
 					const emit = async (batch: { data?: unknown[] } | undefined): Promise<void> => {
 						const rows = batch?.data ?? []
 						if (rows.length === 0) return
 						await new Promise<void>((resolve, reject) => statement.connection.resolveTextBlobs(transaction, batch, (err?: unknown) => (err ? reject(err) : resolve())))
-						for (const row of rows) callback({ kind: 'row', row: row as Record<string, unknown> })
+						for (const row of rows) {
+							const obj = row as Record<string, unknown>
+							for (const key of binaryBlobCols) {
+								const cell = obj[key]
+								if (cell == null) continue
+								obj[key] = await readBinaryBlob(cell, transaction)
+							}
+							callback({ kind: 'row', row: obj })
+						}
 					}
 					await emit(ret)
 					let fetched = ret?.fetched
@@ -655,14 +712,13 @@ export class FbAdapter implements IDbAdapterInternal {
 				// connection again (idempotent) before it publishes the finish, and the original
 				// error is surfaced unchanged.
 				dropConnection(db)
-				// Release the statement best-effort WITHOUT awaiting: dropConnection sets
-				// _isDetach before ripping the socket, which makes the driver's close handler
-				// skip its _rejectPending teardown, so the queued release op is never answered
-				// and releaseAsync() hangs forever. Awaiting it here would strand the stream
-				// and the original error would never reach finish(). Fire-and-forget keeps the
-				// error immediate; the server frees the handle on disconnect, and releaseOnce()
-				// still guards against a double release across the success and error paths.
-				void releaseOnce().catch(() => {})
+				// The socket is gone: a network release would queue behind the dead
+				// connection and never be answered (dropConnection sets _isDetach before
+				// ripping the socket, which makes the driver's close handler skip its
+				// _rejectPending teardown). Mark the statement released locally so the
+				// success path does not double-release; the server frees the handle on
+				// disconnect.
+				markReleased()
 				throw err
 			}
 			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
@@ -741,6 +797,17 @@ export class FbAdapter implements IDbAdapterInternal {
 			let onConnLost!: (error: TDbError) => void
 			const connLostPromise = new Promise<TDbError>((resolve) => { onConnLost = resolve })
 			const unwatch = watchConnection(db, (error) => { connLost = error; dropConnection(db); cbController.abort(error); onConnLost(error) })
+			// An abort branch for the two races below (#14). The teardown listener drops
+			// the socket on abort, but that self-close is suppressed by watchConnection's
+			// _isDetach guard, so connLostPromise never settles for an abort — without this
+			// branch the transaction start and the callback would hang on cancellation. The
+			// no-op catch keeps a late rejection (an abort landing after both races already
+			// settled, e.g. during COMMIT) observed instead of unhandled; the single
+			// subscription is removed in the common finally.
+			let rejectAbort!: (reason: unknown) => void
+			const abortPromise = new Promise<never>((_, reject) => { rejectAbort = reject })
+			abortPromise.catch(() => {})
+			const disposeAbortRace = addAbortListener(signal, () => rejectAbort(abortError(signal.reason)))
 			// attach() may have resolved after the deadline already fired: the listener
 			// above was added too late to ever run, and the finally below skips detach() on
 			// an aborted signal. Drop the socket here instead of leaking it.
@@ -750,6 +817,7 @@ export class FbAdapter implements IDbAdapterInternal {
 				// The finally below never runs on this early return; dispose the listeners and
 				// rip the socket explicitly.
 				disposeTeardown()
+				disposeAbortRace()
 				teardown()
 				return { ok: false, error: abortError(signal.reason) }
 			}
@@ -765,6 +833,7 @@ export class FbAdapter implements IDbAdapterInternal {
 						db.transaction(Firebird.ISOLATION_READ_COMMITTED, (err, t) => { if (err) reject(err); else resolve(t) })
 					}),
 					connLostPromise.then((error: TDbError): never => { throw error }),
+					abortPromise,
 				])
 				// transaction() may have resolved after the deadline fired mid-attach: teardown
 				// already dropped the socket. Re-check both the external abort and a connection
@@ -819,8 +888,24 @@ export class FbAdapter implements IDbAdapterInternal {
 						// explicit `rowsAffected: undefined` when affectedRows was missing, and
 						// gating on affectedRows alone reported a count for a SELECT too.
 						const res = await transaction.queryAsync<Record<string, unknown>>(q.sql, q.values, { withMeta: true })
+						// withMeta also delivers the output metadata; materialize non-text
+						// BLOBs (driver reader functions) into Buffers before the consumer
+						// sees the rows, exactly as the streaming path does (#12).
+						const binaryBlobCols: string[] = []
+						for (const f of res.fields ?? []) {
+							if (f.type === Const.SQL_BLOB && f.subType !== Const.isc_blob_text) binaryBlobCols.push(f.alias ?? '')
+						}
+						const rows = res.rows == null ? [] : (Array.isArray(res.rows) ? res.rows : [res.rows])
+						for (const row of rows) {
+							const obj = row
+							for (const key of binaryBlobCols) {
+								const cell = obj[key]
+								if (cell == null) continue
+								obj[key] = await readBinaryBlob(cell, transaction)
+							}
+						}
 						return {
-							rows: res.rows == null ? [] : (Array.isArray(res.rows) ? res.rows : [res.rows]),
+							rows,
 							...(res.recordCounts && res.affectedRows != null ? { rowsAffected: res.affectedRows } : {}),
 						}
 					} catch (err) {
@@ -852,8 +937,17 @@ export class FbAdapter implements IDbAdapterInternal {
 					// keeps its rejection handler on the loser, so a callback that rejects later is
 					// still observed (no unhandledRejection).
 					result = await Promise.race([
-						Promise.resolve().then(() => cb(trackedExec, cbController.signal)),
+						Promise.resolve().then(() => {
+							// The start may have resolved just before this microtask, with a loss
+							// or an abort landing in between; re-check immediately before running
+							// the callback so its side effects do not fire after the caller already
+							// holds 'aborted' or the connection is gone (#15).
+							if (signal.aborted) throw abortError(signal.reason)
+							if (connLost) throw connLost
+							return cb(trackedExec, cbController.signal)
+						}),
 						connLostPromise.then((error: TDbError): never => { throw error }),
+						abortPromise,
 					])
 				} catch (err) {
 					closed = true
@@ -931,6 +1025,9 @@ export class FbAdapter implements IDbAdapterInternal {
 				// surface as the loss (kind 'query', FB_CONN_LOST), not be relabelled 'tx':
 				// the transaction may never have started.
 				if (connLost) return { ok: false, error: connLost }
+				// An abort during the start (the race's abort branch) must surface as
+				// 'aborted'/'timeout', not be relabelled 'tx'.
+				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 				// db.transaction() failing is the only other thing that reaches here now. If
 				// a transaction did start, do not wait for its ROLLBACK (same stalled-server
 				// hazard as above); the finally drops the connection and the server rolls
@@ -940,6 +1037,7 @@ export class FbAdapter implements IDbAdapterInternal {
 				unwatch()
 				disposeLink()
 				disposeTeardown()
+				disposeAbortRace()
 				if (!signal.aborted) {
 					// detach() waits for the server's answer and would hang on a server that
 					// is still running the (now rolled back) work; drop the socket outright.

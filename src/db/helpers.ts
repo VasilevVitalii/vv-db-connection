@@ -162,10 +162,10 @@ export function withTxTimeout<T>(
 	) => Promise<TResult<T, TDbError>>,
 	external?: AbortSignal,
 ): Promise<TResult<T, TDbError>> {
-	// Validate the deadline first, synchronously: a negative value would fire the timer
-	// at once, NaN / Infinity would disable it silently. Neither is a meaningful
-	// deadline: reject it as the programming error it is rather than pretending the
-	// transaction has timed out (or never will).
+	// Validate the deadline first, synchronously: a negative value, NaN and Infinity are
+	// each clamped to a ~1 ms delay by setTimeout (Infinity does NOT disable the timer - it
+	// fires almost at once, exactly like NaN). None is a meaningful deadline: reject it as
+	// the programming error it is rather than timing the transaction out almost immediately.
 	assertTimeoutMs('withTxTimeout: timeoutMs', timeoutMs)
 
 	const controller = new AbortController()
@@ -413,14 +413,41 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 	p.catch(() => {})
 	if (signal.aborted) return Promise.reject(abortError(signal.reason))
 	return new Promise<T>((resolve, reject) => {
-		// onAbort (addAbortListener) so a previously-registered listener cannot block this
-		// cancellation with stopImmediatePropagation(). The disposer removes the listener
-		// when p settles first; if the signal aborts first, the once-listener fires and the
-		// disposer becomes a no-op, so calling it again from p's handler is harmless.
-		const off = onAbort(signal, () => reject(abortError(signal.reason)))
+		// The pending wait lives in one clearable cell holding the abort subscription and
+		// the two settlement callbacks. onAbort (addAbortListener) so a previously-registered
+		// listener cannot block this cancellation with stopImmediatePropagation(). When the
+		// signal aborts first, the handler clears the cell and unsubscribes before rejecting;
+		// p's .then handlers stay attached to p for the rest of its (possibly long) load, but
+		// they now find a null cell and become no-ops - so they no longer pin off, the
+		// signal, resolve or reject alive after cancellation. When p settles first, its
+		// handler clears the cell, unsubscribes and settles; the abort listener is removed
+		// with it, so there is nothing left to fire.
+		let cell: { off: () => void; resolve: (v: T) => void; reject: (e: unknown) => void } | undefined
+		cell = {
+			off: onAbort(signal, () => {
+				const s = cell
+				cell = undefined
+				s?.off()
+				s?.reject(abortError(signal.reason))
+			}),
+			resolve,
+			reject,
+		}
 		p.then(
-			(value) => { off(); resolve(value) },
-			(err) => { off(); reject(err) },
+			(value) => {
+				const s = cell
+				cell = undefined
+				if (!s) return
+				s.off()
+				s.resolve(value)
+			},
+			(err) => {
+				const s = cell
+				cell = undefined
+				if (!s) return
+				s.off()
+				s.reject(err)
+			},
 		)
 	})
 }
@@ -431,11 +458,12 @@ const MAX_TIMEOUT_MS = 2_147_483_647
 
 // Validates a timeout option: undefined and 0 are the "no deadline" sentinel, anything
 // else must be a non-negative integer number of milliseconds within the range setTimeout
-// actually honours. A negative value would fire the timer at once, NaN too, Infinity would
-// disable it, a value above MAX_TIMEOUT_MS is clamped to 1 ms and a fractional value is
-// truncated by setTimeout to a different deadline - none is a meaningful deadline. Throws
-// a TypeError naming the option, so the caller fails as the programming error it is
-// instead of getting "instant" or "never".
+// actually honours. A negative value, NaN and Infinity are all clamped to a ~1 ms delay -
+// Infinity does NOT disable the timer, it fires almost at once like NaN - a value above
+// MAX_TIMEOUT_MS is clamped to 1 ms as well, and a fractional value is truncated by
+// setTimeout to a different deadline - none is a meaningful deadline. Throws a TypeError
+// naming the option, so the caller fails as the programming error it is instead of
+// getting an almost-instant (or silently wrong) deadline.
 export function assertTimeoutMs(label: string, ms: number | undefined): void {
 	if (ms !== undefined && ms !== 0 && (!Number.isInteger(ms) || ms < 0 || ms > MAX_TIMEOUT_MS)) {
 		throw new TypeError(`${label} must be a non-negative integer number of milliseconds not exceeding ${MAX_TIMEOUT_MS}, got ${ms}`)

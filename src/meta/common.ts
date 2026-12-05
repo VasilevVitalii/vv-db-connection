@@ -102,7 +102,8 @@ function oraCategory(t: string, scale?: number | null): TypeCategory {
 function fbCategory(t: string): TypeCategory {
 	if (['smallint', 'integer', 'bigint', 'int128'].includes(t)) return 'integer'
 	if (['numeric', 'decimal'].includes(t)) return 'decimal'
-	if (['float', 'double precision', 'decfloat16', 'decfloat34', 'decfloat(16)', 'decfloat(34)'].includes(t)) return 'float'
+	// DECFLOAT без указания точности — допустимое объявление (точность 34 по умолчанию).
+	if (['float', 'double precision', 'decfloat', 'decfloat16', 'decfloat34', 'decfloat(16)', 'decfloat(34)'].includes(t)) return 'float'
 	if (['char', 'varchar', 'blob sub_type text'].includes(t)) return 'string'
 	if (t === 'blob sub_type binary') return 'binary'
 	if (t === 'boolean') return 'boolean'

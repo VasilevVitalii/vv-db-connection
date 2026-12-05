@@ -271,11 +271,12 @@ export const oraCatalog: CatalogAdapter = {
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
 				        c.nullable AS nullable, c.data_default AS default_value,
 				        cc.comments AS obj_comment
-				 FROM all_tab_columns c
+				 FROM all_tab_cols c
 				 LEFT JOIN all_col_comments cc
 				   ON ${bin('cc.owner', 'c.owner')} AND ${bin('cc.table_name', 'c.table_name')} AND ${bin('cc.column_name', 'c.column_name')}
 				 WHERE ${bin('c.owner', ':schema')} AND ${bin('c.table_name', ':table_name')}
-				 ORDER BY c.column_id`,
+				   AND c.user_generated = 'YES'
+				 ORDER BY c.column_id NULLS LAST, c.internal_column_id`,
 				[p('schema', owner), p('table_name', objectName)],
 				o,
 			),
@@ -297,6 +298,15 @@ export const oraCatalog: CatalogAdapter = {
 		const comment = S(head.result, 'obj_comment')
 		const pkNames = pk.result.map((r) => S(r, 'name')!)
 
+		// COLUMN_ID у невидимой колонки Oracle равен NULL: для видимых позиция берётся из
+		// column_id, невидимым (их порядок задаёт internal_column_id в ORDER BY) присваиваем
+		// последовательные позиции после последней видимой — иначе все они получили бы
+		// position 0, дублировались и не отражали порядок результата.
+		let nextPos = 0
+		for (const r of cols.result) {
+			const pos = N(r, 'position')
+			if (pos != null && pos > nextPos) nextPos = pos
+		}
 		const columns: ColumnInfo[] = cols.result.map((r) => {
 			const rawType = S(r, 'data_type') ?? ''
 			const typeOwner = S(r, 'data_type_owner')
@@ -307,8 +317,9 @@ export const oraCatalog: CatalogAdapter = {
 			const scale = N(r, 'num_scale')
 			const cat = typeCategory('ora', dataType, scale)
 			const charUsed = S(r, 'char_used')
+			const colPos = N(r, 'position')
 			return {
-				position: N(r, 'position') ?? 0,
+				position: colPos ?? ++nextPos,
 				name: S(r, 'name')!,
 				dataType,
 				typeCategory: cat,
@@ -382,7 +393,7 @@ export const oraCatalog: CatalogAdapter = {
 				 JOIN all_users u ON ${bin('u.username', 'con.owner')} AND u.oracle_maintained = 'N'
 				 LEFT JOIN all_constraints rcon ON ${bin('rcon.owner', 'con.r_owner')} AND ${bin('rcon.constraint_name', 'con.r_constraint_name')}
 				 JOIN all_cons_columns cc ON ${bin('cc.owner', 'con.owner')} AND ${bin('cc.constraint_name', 'con.constraint_name')}
-				 JOIN all_cons_columns rcc
+				 LEFT JOIN all_cons_columns rcc
 				   ON ${bin('rcc.owner', 'con.r_owner')} AND ${bin('rcc.constraint_name', 'con.r_constraint_name')} AND rcc.position = cc.position
 				 WHERE con.constraint_type = 'R' ${where}
 				 ORDER BY con.constraint_name, cc.position`,
@@ -393,7 +404,10 @@ export const oraCatalog: CatalogAdapter = {
 		if (!meta.ok) return meta
 		if (!cols.ok) return cols
 
-		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
+		// referencedColumns допускает null: LEFT JOIN по родительским колонкам сохраняет
+		// каждую дочернюю позицию даже без парной родительской, а полноту проверяем ниже
+		// явной ошибкой неполных метаданных.
+		const colMap = new Map<string, { columns: string[]; referencedColumns: Array<string | null> }>()
 		for (const r of cols.result) {
 			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), S(r, 'name'))
 			let e = colMap.get(key)
@@ -402,18 +416,33 @@ export const oraCatalog: CatalogAdapter = {
 				colMap.set(key, e)
 			}
 			e.columns.push(S(r, 'column_name')!)
-			e.referencedColumns.push(S(r, 'referenced_column')!)
+			e.referencedColumns.push(S(r, 'referenced_column'))
 		}
 
 		// FK с недоступным родительским ограничением (SELECT только на дочерней таблице)
 		// не отбрасываем молча: полная цель ссылки обязательна в результате, поэтому
-		// возвращаем явную ошибку неполных метаданных вместо частичной записи.
+		// возвращаем явную ошибку неполных метаданных вместо частичной записи. LEFT JOIN по
+		// родительским колонкам сохраняет каждую дочернюю позицию, но если парная
+		// родительская колонка недоступна, referenced column остаётся NULL — это та же
+		// неполнота метаданных, и её тоже нельзя молча проглотить.
 		for (const r of meta.result) {
+			const fkSchema = S(r, 'schema_name')
+			const fkName = S(r, 'name')
 			if (S(r, 'referenced_table') == null) {
 				return {
 					ok: false,
 					error: {
-						message: `incomplete foreign-key metadata: ${S(r, 'schema_name')}.${S(r, 'name')} references a parent constraint in ${S(r, 'referenced_schema') ?? '?'} that is not visible (missing privileges on the referenced table)`,
+						message: `incomplete foreign-key metadata: ${fkSchema}.${fkName} references a parent constraint in ${S(r, 'referenced_schema') ?? '?'} that is not visible (missing privileges on the referenced table)`,
+						kind: 'query',
+					},
+				}
+			}
+			const fkCols = colMap.get(gkey(fkSchema, S(r, 'table_name'), fkName))
+			if (fkCols && fkCols.referencedColumns.some((rc) => rc == null)) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${fkSchema}.${fkName} references a parent constraint whose columns are not fully visible (missing privileges on the referenced table)`,
 						kind: 'query',
 					},
 				}
@@ -432,7 +461,8 @@ export const oraCatalog: CatalogAdapter = {
 				columns: c.columns,
 				referencedSchema: S(r, 'referenced_schema'),
 				referencedTable: S(r, 'referenced_table')!,
-				referencedColumns: c.referencedColumns,
+				// Полнота проверена выше: null-ов в referencedColumns после LEFT JOIN не остаётся.
+				referencedColumns: c.referencedColumns as string[],
 				onDelete: refAction(S(r, 'on_delete')),
 				onUpdate: 'NO ACTION',
 			})
@@ -499,11 +529,16 @@ export const oraCatalog: CatalogAdapter = {
 		const map = new Map<string, IndexInfo>()
 		for (const r of rows.result) {
 			const name = S(r, 'name')!
-			const key = gkey(S(r, 'owner'), name)
+			const indexOwner = S(r, 'owner')
+			const key = gkey(indexOwner, name)
 			let idx = map.get(key)
 			if (!idx) {
 				idx = {
-					name,
+					// Индекс в Oracle живёт в схеме своей таблицы (i.owner = i.table_owner), но
+					// если каталог сообщает владельца, отличного от владельца таблицы, голое имя
+					// сделало бы одноимённые индексы из разных схем неразличимыми. Отдельного поля
+					// схемы в IndexInfo нет, поэтому квалифицируем имя владельцем.
+					name: indexOwner != null && indexOwner !== owner ? `${indexOwner}.${name}` : name,
 					unique: S(r, 'uniqueness')!.toUpperCase() === 'UNIQUE',
 					primary: pkIndexes.has(key),
 					columns: [],

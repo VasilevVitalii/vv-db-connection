@@ -11,23 +11,31 @@ const assertConnect = (r: TResult<unknown, TDbError>): void => {
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
 }
 
-// review: DbConnection accepts a connection with an unknown kind at runtime, and the
-// catalog lookup has no entry for it. db.meta.* must answer through the same TResult
-// contract as exec/version/ping ({ ok: false, kind: 'connect' }) instead of throwing a
-// TypeError out of the lookup. Every method of CatalogAdapter is checked here, so the
-// unsupportedCatalog stub cannot drift from the interface when a method is added.
+// DbConnection accepts a connection with an unknown kind at runtime, and the catalog
+// lookup has no entry for it. db.meta.* must answer through the same TResult contract as
+// exec/version/ping ({ ok: false, kind: 'connect' }) instead of throwing a TypeError out
+// of the lookup. Every method of CatalogAdapter is checked here, so the unsupportedCatalog
+// stub cannot drift from the interface when a method is added.
+const db = new DbConnection(unsupported)
+// reviewN #95: a manual list of calls would silently stop covering a method added to the
+// catalog (the test would pass with no row for it). The check table is keyed by every
+// public method of DbMeta and typed with satisfies Record<keyof DbConnection['meta'], …>,
+// so adding a method to the catalog without adding a row here is a compile error.
+const metaChecks: Record<keyof DbConnection['meta'], () => Promise<void>> = {
+	listSchemas: async () => { assertConnect(await db.meta.listSchemas()) },
+	listTables: async () => { assertConnect(await db.meta.listTables()) },
+	listViews: async () => { assertConnect(await db.meta.listViews()) },
+	describeTable: async () => { assertConnect(await db.meta.describeTable({ table: 't' })) },
+	listForeignKeys: async () => { assertConnect(await db.meta.listForeignKeys()) },
+	listIndexes: async () => { assertConnect(await db.meta.listIndexes({ table: 't' })) },
+	listConstraints: async () => { assertConnect(await db.meta.listConstraints({ table: 't' })) },
+	listRoutines: async () => { assertConnect(await db.meta.listRoutines()) },
+	listTriggers: async () => { assertConnect(await db.meta.listTriggers()) },
+	listSequences: async () => { assertConnect(await db.meta.listSequences()) },
+}
+
 test('meta: an unknown connection kind answers through TResult instead of throwing', async () => {
-	const db = new DbConnection(unsupported)
-	assertConnect(await db.meta.listSchemas())
-	assertConnect(await db.meta.listTables())
-	assertConnect(await db.meta.listViews())
-	assertConnect(await db.meta.describeTable({ table: 't' }))
-	assertConnect(await db.meta.listForeignKeys())
-	assertConnect(await db.meta.listIndexes({ table: 't' }))
-	assertConnect(await db.meta.listConstraints({ table: 't' }))
-	assertConnect(await db.meta.listRoutines())
-	assertConnect(await db.meta.listTriggers())
-	assertConnect(await db.meta.listSequences())
+	for (const check of Object.values(metaChecks)) await check()
 })
 
 // Same class as the catalog lookup: an unknown kind must not make the classifier return

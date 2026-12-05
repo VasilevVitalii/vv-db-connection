@@ -35,17 +35,20 @@ async function waitFor(pred: () => boolean, what: string): Promise<void> {
 	}
 }
 
-// @types/node here is pinned to the 18.19 shape, whose MockTimers.enable takes the
-// deprecated array form; Node 20+ switched to an options object ({ apis }). Pick the
-// form the running Node understands so the deadline tests work on both (the package
-// declares engines >=18.19).
-function enableMockTimers(t: TestContext): void {
-	const nodeMajor = Number(process.versions.node.split('.')[0] ?? '0')
-	if (nodeMajor >= 20) {
-		;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis: ['setTimeout'] })
-	} else {
-		t.mock.timers.enable(['setTimeout'])
-	}
+// Captures setTimeout callbacks directly instead of MockTimers: MockTimers.enable()'s
+// argument form flip-flopped between the deprecated array and the { apis } object across
+// Node 20.x, and the API is absent before 20.4, so driving the deadline manually works on
+// every Node the package supports (engines >=18.19). Each arm records the callback and its
+// delay; calling fn() fires it. clearTimeout is a no-op so a fired timer's own cleanup
+// never touches a real handle.
+function captureTimers(t: TestContext): Array<{ fn: () => void; ms: number }> {
+	const arms: Array<{ fn: () => void; ms: number }> = []
+	t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms?: number) => {
+		arms.push({ fn, ms: ms ?? 0 })
+		return { fn } as unknown as ReturnType<typeof setTimeout>
+	})
+	t.mock.method(globalThis, 'clearTimeout', () => {})
+	return arms
 }
 
 const conns = await loadConnections()
@@ -129,12 +132,9 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 // review2 §4 (group C): node-firebird has no attach timeout, so a stuck attach (a driver
 // that never calls its callback) used to hang for the OS's TCP timeout. With connectTimeout
 // the socket is ripped and the call fails as kind 'connect' promptly. attach() is mocked to
-// never answer and the deadline is driven with mock timers - no real network is involved.
+// never answer and the connect-timeout deadline is captured and fired manually - no real network is involved.
 test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
-	enableMockTimers(t)
-	// Spy on the (mocked) setTimeout so the test can confirm the connect-timeout timer is
-	// armed with the 500ms delay before the clock advances (see the bounded wait below).
-	const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
+	const timers = captureTimers(t)
 	guardFbConnection(t)
 	let destroyed = 0
 	let attachStarted!: () => void
@@ -144,7 +144,7 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	t.mock.method(fbLive, 'attach', () => {
 		// node-firebird assigns the in-flight Connection synchronously; never call cb so
 		// the attach stays stuck until the connect timeout tears the socket. Signal that
-		// attach() ran (arming the connectTimeout timer) before the clock is advanced.
+		// attach() ran (arming the connectTimeout timer) before the deadline is fired.
 		fbLive.connection = fakeConn
 		attachStarted()
 	})
@@ -153,31 +153,18 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	let settled = false
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') }).then((r) => { settled = true; return r })
 
-	// Wait for the explicit signal that attach() ran, then flush microtasks so the
-	// connectTimeout timer — armed synchronously inside attach() — is registered before
-	// the clock advances. The bound uses the real (unmocked) timer from node:timers so a
-	// mock that never fires fails the test instead of hanging it.
-	let timer: ReturnType<typeof realSetTimeout> | undefined
-	const deadline = new Promise<never>((_, reject) => {
-		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
-	})
-	try {
-		await Promise.race([attachEntered, deadline])
-	} finally {
-		realClearTimeout(timer)
-	}
-	// Wait (bounded by the real timer) for the connect-timeout timer to actually be armed
-	// with the 500ms delay: if the adapter ever defers arming to a later macrotask, this
-	// waits for it instead of tick(499) firing before the timer exists.
-	await waitFor(() => setTimeoutSpy.mock.callCount() >= 1, 'the connect-timeout timer to be armed')
-	const firstArm = setTimeoutSpy.mock.calls[0]
-	assert.ok(firstArm, 'the connect-timeout timer must have been armed before the clock advances')
-	assert.equal(firstArm.arguments[1], 500, 'the connect timeout must be armed with 500ms')
+	// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
+	// that never runs fails the test instead of hanging it), then for the connect-timeout
+	// timer to actually be armed with the 500ms delay.
+	await bounded(attachEntered, 'attach() to be called')
+	await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
+	const firstArm = timers[0]
+	assert.ok(firstArm, 'the connect-timeout timer must have been armed before the deadline fires')
+	assert.equal(firstArm.ms, 500, 'the connect timeout must be armed with 500ms')
 
-	t.mock.timers.tick(499)
-	await new Promise<void>((resolve) => process.nextTick(resolve))
+	// The attach must stay stuck until the deadline fires; then the timeout rips the socket.
 	assert.equal(settled, false, 'the attach must stay stuck until the deadline')
-	t.mock.timers.tick(1) // t=500 → the connect timeout fires
+	firstArm.fn()
 	const r = await bounded(p, 'the connect timeout to settle the call')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
@@ -277,12 +264,18 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 		// On every path (including a failed assertion above) fire any remaining
 		// connect-timeout mocks so both attach() calls settle, and bounded-wait them so
 		// they finish before node:test restores the mocks. Firing an already-fired timer
-		// is a no-op in the adapter's done(); a cleanup timeout is secondary to the
-		// primary failure.
+		// is a no-op in the adapter's done(); allSettled waits for BOTH attaches instead of
+		// Promise.all abandoning the second on the first rejection. A cleanup timeout is
+		// secondary to the primary failure (re-thrown below), but with no primary failure
+		// it is the only error and must surface.
 		for (const tmr of timers) {
 			try { tmr() } catch { /* already settled */ }
 		}
-		await bounded(Promise.all([a, b]), 'both attaches to settle on cleanup').catch(() => {})
+		try {
+			await bounded(Promise.allSettled([a, b]), 'both attaches to settle on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
 	}
 
 	// The failure flag is kept separate from the caught value: a rejection that carries
@@ -295,18 +288,12 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 // leak a socket; the old code ignored it (done() is a no-op once the timeout settled).
 test('fb: an attach that completes after the timeout drops the connection', async (t) => {
 	guardFbConnection(t)
+	const timers = captureTimers(t)
 	let dropped = 0
 	let savedCb!: (err: unknown, db: unknown) => void
 	let attachStarted!: () => void
 	const attachEntered = new Promise<void>((resolve) => { attachStarted = resolve })
 	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: null as { destroy(): void } | null }
-
-	enableMockTimers(t)
-	// Spy on the (mocked) setTimeout so the test can assert the connect-timeout timer is
-	// armed before advancing the clock, instead of assuming a nextTick flush is enough.
-	// If the adapter ever defers arming to a later macrotask, this assertion fails rather
-	// than the tick firing before the timer was registered.
-	const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
 		savedCb = cb
@@ -317,21 +304,16 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 
-	// Wait for the explicit signal that attach() ran (the connectTimeout timer is armed
-	// synchronously inside attach()), with a real (unmocked) bound so a mock that never
-	// runs fails loudly instead of hanging the suite.
-	let timer: ReturnType<typeof realSetTimeout> | undefined
-	const deadline = new Promise<never>((_, reject) => {
-		timer = realSetTimeout(() => reject(new Error('attach() was never called')), 5_000)
-	})
-	try {
-		await Promise.race([attachEntered, deadline])
-	} finally {
-		realClearTimeout(timer)
-	}
-	assert.ok(setTimeoutSpy.mock.callCount() >= 1, 'the connect-timeout timer must be armed before the clock advances')
+	// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
+	// that never runs fails loudly), then confirm the connect-timeout timer was armed with
+	// the 50ms delay before firing it.
+	await bounded(attachEntered, 'attach() to be called')
+	await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
+	const firstArm = timers[0]
+	assert.ok(firstArm, 'the connect-timeout timer must be armed before the deadline fires')
+	assert.equal(firstArm.ms, 50, 'the connect timeout must be armed with 50ms')
 
-	t.mock.timers.tick(50) // the connect timeout fires; the attach is now settled
+	firstArm.fn() // the connect timeout fires; the attach is now settled
 	const r = await bounded(p, 'the connect timeout to settle the call')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
@@ -391,19 +373,27 @@ test('fb: aborting execStream during a stuck attach tears the socket down', asyn
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
 	const events: TDbStreamEvent[] = []
 	const p = adapter.execStream('SELECT 1 FROM rdb$database', [], (e) => events.push(e), ac.signal)
-	// Wait (bounded) for attach() to be entered; if the stream settles before attach() is
-	// entered, the scenario is broken — fail distinctly instead of hanging or mis-testing.
-	const first = await bounded(
-		Promise.race([
-			attachP.then(() => 'entered' as const),
-			p.then(() => 'stream' as const, () => 'stream' as const),
-		]),
-		'attach() to be entered or the stream to settle',
-	)
-	assert.equal(first, 'entered', 'the stream must not settle before attach() is entered')
+	try {
+		// Wait (bounded) for attach() to be entered; if the stream settles before attach() is
+		// entered, the scenario is broken — fail distinctly instead of hanging or mis-testing.
+		const first = await bounded(
+			Promise.race([
+				attachP.then(() => 'entered' as const),
+				p.then(() => 'stream' as const, () => 'stream' as const),
+			]),
+			'attach() to be entered or the stream to settle',
+		)
+		assert.equal(first, 'entered', 'the stream must not settle before attach() is entered')
 
-	ac.abort()
-	await bounded(p, 'the aborted stream to settle')
+		ac.abort()
+		await bounded(p, 'the aborted stream to settle')
+	} finally {
+		// On every path (including a failed assertion or a timed-out wait above) abort and
+		// bounded-wait the stream so the stuck attach is torn down before node:test restores
+		// the mocks. The cleanup wait is swallowed so it never overrides the primary error.
+		ac.abort()
+		await bounded(p, 'the aborted stream to settle').catch(() => {})
+	}
 
 	assert.equal(destroyed, 1, 'the in-flight attach socket must be ripped on abort')
 	const finishes = events.filter((e) => e.kind === 'finish')

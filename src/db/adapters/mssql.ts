@@ -253,8 +253,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			q = buildMssqlQuery(query, params)
 			// Validate everything that can throw BEFORE the pool is held, so a bad param
 			// never strands a borrowed slot. assertMssqlParam checks direction/type;
-			// request.input() additionally throws on a duplicate name (T-SQL identifiers are
-			// case-insensitive), so reject those here too.
+			// request.input() additionally throws on a duplicate name, so reject those here
+			// too. Only exact duplicates are rejected; whether @Id and @id collide is
+			// decided by the server's own collation (see assertNoDuplicateParams).
 			for (const p of params) assertMssqlParam(p)
 			assertNoDuplicateParams(params)
 		} catch (err) {
@@ -435,7 +436,11 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// catch chain above would miss that. Route it through settle() so the abort
 				// listener is removed and a later abort cannot double-finish the stream. The
 				// request may already have borrowed a connection before throwing - hard-stop it
-				// so the slot is released, same as the rejecting-promise path.
+				// so the slot is released, same as the rejecting-promise path. query() can also
+				// finish the stream synchronously (emit 'error'/'done') and only then throw:
+				// settle() guards against a double finish, but hardStop() would re-touch a
+				// connection that is already released, so skip the whole tail once done.
+				if (done) return
 				settle(toDbError(err, 'query'))
 				hardStop()
 			}
@@ -557,9 +562,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				return { ok: false, error: abortError(signal.reason) }
 			}
 			const disposeTeardown = addAbortListener(signal, teardown)
+			let beginPromise: Promise<sql.Transaction> | undefined
 			try {
 				tx = new sql.Transaction(pool)
-				await tx.begin()
+				// begin() borrows the connection AND sends BEGIN TRANSACTION; it must be
+				// abort-interruptible, otherwise a hung BEGIN (the server never answers) would
+				// pin the transaction here forever while teardown already handed pool.close() to
+				// the background and that close waits on the busy connection. awaitWithSignal
+				// lets go on abort; the begin() promise keeps running and is released on settle.
+				beginPromise = tx.begin()
+				await awaitWithSignal(beginPromise, signal)
 				// begin() may resolve after the deadline fired mid-acquire: teardown already
 				// ripped the socket (and handed pool.close() to the background). Re-check before
 				// running the callback so it does not execute side effects after the caller
@@ -630,7 +642,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					const rows: Record<string, unknown>[] = []
 					let dmlTotal = 0
 					let hasDml = false
+					// Settled by the abort/watchdog/done paths below. The data handlers check it so
+					// a late recordset/row arriving after the promise already settled cannot rewrite
+					// colNames/rows/dupError under a result the caller already holds (rows is shared
+					// by reference with the resolved value). The 'error' listener below stays armed:
+					// a late failure is still captured, it just cannot re-open a settled promise.
+					let settled = false
 					req.on('recordset', (columns: Record<string, unknown> | unknown[]) => {
+						if (settled) return
 						tracker.recordset()
 						recordsetIndex += 1
 						colNames = Array.isArray(columns) ? (columns as Array<{ name?: string }>).map((c) => c.name ?? '') : []
@@ -638,6 +657,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						if (dup !== undefined) dupError = new Error(`mssql: duplicate column name "${dup}" in the result set`)
 					})
 					req.on('row', (row: object | unknown[]) => {
+						if (settled) return
 						tracker.row()
 						if (recordsetIndex !== 0) return
 						const value = Array.isArray(row) && colNames.length > 0
@@ -646,6 +666,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						rows.push(value)
 					})
 					req.on('rowsaffected', (count: number) => {
+						if (settled) return
 						const dml = typeof count === 'number' ? tracker.rowsAffected(count) : null
 						if (dml !== null) { hasDml = true; dmlTotal += dml }
 					})
@@ -659,7 +680,6 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// captures the failure (and stops it being an unhandled event).
 					return await new Promise<TDbTxResult>((resolve, reject) => {
 						const error: { err: Error | null } = { err: null }
-						let settled = false
 						let watchdog: ReturnType<typeof setTimeout> | undefined
 						// An abort tears the socket down (the transaction's teardown), but this
 						// exec's watchdog would otherwise outlive it — up to windowMs — if
@@ -768,7 +788,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// Promise.race keeps a rejection handler on the loser, so a late callback rejection
 					// is still observed (no unhandledRejection).
 					result = await Promise.race([
-						Promise.resolve().then(() => cb(trackedExec, signal)),
+						Promise.resolve().then(() => {
+							// A cancel can land between the earlier signal checks (connect, begin,
+							// exec) and this microtask: the callback must not run — and must not see
+							// an already-aborted signal — for a call the caller already abandoned.
+							// Re-check right before invoking it; on abort the race rejects with the
+							// abort error and the callback is never called.
+							if (signal.aborted) throw abortError(signal.reason)
+							return cb(trackedExec, signal)
+						}),
 						tornDownPromise.then((error: TDbError): never => { throw error }),
 					])
 				} catch (err) {
@@ -872,15 +900,21 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				void pool.close().catch(() => {})
 				return { ok: true, result }
 			} catch (err) {
-				// begin() failing is the only thing that reaches here now. If the abort fired
-				// mid-acquire and begin() rejected on the torn-down socket, the abort wins.
+				// begin() failing (or an abort landing mid-begin) is the only thing that reaches
+				// here now. If the abort fired mid-acquire and begin() rejected on the torn-down
+				// socket, the abort wins.
 				if (signal.aborted) {
 					// The connection may have been acquired only after teardown ran, so teardown
 					// could not see it and its background pool.close() would wait forever on the
 					// still-borrowed connection. Release it now through the same idempotent path
 					// (destroy the socket AND hand the borrow back to tarn); the pool is closing
-					// anyway, so do not start a second pool.close().
+					// anyway, so do not start a second pool.close(). If begin() had not yet
+					// acquired its connection when the abort fired (the borrow was still in
+					// flight), release it again once begin() settles so the background close never
+					// waits forever on a connection that arrives after the teardown; the release
+					// is idempotent by identity, so a double release is a no-op.
 					forceReleaseTx()
+					void beginPromise?.then(() => forceReleaseTx(), () => forceReleaseTx())
 					return { ok: false, error: abortError(signal.reason) }
 				}
 				if (tx) { await boundedRollback(tx.rollback.bind(tx)) }

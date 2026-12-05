@@ -187,10 +187,11 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.objects o ON o.object_id = c.object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
 				 -- Standalone DEFAULT (sp_bindefault) может быть привязан не к столбцу, а к его
-				 -- пользовательскому alias-типу (sys.types.default_object_id). Столбцовый default
-				 -- имеет приоритет; при его отсутствии берём default типа, иначе он теряется.
-				 LEFT JOIN sys.default_constraints dc ON dc.object_id = COALESCE(NULLIF(c.default_object_id, 0), NULLIF(ty.default_object_id, 0))
-				 LEFT JOIN sys.sql_modules sm ON sm.object_id = COALESCE(NULLIF(c.default_object_id, 0), NULLIF(ty.default_object_id, 0))
+				 -- пользовательскому alias-типу. Привязка типа через sp_bindefault с
+				 -- @futureonly = 'futureonly' действует только на будущие столбцы и не описывает
+				 -- действующий default существующего столбца — берём только c.default_object_id.
+				 LEFT JOIN sys.default_constraints dc ON dc.object_id = NULLIF(c.default_object_id, 0)
+				 LEFT JOIN sys.sql_modules sm ON sm.object_id = NULLIF(c.default_object_id, 0)
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
@@ -478,7 +479,9 @@ export const mssqlCatalog: CatalogAdapter = {
 	},
 
 	async listTriggers(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND s.name = :schema' : ''
+		// o.schema/o.table фильтруют по таблице (родителю триггера): триггер — отдельный
+		// объект схемы, и его собственная схема может отличаться от схемы таблицы.
+		const schemaClause = o.schema !== undefined ? 'AND ps.name = :schema' : ''
 		const tableClause = o.table !== undefined ? 'AND t.name = :table' : ''
 		const params: TDbParam[] = []
 		if (o.schema !== undefined) params.push(p('schema', o.schema))
@@ -488,23 +491,29 @@ export const mssqlCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				// sys.objects, not sys.tables: an INSTEAD OF trigger lives on a view, and
-				// joining only sys.tables silently dropped it.
-				`SELECT s.name AS schema_name, tr.name AS name, t.name AS table_name,
-				        tr.is_disabled AS is_disabled, tr.is_instead_of_trigger AS is_instead_of
+				// joining only sys.tables silently dropped it. Схему берём у собственной
+				// записи триггера (tro/ts), а не у родителя — она и есть schema триггера;
+				// схему таблицы оставляем в tableSchema.
+				`SELECT ts.name AS schema_name, tr.name AS name, t.name AS table_name,
+				        ps.name AS table_schema,
+				        tr.is_disabled AS is_disabled, tr.is_instead_of_trigger AS is_instead_of,
+				        tr.object_id AS object_id
 				 FROM sys.triggers tr
+				 JOIN sys.objects tro ON tro.object_id = tr.object_id
+				 JOIN sys.schemas ts ON ts.schema_id = tro.schema_id
 				 JOIN sys.objects t ON t.object_id = tr.parent_id AND t.type IN ('U','V')
-				 JOIN sys.schemas s ON s.schema_id = t.schema_id
+				 JOIN sys.schemas ps ON ps.schema_id = t.schema_id
 				 WHERE 1=1 ${schemaClause} ${tableClause}`,
 				params,
 				o,
 			),
 			queryRows(
 				db,
-				`SELECT s.name AS schema_name, tr.name AS name, te.type_desc AS event_type
+				`SELECT tr.object_id AS object_id, te.type_desc AS event_type
 				 FROM sys.trigger_events te
 				 JOIN sys.triggers tr ON tr.object_id = te.object_id
 				 JOIN sys.objects t ON t.object_id = tr.parent_id AND t.type IN ('U','V')
-				 JOIN sys.schemas s ON s.schema_id = t.schema_id
+				 JOIN sys.schemas ps ON ps.schema_id = t.schema_id
 				 WHERE 1=1 ${schemaClause} ${tableClause}`,
 				params,
 				o,
@@ -513,9 +522,13 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (!meta.ok) return meta
 		if (!events.ok) return events
 
+		// События сопоставляются по object_id триггера: имя может повторяться в разных
+		// схемах, а (schema, name) в двух запросах читалось бы из разных мест.
 		const evMap = new Map<string, Array<'insert' | 'update' | 'delete'>>()
 		for (const r of events.result) {
-			const key = gkey(S(r, 'schema_name'), S(r, 'name'))
+			const oid = N(r, 'object_id')
+			if (oid == null) continue
+			const key = String(oid)
 			const t = String(r.event_type).toLowerCase()
 			let arr = evMap.get(key)
 			if (!arr) {
@@ -529,15 +542,15 @@ export const mssqlCatalog: CatalogAdapter = {
 
 		const out: TriggerInfo[] = []
 		for (const r of meta.result) {
+			const oid = N(r, 'object_id')
 			const name = String(r.name)
-			const key = gkey(S(r, 'schema_name'), name)
 			out.push({
 				schema: S(r, 'schema_name'),
 				name,
 				table: String(r.table_name),
-				tableSchema: S(r, 'schema_name'),
+				tableSchema: S(r, 'table_schema'),
 				timing: B(r, 'is_instead_of') ? 'instead_of' : 'after',
-				events: evMap.get(key) ?? [],
+				events: oid == null ? [] : evMap.get(String(oid)) ?? [],
 				enabled: !B(r, 'is_disabled'),
 			})
 		}

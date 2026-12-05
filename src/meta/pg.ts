@@ -127,10 +127,13 @@ export const pgCatalog: CatalogAdapter = {
 				                 WHEN 'float4' THEN 'real'
 				                 WHEN 'float8' THEN 'double precision'
 				                 WHEN 'bool' THEN 'boolean'
-				                 WHEN 'timestamptz' THEN 'timestamp with time zone'
-				                 WHEN 'timestamp' THEN 'timestamp without time zone'
-				                 WHEN 'timetz' THEN 'time with time zone'
-				                 WHEN 'time' THEN 'time without time zone'
+				                 -- Точность (timestamp(0) vs timestamp(6)) не представлена отдельным полем и
+				                 -- терялась бы в фиксированной строке; format_type её сохраняет (при typmod -1
+				                 -- отдаёт имя без модификатора, как и раньше).
+				                 WHEN 'timestamptz' THEN format_type(a.atttypid, a.atttypmod)
+				                 WHEN 'timestamp' THEN format_type(a.atttypid, a.atttypmod)
+				                 WHEN 'timetz' THEN format_type(a.atttypid, a.atttypmod)
+				                 WHEN 'time' THEN format_type(a.atttypid, a.atttypmod)
 				                 WHEN 'char' THEN '"char"'
 				                 ELSE t.typname
 				               END

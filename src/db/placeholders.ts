@@ -38,6 +38,14 @@ const PG_TAG_BODY = '[A-Za-z0-9_\\x80-\\u{10FFFF}]'
 // PG_DOLLAR_QUOTE so the two passes agree on what a tag is.
 const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_BODY}*)?\$`, 'u')
 
+// pg's lexer assumes standard_conforming_strings = on (the default since PostgreSQL 9.1):
+// in a plain '...' literal a backslash is an ordinary character and only '' ends the
+// string, so a backslash before the closing quote does not escape it. The legacy
+// standard_conforming_strings = off mode, where a backslash DOES escape the closing quote
+// in an ordinary literal, is deliberately NOT implemented: a query scanned under that
+// setting would be mis-read (the lexer would take the backslash-quote as the end of the
+// string). Callers on such a server must set the parameter on.
+//
 // SQL_ATOM plus pg's escape strings (E'' or e''), the one place where a backslash does
 // escape the next character: E'C:\\' holds a single backslash, not the end of the string.
 // The escape branch is `\\[\s\S]` (not `\\.`) so a backslash immediately before a line
@@ -119,7 +127,10 @@ export function lineCommentEnd(sql: string, i: number): number {
 // Calls fn for every :name placeholder that is real code - not inside a string literal, a
 // quoted identifier or a comment - and replaces it with whatever fn returns. A colon that
 // follows another colon is a cast/scope operator (::), never a placeholder. A name starts
-// with a letter or underscore, so a slice like arr[1:2] is not a placeholder either. With
+// with a letter or underscore, so a digit-leading slice bound like arr[1:2] is not a
+// placeholder either; and a colon inside [ ... ] is a slice separator (not a bind) unless
+// it opens a bind right after `[` or `,` - arr[lo:hi] names column hi, while arr[:i] and
+// ARRAY[:a, :b] still bind. With
 // `quoted` set, a quoted bind name (:"name") is a placeholder too: its name is the quoted
 // text between the quotes, passed to fn verbatim (including the quotes), so the caller may
 // match it case-preserved. Everything else is left byte for byte as it was. `to` optionally bounds the scan: a
@@ -165,14 +176,35 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 
 export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false): string {
 	const scan = scanFor(atom, quoted)
+	// Bracket depth over the code between matches. Atom matches (strings, comments, quoted
+	// identifiers) are skipped whole, so a [ or ] inside them never counts. Inside [ ... ]
+	// a colon is a slice separator unless it opens a bind right after `[` or `,`: arr[lo:hi]
+	// names column hi (the upper bound), while arr[:i] and ARRAY[:a, :b] bind. A placeholder
+	// is therefore only substituted inside brackets when the previous non-whitespace CODE
+	// character is `[` or `,`; otherwise the :name is a slice bound and is left verbatim.
+	let depth = 0
+	let last = 0
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
 		// groups), so the name comes from groups and the offset sits two before the end.
 		const groups = args[args.length - 1] as { ph?: string }
-		if (groups.ph === undefined) return match
 		const offset = args[args.length - 3] as number
+		// Advance depth over the code since the previous match and remember the last
+		// non-whitespace code character (empty when the colon directly follows a matched
+		// atom, i.e. a string/comment/identifier - never a bind position inside brackets).
+		const between = query.slice(last, offset)
+		let prev = ''
+		for (let k = 0; k < between.length; k++) {
+			const ch = between.charAt(k)
+			if (ch === '[') depth++
+			else if (ch === ']' && depth > 0) depth--
+			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r') prev = ch
+		}
+		last = offset + match.length
+		if (groups.ph === undefined) return match
 		if (to !== undefined && offset >= to) return match
+		if (depth > 0 && prev !== '[' && prev !== ',') return match
 		return fn(groups.ph)
 	})
 }
@@ -184,8 +216,11 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 // so the placeholder scan cannot see into it); the caller restores the tokens after
 // mapPlaceholders. Strings, quoted identifiers and line comments are copied through verbatim
 // and stay in place for the dialect atom to handle, so a /* inside a string or identifier is
-// not treated as a comment. An unterminated block comment is left as-is (a SQL error, not
-// this parser's to fix). The separator is picked below from control characters absent from
+// not treated as a comment. An unterminated block comment that holds a nested (closed)
+// /* ... */ is masked whole - the flat placeholder scan would otherwise stop at the inner
+// */ and rewrite a :name in the remaining tail as a placeholder - while a plain
+// unterminated comment with no inner */ is left as-is (a SQL error, not this parser's to
+// fix). The separator is picked below from control characters absent from
 // the input, so it cannot collide with the text being masked - including a literal NUL, which
 // would otherwise break restore().
 //
@@ -226,6 +261,9 @@ export function maskBlockComments(
 		if (opts.escapeStrings && (c === 'E' || c === 'e') && sql[i + 1] === "'" && !isIdentifierChar(sql, i)) {
 			// pg escape string (E''): a backslash escapes the next character, so \' is
 			// not the end of the string. Skipped verbatim so a /* inside it stays text.
+			// This is the one place a backslash escapes: plain '...' strings rely on
+			// standard_conforming_strings = on (see SQL_ATOM_PG), whose off mode is not
+			// implemented.
 			out += c + "'"; i += 2
 			while (i < sql.length) {
 				out += sql[i]
@@ -255,8 +293,10 @@ export function maskBlockComments(
 			// malformed/unterminated: fall through and copy the q literally.
 		}
 		if (c === "'") {
-			// String literal: '' doubles the quote, a backslash is an ordinary character
-			// in a standard string.
+			// String literal: '' doubles the quote; a backslash is an ordinary character
+			// in a standard string. For pg that holds only with standard_conforming_strings
+			// = on (the default since PostgreSQL 9.1) - the off mode, where a backslash
+			// escapes the closing quote, is not implemented (see SQL_ATOM_PG).
 			out += c; i++
 			while (i < sql.length) {
 				out += sql[i]
@@ -319,10 +359,11 @@ export function maskBlockComments(
 		if (c === '/' && sql[i + 1] === '*') {
 			// Block comment, possibly nested: balance /* against */.
 			let depth = 1
+			let sawClose = false
 			let j = i + 2
 			while (j < sql.length && depth > 0) {
 				if (sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; continue }
-				if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; continue }
+				if (sql[j] === '*' && sql[j + 1] === '/') { depth--; sawClose = true; j += 2; continue }
 				j++
 			}
 			if (depth === 0) {
@@ -336,10 +377,17 @@ export function maskBlockComments(
 				continue
 			}
 			// Unterminated: everything from the opener to the end of the input is comment text
-			// (a SQL error, not this parser's to fix). Copy the whole tail verbatim and stop -
-			// scanning on as code would read its inner (closed) /* ... */ as separate comments
-			// and mask them inside what is really one unterminated block comment.
-			out += sql.slice(i)
+			// (a SQL error, not this parser's to fix). A nested (closed) /* ... */ inside it
+			// (sawClose) must be masked whole, or the flat placeholder scan would stop at that
+			// inner */ and rewrite a :name in the remaining tail as a placeholder. A plain
+			// unterminated comment with no inner */ has nothing for the flat scan to stop at,
+			// so it stays as code (its :name still binds, as the falls-through tests expect).
+			if (sawClose) {
+				comments.push(sql.slice(i))
+				out += `${sep}${comments.length - 1}${sep} `
+			} else {
+				out += sql.slice(i)
+			}
 			break
 		}
 		out += c
