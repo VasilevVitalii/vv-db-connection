@@ -172,7 +172,7 @@ test('pg: a /* inside a dollar-quoted string is not a comment', () => {
 // review-fix: the escape branch must consume a backslash immediately before a line break,
 // otherwise the regex ends the E string early and rewrites a :name on the next line.
 test('pg: a backslash before a line break in an E string does not end it', () => {
-	assert.equal(pgRewrite("SELECT E'foo\\\n:not_a_param' , :a"), "SELECT E'foo\\\n:not_a_param' , @a")
+	assert.equal(pgRewrite("SELECT E'foo\\\n\\':not_a_param' , :a"), "SELECT E'foo\\\n\\':not_a_param' , @a")
 })
 
 // review-fix: a dollar-quote tag follows unquoted-identifier rules, so a non-ASCII tag

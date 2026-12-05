@@ -403,6 +403,12 @@ test('fb: a late attach answer without an error and without a db does not throw'
 // arriving AFTER the timeout (the no-op settled branch).
 test('fb: an active attach that answers without an error and without a db fails as connect', async (t) => {
 	guardFbConnection(t)
+	// The connect timer must not settle this scenario: cb(null, undefined) on an ACTIVE
+	// attach is an immediate answer the adapter must reject with 'connect' at once. Mock
+	// (and never fire) the connect timer so a regression that drops the answer on the
+	// floor — leaving the promise to the 30ms connectTimeout — hangs p and the independent
+	// bounded() fails the test instead of silently passing on the deadline.
+	const timers = captureTimers(t)
 	let bodyRan = false
 
 	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
@@ -414,6 +420,7 @@ test('fb: an active attach that answers without an error and without a db fails 
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'connect')
 	assert.equal(bodyRan, false, 'the transaction body must not run when the active attach answers without a db')
+	assert.equal(timers.length, 0, 'an immediate active-attach answer must not arm the connect timer')
 })
 
 // review3 4.20 (second half): aborting during an in-flight attach must rip the socket at

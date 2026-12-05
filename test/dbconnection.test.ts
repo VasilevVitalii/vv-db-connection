@@ -861,8 +861,12 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 		}
 	}
 	if (failed) throw primaryError
-	await db.exec('SELECT D', [])
-	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the kept suspicion pings once the connection is free')
+	// Counting only the ping would still pass if SELECT D never reached the adapter or
+	// failed right after a successful ping. Assert the real query's success and the full
+	// sequence, which must end with the kept suspicion's ping followed by SELECT D.
+	const rD = await db.exec('SELECT D', [])
+	assert.equal(rD.ok, true, 'SELECT D must succeed once the connection is free')
+	assert.deepEqual(calls, ['SELECT A', 'SELECT B', 'SELECT C', 'SELECT 1 AS p', 'SELECT D'], 'the kept suspicion pings once the connection is free, then the real query runs')
 })
 
 // A ping that never answers (the half-open socket itself) must be cut off by its own 5s
@@ -1773,11 +1777,15 @@ test('a cleanup error after a published finish does not re-answer it', async (t)
 		cb({ kind: 'finish' })
 	})
 	// _markUsed runs in the inner finally after the finish was published; make it throw to
-	// prove the throw is contained and does not break the slot guarantee below it.
-	;(db as unknown as { _markUsed: () => void })._markUsed = () => { throw new Error('cleanup boom') }
+	// prove the throw is contained and does not break the slot guarantee below it. Count the
+	// invocation so the test proves the substituted method actually ran, not merely that the
+	// finish stayed published regardless.
+	let markUsedCalls = 0
+	;(db as unknown as { _markUsed: () => void })._markUsed = () => { markUsedCalls += 1; throw new Error('cleanup boom') }
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
+	assert.equal(markUsedCalls, 1, 'the substituted _markUsed must be invoked (and throw) on the first call')
 	assert.equal((events[0] as { error?: TDbError }).error, undefined, 'the published success must stand')
 	// The thrown cleanup must not leak the reserved slot: a leaked slot (_active never
 	// returning to 0) suppresses the liveness ping on the follow-up call. Advance the idle

@@ -223,10 +223,14 @@ export async function withScratchDrop<T>(db: DbConnection, drop: string, body: (
 
 // CREATE errors whose code means the object ALREADY existed before this attempt. Each
 // dialect reports it under its own identifier: pg SQLSTATE 42P07 (duplicate_table), SQL
-// Server 2714, Oracle ORA-00955, Firebird gdscode 335544351 (no_meta_update). Such an
-// object was not created by this attempt, so cleanup must NOT drop it - an unconditional
-// DROP would remove someone else's table.
-const ALREADY_EXISTS_CODES = new Set(['42P07', '2714', 'ORA-00955', '335544351'])
+// Server 2714, Oracle ORA-00955. Firebird is deliberately absent: its no_meta_update
+// (335544351) is a generic metadata-update failure (permissions, malformed DDL, ...), not
+// proof that the name collides with a pre-existing object, and node-firebird surfaces only
+// that top-level code - the nested "table already exists" status item is not preserved.
+// Counting it as a duplicate would skip cleanup and leak the table, so Firebird ownership
+// is decided by the name instead: scratchName() embeds this run's RUN_ID, so any object
+// with our exact scratch name is ours by construction and safe to drop unconditionally.
+const ALREADY_EXISTS_CODES = new Set(['42P07', '2714', 'ORA-00955'])
 
 function isAlreadyExists(err: TDbError): boolean {
 	return err.code !== undefined && ALREADY_EXISTS_CODES.has(err.code)
@@ -406,6 +410,9 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	test(`${name} execTxDynamic rollback on throw discards the row`, { skip }, async () => {
 		const { table, create, insert, drop } = newTable()
 		await withScratchTable(db, create, drop, async () => {
+			// pg reports the transaction's backend pid so the termination check after the
+			// rollback can assert the ORIGINAL session is idle, not "idle in transaction".
+			let backendPid: number | undefined
 			const r = await withDeadline((signal) => db.execTxDynamic(async (exec) => {
 				// The INSERT must really have happened inside the transaction: rowsAffected
 				// proves a row was written, and a COUNT through the SAME transactional exec
@@ -416,6 +423,10 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 				assert.equal(ins.rowsAffected, 1, 'the tx INSERT must actually insert a row')
 				const cnt = await exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
 				assert.equal(Number(Object.values(cnt.rows[0] as Record<string, unknown>)[0]), 1, 'the inserted row must be visible inside the transaction')
+				if (name === 'pg') {
+					const pid = await exec('SELECT pg_backend_pid() AS pid', [])
+					backendPid = Number(Object.values(pid.rows[0] as Record<string, unknown>)[0])
+				}
 				throw new Error('boom')
 			}, { timeoutMs: IO_DEADLINE_MS, signal }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 			assert.equal(r.ok, false)
@@ -430,6 +441,18 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			const sel = await withDeadline((signal) => verifyDb.exec(`SELECT COUNT(*) AS n FROM ${table}`, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} COUNT did not settle in time`)
 			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 			if (sel.ok) assert.equal(Number(Object.values(sel.result[0]!.rows[0] as Record<string, unknown>)[0]), 0, 'the rolled-back INSERT must not persist')
+			// A COUNT of 0 is also what an OPEN transaction looks like from another session
+			// (pg): an uncommitted row is invisible everywhere. So prove the rollback actually
+			// CLOSED the transaction on the original session - pg_stat_activity must show its
+			// backend as idle, not "idle in transaction".
+			if (name === 'pg' && backendPid !== undefined) {
+				const st = await withDeadline((signal) => verifyDb.exec(`SELECT state FROM pg_stat_activity WHERE pid = ${backendPid}`, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} pg_stat_activity did not settle in time`)
+				assert.equal(st.ok, true, st.ok ? '' : st.error.message)
+				if (st.ok) {
+					assert.equal(st.result[0]!.rows.length, 1, 'the transaction backend must still be alive (idle in the pool)')
+					assert.equal(Object.values(st.result[0]!.rows[0] as Record<string, unknown>)[0], 'idle', 'the original session must have no active transaction')
+				}
+			}
 		})
 	})
 

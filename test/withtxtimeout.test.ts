@@ -44,7 +44,9 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 	const realSetTimeout = globalThis.setTimeout.bind(globalThis)
 	const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
 	const setTimeoutMock = t.mock.method(globalThis, 'setTimeout', () => ({} as unknown as ReturnType<typeof setTimeout>))
-	let primaryError: unknown = null
+	// Wrap the failure so a rejection whose reason is null is still recorded as a failure
+	// (a null sentinel would conflate "no error" with "rejected null").
+	let primaryError: { error: unknown } | null = null
 	try {
 		let releaseBody!: () => void
 		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
@@ -58,7 +60,7 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 			await flushMicrotasks() // run the body up to the barrier
 			assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer while the body is blocked')
 		} catch (err) {
-			primaryError = err
+			primaryError = { error: err }
 		} finally {
 			// Release the body on every path: a failing timer-count assertion above must not
 			// leave the body blocked while its mock is restored underneath it.
@@ -88,14 +90,14 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 			}
 		} catch (err) {
 			// A watchdog timeout on the failure path is secondary to the original assertion.
-			if (primaryError === null) primaryError = err
+			if (primaryError === null) primaryError = { error: err }
 		} finally {
 			if (watchdogTimer !== undefined) realClearTimeout(watchdogTimer)
 		}
 	} finally {
 		setTimeoutMock.mock.restore()
 	}
-	if (primaryError !== null) throw primaryError
+	if (primaryError !== null) throw primaryError.error
 }
 
 test('withTxTimeout returns the body result when there is no deadline', async (t) => {
@@ -333,7 +335,9 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 			active.delete(handle as object)
 		}
 	})
-	let primaryError: unknown = null
+	// Wrap the failure so a rejection whose reason is null is still recorded as a failure
+	// (a null sentinel would conflate "no error" with "rejected null").
+	let primaryError: { error: unknown } | null = null
 	try {
 		let releaseBody!: () => void
 		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
@@ -365,7 +369,7 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 			if (!r.ok) assert.equal(r.error.kind, 'timeout')
 			assert.equal(active.size, 0, 'the deadline timer is cleared once the race settles')
 		} catch (err) {
-			primaryError = err
+			primaryError = { error: err }
 		}
 
 		// Now release the body and wait for its late armCommitDeadline() to finish: it must
@@ -398,13 +402,13 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 			}
 		} catch (err) {
 			// A late-arm or watchdog failure is secondary to a pre-release assertion failure.
-			if (primaryError === null) primaryError = err
+			if (primaryError === null) primaryError = { error: err }
 		}
 	} finally {
 		clearT.mock.restore()
 		setT.mock.restore()
 	}
-	if (primaryError !== null) throw primaryError
+	if (primaryError !== null) throw primaryError.error
 })
 
 // review9 §3: an external abort whose reason is not an Error (a plain string, an object)

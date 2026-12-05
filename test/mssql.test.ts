@@ -876,12 +876,12 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 	assert.equal(warmupFinishes[0]!.error, undefined, 'the warm-up finish must not report an error')
 	const tarn = (adapter as unknown as { _pool?: { pool?: { on(event: 'acquireSuccess', cb: (eventId: number, resource: { close(): void }) => void): void } } })._pool?.pool
 	assert.ok(tarn, 'the adapter must expose its tarn pool after the warm-up connect')
-	const rounds: Array<() => boolean> = []
+	const rounds: Array<() => number> = []
 	tarn.on('acquireSuccess', (_id, resource) => {
 		const conn = resource as { close(): void }
 		const origClose = conn.close.bind(conn)
-		let closed = false
-		conn.close = () => { closed = true; origClose() }
+		let closed = 0
+		conn.close = () => { closed += 1; origClose() }
 		rounds.push(() => closed)
 	})
 
@@ -899,14 +899,15 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 			events.push(e)
 			if (e.kind === 'row' && !abortedOnRow) {
 				abortedOnRow = true
-				controller.abort()
-				// onAbort hard-closes the borrowed connection synchronously, inside
-				// controller.abort() and before abort() returns: settle(stop=true) walks the
-				// active request and calls close() on its connection. Capture that here. A
-				// close() observed only after the run settles could equally come from tarn's
-				// later destroy/discard of the dead slot, which is NOT what this test proves.
+				// Measure the close count right before and right after abort(): a boolean flag
+				// would also read true if the driver had already closed the connection on its own,
+				// crediting a hard-close the adapter never performed. Only growth across abort()
+				// proves settle(stop=true) called close() synchronously on this borrow.
 				const check = rounds[borrowIndex]
-				closedOnAbort = check !== undefined && check()
+				const closedBefore = check !== undefined ? check() : 0
+				controller.abort()
+				const closedAfter = check !== undefined ? check() : 0
+				closedOnAbort = closedAfter > closedBefore
 			}
 		}, controller.signal)
 

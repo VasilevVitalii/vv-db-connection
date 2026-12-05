@@ -505,8 +505,14 @@ for (const name of providers) {
 					const idx2 = await db.meta.listIndexes(filterSecond)
 					assert.equal(idx2.ok, true, idx2.ok ? '' : idx2.error.message)
 					if (idx2.ok) {
-						const emailIdx = idx2.result.some((i) => i.columns.some((c) => (c.name ?? '').toLowerCase() === 'email'))
-						assert.equal(emailIdx, true, 'listIndexes must report the email index of the second table')
+						// Точный контракт email-индекса второй таблицы: уникальный индекс ровно на
+						// колонке email. Проверка «есть ли какой-нибудь индекс с колонкой email»
+						// засчитала бы ошибочный составной индекс (email, id2) или потерянный
+						// признак уникальности.
+						const emailIdx = idx2.result.find((i) => i.columns.some((c) => (c.name ?? '').toLowerCase() === 'email'))
+						assert.ok(emailIdx, 'listIndexes must report the email index of the second table')
+						assert.equal(emailIdx.unique, true, 'the email index must be unique')
+						assert.deepEqual(emailIdx.columns.map((c) => (c.name ?? '').toLowerCase()), ['email'], 'the email index must cover exactly the email column')
 						const pk2 = idx2.result.find((i) => i.primary)
 						assert.ok(pk2, 'PK index of the second table not reported')
 						const pk2Cols = pk2.columns.map((c) => c.name?.toLowerCase()).filter((n): n is string => n !== undefined)

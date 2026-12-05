@@ -239,17 +239,32 @@ test('execTxDynamic hard-breaks the socket when the deadline fires mid-transacti
 		// Open the callback barrier AFTER the destroy→close order checks above so the
 		// callback can finish, then bound the waits for the callback's exit and the
 		// handling of its completion, the teardown and the pool.close with the real timer:
-		// the mocks are never restored under a still-running callback. A wait that fails
-		// is swallowed here — the mocks must still be restored.
+		// the mocks are never restored under a still-running callback. A cleanup wait that
+		// times out is recorded, not swallowed: if the main scenario passed, a callback or
+		// teardown that never finished is itself the failure, so surface it; if the main
+		// scenario failed, keep that primary error instead.
+		let cleanupFailed = false
+		let cleanupErr: unknown
 		releaseNever()
-		await bounded(callbackDoneP, 'the callback to finish after the barrier opens').catch(() => {})
-		// Drain the completion handlers of the now-settled callback promise before the
-		// mocks are restored (the race above already settled on the deadline).
-		await new Promise((resolve) => setImmediate(resolve))
-		await bounded(p, 'the mid-transaction teardown to finish').catch(() => {})
-		await bounded(closeGate, 'the background pool.close() to finish').catch(() => {})
-		setT.mock.restore()
-		clearT.mock.restore()
+		try {
+			await bounded(callbackDoneP, 'the callback to finish after the barrier opens')
+			// Drain the completion handlers of the now-settled callback promise before the
+			// mocks are restored (the race above already settled on the deadline).
+			await new Promise((resolve) => setImmediate(resolve))
+			await bounded(p, 'the mid-transaction teardown to finish')
+			await bounded(closeGate, 'the background pool.close() to finish')
+		} catch (err) {
+			cleanupFailed = true
+			cleanupErr = err
+		} finally {
+			setT.mock.restore()
+			clearT.mock.restore()
+		}
+		// The callback's exit is the one thing the main checks above cannot observe (p
+		// settles on the deadline race regardless), so a timeout here must fail the test
+		// even when every assertion above passed — otherwise a callback that never
+		// finishes would slip through on the swallowed catch.
+		if (!failed && cleanupFailed) throw cleanupErr
 	}
 	if (failed) throw caught
 })

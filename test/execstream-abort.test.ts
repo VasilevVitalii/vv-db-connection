@@ -37,7 +37,12 @@ class FakeRequest {
 		this.handlers.set(event, list)
 	}
 	private emit(event: string, ...args: any[]): void {
-		for (const cb of this.handlers.get(event) ?? []) cb(...args)
+		const list = this.handlers.get(event) ?? []
+		// A real EventEmitter (and the driver's request) throws when 'error' is emitted with
+		// no listener; silently dropping it would let a hard-close scenario pass even after the
+		// adapter removed its 'error' handler — the exact regression these tests guard against.
+		if (list.length === 0 && event === 'error') throw args[0] instanceof Error ? args[0] : new Error(String(args[0]))
+		for (const cb of list) cb(...args)
 	}
 	cancel(): void { this.onCancel() }
 	query(_q: string): void {

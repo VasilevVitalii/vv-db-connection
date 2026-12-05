@@ -793,11 +793,12 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	let resolveQuery!: (value: unknown) => void
 	const gate = new Promise((resolve) => { resolveQuery = resolve })
 	let released = 0
+	let releasedArg: boolean | undefined
 	let releasedSig!: () => void
 	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
 	let destroyed = 0
 	const fakeClient = Object.assign(new EventEmitter(), {
-		release: (): void => { released += 1; releasedSig() },
+		release: (err?: boolean): void => { released += 1; releasedArg = err; releasedSig() },
 		query: (): unknown => gate,
 		connection: { stream: { destroy(): void { destroyed += 1 } } },
 	})
@@ -828,6 +829,10 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 
 		assert.equal(destroyed, 1)
 		assert.equal(released, 1)
+		// The dropped client must be culled, not returned: release(true) removes it from the
+		// pool. A mock that ignores the argument would pass even if the adapter released the
+		// torn-down client as healthy (release(false)), poisoning the next borrower.
+		assert.equal(releasedArg, true, 'the single release() must cull the client (release(true))')
 		// The active-query handler must be removed and replaced by the safe no-op: an adapter
 		// that kept the original handler would still satisfy a bare listenerCount >= 1, but the
 		// original handler is tied to the finished query and must not be the one catching the
