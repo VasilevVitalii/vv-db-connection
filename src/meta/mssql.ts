@@ -418,6 +418,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			`SELECT s.name AS schema_name, i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_primary,
 			        c.name AS column_name, ic.is_descending_key AS is_descending,
 			        i.type AS index_type, ic.key_ordinal AS key_ordinal, ic.index_column_id AS index_column_id,
+			        i.has_filter AS has_filter, i.filter_definition AS filter_definition,
 			        ${csSelect}
 			 FROM sys.indexes i
 			 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
@@ -437,7 +438,19 @@ export const mssqlCatalog: CatalogAdapter = {
 			let e = map.get(name)
 			if (!e) {
 				e = {
-					info: { name, schema: S(r, 'schema_name'), unique: B(r, 'is_unique'), primary: B(r, 'is_primary'), columns: [] },
+					info: {
+						name,
+						schema: S(r, 'schema_name'),
+						unique: B(r, 'is_unique'),
+						primary: B(r, 'is_primary'),
+						columns: [],
+						// Фильтрованный индекс (sys.indexes.has_filter): индексирует только строки,
+						// удовлетворяющие WHERE-предикату. Признак хранится отдельно от выражения —
+						// filter_definition может быть null даже при has_filter=1 (нет прав
+						// VIEW DEFINITION на таблицу).
+						filtered: B(r, 'has_filter'),
+						filterDefinition: S(r, 'filter_definition'),
+					},
 					indexType: N(r, 'index_type') ?? 0,
 					rows: [],
 				}

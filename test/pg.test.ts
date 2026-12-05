@@ -1252,6 +1252,7 @@ test('pg: BEGIN ATOMIC ... END body is not mistaken for a transaction-control st
 	const ddls = [
 		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END',
 		'CREATE FUNCTION g(x int) RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; SELECT 2; END',
+		'CREATE PROCEDURE p() LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END',
 	]
 	const r = await adapter.execTxDynamic(async (exec) => {
 		for (const ddl of ddls) await exec(ddl, [])
@@ -1393,12 +1394,56 @@ test('pg: an identifier ending in BEGIN followed by ATOMIC does not hide a later
 	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
 })
 
-// scan-20261205-0012 #20: the quoted-name branches compared SET/SESSION/LOCAL/RESET case-
-// sensitively (PostgreSQL accepts any casing of those keywords), so `set "standard_conforming_
-// strings" = off` slipped through and flipped the mode. The keywords must match case-
-// insensitively while the quoted name stays exact: a differently-cased quoted identifier is a
-// different parameter and must NOT be rejected.
-test('pg: SET/RESET keywords are case-insensitive around a quoted name (#20)', async (t) => {
+// scan-20261205-0013 #19: BEGIN ATOMIC used to open a routine body at any non-first position,
+// so in `SELECT begin atomic FROM t` (a column named `begin` and its alias `atomic`) the
+// scanner swallowed the later ';' and the trailing COMMIT that ends the managed transaction
+// slipped through to the driver. A BEGIN ATOMIC must open a body ONLY after a CREATE FUNCTION
+// / CREATE PROCEDURE header; anywhere else the words are ordinary identifiers and the COMMIT
+// must still surface as tx control.
+test('pg: BEGIN ATOMIC outside a CREATE routine does not hide a later COMMIT (#19)', async (t) => {
+	let commitSent = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitSent += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') return { rows: [], rowCount: null, command: 'ROLLBACK' }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	let caught: { kind?: string; message?: string } | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		try {
+			// `begin` is a column and `atomic` its alias - NOT a routine body - so the trailing
+			// COMMIT must be read as tx control and rejected.
+			await exec('SELECT begin atomic FROM t; COMMIT', [])
+		} catch (err) {
+			caught = err as { kind?: string; message?: string }
+		}
+		return undefined
+	})
+
+	assert.ok(caught, 'exec() must reject the batch whose COMMIT follows BEGIN ATOMIC-looking identifiers')
+	assert.equal(caught!.kind, 'tx')
+	assert.match(caught!.message ?? '', /transaction-control statement \(COMMIT\)/)
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx', 'the transaction reports the tx-control rejection')
+	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
+})
+
+// scan-20261205-0012 #20 / scan-20261205-0013 #20: SET/SESSION/LOCAL/RESET keywords are matched
+// case-insensitively (PostgreSQL accepts any casing), and so is the quoted name - PostgreSQL
+// resolves a GUC parameter name without regard to ASCII case even for a quoted identifier, so
+// `SET "STANDARD_CONFORMING_STRINGS" = off` is still the pinned parameter and must be rejected,
+// not smuggled past the guard.
+test('pg: quoted parameter names are matched ASCII case-insensitively (#20)', async (t) => {
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	let connected = 0
 	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
@@ -1408,6 +1453,12 @@ test('pg: SET/RESET keywords are case-insensitive around a quoted name (#20)', a
 		'SET local "standard_conforming_strings" TO off',
 		'rEsEt "standard_conforming_strings"',
 		'RESET session "standard_conforming_strings"',
+		// A quoted name in a different ASCII casing is the SAME GUC parameter: GUC names are
+		// looked up case-insensitively even when quoted, so these must be rejected too.
+		'SET "STANDARD_CONFORMING_STRINGS" = off',
+		'SET "Standard_Conforming_Strings" TO off',
+		'RESET "STANDARD_CONFORMING_STRINGS"',
+		'RESET session "Standard_Conforming_Strings"',
 	]) {
 		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
 		await adapter.execStream(sql, [], (e) => events.push(e))
@@ -1417,17 +1468,37 @@ test('pg: SET/RESET keywords are case-insensitive around a quoted name (#20)', a
 		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
 	}
 	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
+})
 
-	// A differently-cased QUOTED identifier is a different parameter (quoted identifiers are
-	// case-sensitive), so it must NOT be rejected - it reaches connect() like any other query.
-	{
+// scan-20261205-0013 #20: RESET ALL was checked without a right token boundary, so a RESET of
+// a different parameter whose name merely STARTS with "all" (e.g. RESET allocation) was wrongly
+// blocked. ALL must be recognised only as a standalone keyword: RESET ALL is rejected, but a
+// RESET of another parameter reaches connect().
+test('pg: RESET ALL is a whole keyword; RESET of another parameter is not blocked (#20)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	// RESET ALL (any casing, optional SESSION/LOCAL) reverts standard_conforming_strings: reject.
+	for (const sql of ['RESET ALL', 'reset all', 'RESET SESSION ALL', 'RESET local all']) {
 		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
-		await adapter.execStream('SET "STANDARD_CONFORMING_STRINGS" = off', [], (e) => events.push(e))
-		assert.equal(events.length, 1)
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
 		assert.equal(events[0]!.kind, 'finish')
-		assert.doesNotMatch(events[0]!.error?.message ?? '', /pinned/, 'a differently-cased quoted name is a different parameter')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
 	}
-	assert.equal(connected, 1, 'only the differently-cased quoted name reached connect()')
+	assert.equal(connected, 0, 'RESET ALL is rejected before connect()')
+
+	// RESET of a different parameter whose name merely starts with "all" is NOT standard_
+	// conforming_strings: it must reach connect(), not be blocked as a phantom RESET ALL.
+	for (const sql of ['RESET allocation', 'RESET all_something']) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: a different parameter must not be rejected`)
+	}
+	assert.equal(connected, 2, 'only the different parameters reached connect()')
 })
 
 // scan-20261205-0012 #21: connectTimeout was passed to pg-pool as connectionTimeoutMillis, which

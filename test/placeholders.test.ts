@@ -393,3 +393,27 @@ test('pg: a private-use identifier that resembles a mask token is not skipped', 
 	const { masked, restore, skip } = maskPgBlockComments(sql)
 	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), 'SELECT arr[\uE00012\uE000:hi] , @a')
 })
+
+// scan-20261205-0013 #8: operand position was still read off the last significant token, so
+// in ARRAY[EXTRACT(YEAR FROM :d)] the keyword FROM (an argument of EXTRACT(YEAR FROM x),
+// not an operand keyword) cleared operandExpected and :d was left as a slice separator,
+// unbound. Parenthesis depth is tracked now: a colon inside a nested call is never the
+// slice separator, so :d binds, while the separator still applies at the subscript's own
+// level.
+test('pg: a bind inside a nested call in brackets is not a slice separator', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[EXTRACT(YEAR FROM :d)]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[EXTRACT(YEAR FROM @d)]')
+	// The slice separator still applies outside the call, at the subscript's own level.
+	assert.equal(mapPlaceholders('SELECT arr[EXTRACT(YEAR FROM :d):hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[EXTRACT(YEAR FROM @d):hi]')
+	// A parenthesised lower bound closes before the separator: hi is still a column.
+	assert.equal(mapPlaceholders('SELECT arr[(lo):hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[(lo):hi]')
+})
+
+// scan-20261205-0013 #9: the maskTokenEnd heuristic fallback is gone. Without the masker's
+// own `skip` closure, mapPlaceholders must NOT recognize any <sep><digits><sep> run as a
+// mask: a private-use char is a legal pg identifier byte, so \uE00012\uE000 as a slice
+// lower bound stays an identifier and the upper-bound :hi is the separator (only :a binds).
+// Callers that mask MUST pass skip from the same maskBlockComments call.
+test('pg: without skip, a private-use identifier is never a mask token', () => {
+	const sql = 'SELECT arr[\uE00012\uE000:hi] , :a'
+	assert.equal(mapPlaceholders(sql, toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\uE00012\uE000:hi] , @a')
+})

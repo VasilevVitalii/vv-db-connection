@@ -229,7 +229,12 @@ function fbDataType(fieldType: number | null, subType: number | null): string {
 		case 25:
 			return 'decfloat34'
 		case 261:
-			return subType === 1 ? 'blob sub_type text' : subType === 0 ? 'blob sub_type binary' : 'blob'
+			// BLOB: subtype 0 — binary, 1 — text; пользовательские (ненулевые, отличные от 1)
+			// подтипы сохраняем числом, чтобы не терять семантику; без значения — blob.
+			if (subType === 1) return 'blob sub_type text'
+			if (subType === 0) return 'blob sub_type binary'
+			if (subType == null) return 'blob'
+			return `blob sub_type ${subType}`
 		default:
 			return fieldType == null ? 'unknown' : `type_${fieldType}`
 	}
@@ -645,6 +650,8 @@ export const fbCatalog: CatalogAdapter = {
 	async listIndexes(db, o) {
 		const name = await resolveRelationName(db, o, o.table)
 		if (!name.ok) return name
+		// Неактивные индексы (RDB$INDEX_INACTIVE=1) не выдаём за обычные: как mssql/pg,
+		// контракт описывает только действующие индексы, поэтому фильтруем их в SQL.
 		const [rows, pkIdx] = await Promise.all([
 			queryRows(
 				db,
@@ -654,6 +661,7 @@ export const fbCatalog: CatalogAdapter = {
 				 FROM RDB$INDICES idx
 				 LEFT JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = idx.RDB$INDEX_NAME
 				 WHERE idx.RDB$RELATION_NAME = :table
+				   AND (idx.RDB$INDEX_INACTIVE IS NULL OR idx.RDB$INDEX_INACTIVE = 0)
 				 ORDER BY idx.RDB$INDEX_NAME, iseg.RDB$FIELD_POSITION`,
 				[p('table', name.result)],
 				o,

@@ -871,9 +871,12 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 })
 
 // A ping that never answers (the half-open socket itself) must be cut off by its own 5s
-// deadline, not wait out the 30s hard deadline: the timeout releases the waiter on the spot
-// even though the abort it sends out is ignored and the adapter never resolves.
-test('a never-answering liveness ping is cut off at its deadline', async (t) => {
+// deadline, not wait out the 30s hard deadline: the timeout releases the ping's waiter on
+// the spot. But the timeout condemns the socket, so the facade withholds the query until the
+// adapter confirms its teardown - and a socket that never answers also never tears down, so
+// the confirmation never arrives; once the orphan grace passes the query is failed with a
+// connection error instead of being run on the half-open socket.
+test('a never-answering liveness ping is cut off at its deadline and fails the query when teardown is unconfirmed', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
 	enableTimers(t, ['setTimeout'])
@@ -890,11 +893,14 @@ test('a never-answering liveness ping is cut off at its deadline', async (t) => 
 		close: async () => {},
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
+	const dbAny = db as unknown as { _livenessTimeoutMs: number; _orphanGraceMs: number; _adapter: () => Promise<IDbAdapter> }
+	dbAny._livenessTimeoutMs = 30
+	dbAny._orphanGraceMs = 40
+	dbAny._adapter = async () => adapter()
 
 	now = 31_000 // idle: the ping fires and never answers
 	const armedDeadline = observeTimerRegistrations(30)
+	const armedGrace = observeTimerRegistrations(40)
 	const p = db.exec('SELECT 2', [])
 	p.catch(() => {})
 	await waitFor(() => armedDeadline() > 0, 'the ping deadline timer to be armed')
@@ -904,11 +910,20 @@ test('a never-answering liveness ping is cut off at its deadline', async (t) => 
 	t.mock.timers.tick(29)
 	await flushMicrotasks() // let any promise continuations run before asserting the hold
 	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the query is still withheld a moment before the deadline')
-	// ...and exactly at the deadline the timeout releases the waiter and the query runs.
+	// ...at the deadline the timeout releases the ping's waiter, but the socket was condemned:
+	// the query is now withheld until the adapter confirms its teardown, not run on the spot.
 	t.mock.timers.tick(1)
-	const r = await settleWithin(p, 'the query to run once the deadline fires')
-	assert.equal(r.ok, true, 'the ping timeout must be swallowed, the real query runs')
-	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the query runs only once the deadline fires')
+	await flushMicrotasks()
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the query stays withheld after the deadline while teardown is unconfirmed')
+	// The confirmation bound (and the orphan-slot grace) is armed...
+	await waitFor(() => armedGrace() > 0, 'the confirmation/grace timer to be armed')
+	// ...and the adapter never settles, so the confirmation never arrives: once the grace
+	// passes the query fails with a connection error, and the real query never ran.
+	t.mock.timers.tick(40)
+	const r = await settleWithin(p, 'the query to fail once the confirmation times out')
+	assert.equal(r.ok, false, 'an unconfirmed condemnation must fail the query')
+	assert.equal(r.error?.kind, 'connect', 'the failure is reported as a connection error')
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the query never ran on the half-open socket')
 })
 
 // A ping answered with a query error is NOT proof of health: the probe could not be
@@ -1158,24 +1173,39 @@ test('a timed-out ping does not spawn a second probe over the unfinished one', a
 		close: async () => {},
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
+	const dbAny = db as unknown as { _livenessTimeoutMs: number; _orphanGraceMs: number; _adapter: () => Promise<IDbAdapter> }
+	dbAny._livenessTimeoutMs = 30
+	dbAny._orphanGraceMs = 40
+	dbAny._adapter = async () => adapter()
 
 	now = 31_000
 	const armedDeadline = observeTimerRegistrations(30)
-	const r1 = db.exec('SELECT 2', []) // idle -> ping; the ping hangs, so its deadline releases the waiter
+	const armedGrace = observeTimerRegistrations(40)
+	const r1 = db.exec('SELECT 2', []) // idle -> ping; the ping hangs, so its deadline ends the probe
 	r1.catch(() => {})
 	await waitFor(() => armedDeadline() > 0, 'the ping deadline timer to be armed')
-	t.mock.timers.tick(30) // ping deadline (livenessTimeoutMs) fires, releasing the waiter
-	assert.equal((await settleWithin(r1, 'the query to run once the deadline fires')).ok, true)
-	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the idle clock fired exactly one ping')
-
-	// The timed-out ping's adapter call is still unfinished (hanging forever): advance the
-	// idle clock past the threshold so a second probe WOULD fire if the slot were free, and
-	// prove the unfinished first probe (grace not passed) still blocks it.
+	t.mock.timers.tick(30) // ping deadline (livenessTimeoutMs) fires, condemning the socket
+	// The timed-out ping's adapter call is still unfinished (hanging forever), so the slot is
+	// still held and the confirmation still outstanding: advance the idle clock past the
+	// threshold and issue a second query. It must not spawn a second probe over the unfinished
+	// one - it joins the still-pending first probe's outcome instead.
 	now = 70_000
-	await settleWithin(db.exec('SELECT 3', []), 'the query to run without a second probe')
+	const r2 = db.exec('SELECT 3', [])
+	r2.catch(() => {})
+	await flushMicrotasks()
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'no second probe while the first is still unfinished')
+
+	// The first probe never settles, so its condemnation is never confirmed: once the grace
+	// passes, both the withheld query and the joining query fail with a connection error
+	// (and the slot is released).
+	await waitFor(() => armedGrace() > 0, 'the confirmation/grace timer to be armed')
+	t.mock.timers.tick(40)
+	const rr1 = await settleWithin(r1, 'the withheld query to fail once the confirmation times out')
+	assert.equal(rr1.ok, false, 'an unconfirmed condemnation must fail the withheld query')
+	assert.equal(rr1.error?.kind, 'connect', 'the failure is reported as a connection error')
+	const rr2 = await settleWithin(r2, 'the joining query to fail with the shared ping')
+	assert.equal(rr2.ok, false, 'a query joining an unconfirmed condemnation must also fail')
+	assert.equal(rr2.error?.kind, 'connect', 'the joining failure is also a connection error')
 })
 
 // A query that started BEFORE a suspicion was raised must not clear it when it later
@@ -1297,8 +1327,10 @@ test('a timed-out query holds its slot until the adapter call settles', async (t
 })
 
 // A probe that timed out and whose adapter call hangs (a driver stuck in cancel) must not
-// block close(): the probe's own deadline already released its waiter, and close() tears
-// the whole connection down rather than waiting on the orphaned probe.
+// block close(): the probe's own deadline already ended the probe, and close() tears the
+// whole connection down rather than waiting on the orphaned probe. The query itself was
+// withheld (the condemned socket never confirmed its teardown), so it fails with a
+// connection error - but close() still returns without waiting on the hanging adapter call.
 test('close() returns while a timed-out probe still hangs', async (t) => {
 	let now = 0
 	t.mock.method(performance, 'now', () => now)
@@ -1319,17 +1351,20 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 	// Substitute the factory, not _adapter: the real _adapter caches its result in
 	// _adapterPromise, and close() keys off that promise. Overriding _adapter alone would
 	// leave _adapterPromise unset, making close() a no-op and this test vacuous.
-	;(db as unknown as { _livenessTimeoutMs: number })._livenessTimeoutMs = 30
-	;(db as unknown as { _createAdapter: () => Promise<IDbAdapter> })._createAdapter = async () => adapter()
+	const dbAny = db as unknown as { _livenessTimeoutMs: number; _orphanGraceMs: number; _createAdapter: () => Promise<IDbAdapter>; _probesInFlight: number }
+	dbAny._livenessTimeoutMs = 30
+	dbAny._orphanGraceMs = 30
+	dbAny._createAdapter = async () => adapter()
 
 	now = 31_000
-	const r = await db.exec('SELECT 2', []) // pings, times out at the deadline, query runs
-	assert.equal(r.ok, true)
-	// The ping really ran (its adapter call still hangs) and the real query followed it.
-	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'], 'the ping ran first, then the query')
-	assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'the orphaned probe is still in flight')
+	const r = await db.exec('SELECT 2', []) // pings, times out, teardown never confirmed -> fails
+	assert.equal(r.ok, false, 'the query fails when the condemned socket never confirms its teardown')
+	assert.equal(r.error?.kind, 'connect', 'the failure is reported as a connection error')
+	// The ping really ran (its adapter call still hangs) and the real query never followed it.
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the ping ran first and the query never ran on the half-open socket')
+	assert.equal(dbAny._probesInFlight, 0, 'the grace released the orphaned probe slot')
 
-	// The probe's adapter call is still hanging. close() must not wait on it: race it
+	// The probe's adapter call is STILL hanging. close() must not wait on it: race it
 	// against a real timer (performance.now is mocked, so the wall clock is the timer).
 	// settleWithin clears its watchdog in a finally, so even if close() rejects the timer
 	// cannot linger and hold the process open.
@@ -1541,7 +1576,9 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 		close: async () => {},
 	})
 
-	// P1: the first idle query pings, the ping hangs and times out, then its grace starts.
+	// P1: the first idle query pings, the ping hangs and times out, condemning the socket.
+	// The query is withheld (the teardown is never confirmed until the gate opens), so its
+	// grace passes first and the query fails - then the gate opens (P1 settles late).
 	const armed20 = observeTimerRegistrations(20)
 	const armed60 = observeTimerRegistrations(60)
 	let primaryError: unknown
@@ -1551,11 +1588,14 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 		const p1 = db.exec('SELECT 1', [])
 		p1.catch(() => {})
 		await waitFor(() => armed20() > 0, 'the P1 ping deadline timer to be armed')
-		t.mock.timers.tick(20) // P1 ping deadline fires, releasing the waiter
-		assert.equal((await settleWithin(p1, 'the query to run once the P1 deadline fires')).ok, true)
+		t.mock.timers.tick(20) // P1 ping deadline fires, condemning the socket
+		await flushMicrotasks()
 		assert.equal(dbAny._probesInFlight, 1, 'P1 is in flight until its grace passes')
 		await waitFor(() => armed60() > 0, 'the P1 grace timer to be armed')
-		t.mock.timers.tick(60) // P1 grace expires
+		t.mock.timers.tick(60) // P1 grace expires: slot released, confirmation bound reached
+		const r1 = await settleWithin(p1, 'the P1 query to fail once the confirmation times out')
+		assert.equal(r1.ok, false, 'P1 query fails when its teardown is unconfirmed')
+		assert.equal(r1.error?.kind, 'connect', 'P1 failure is a connection error')
 		assert.equal(dbAny._probesInFlight, 0, 'P1 grace released its flight slot')
 
 		// P2: a second idle query pings again; the ping hangs and times out but stays in flight
@@ -1564,8 +1604,8 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 		const p2 = db.exec('SELECT 2', [])
 		p2.catch(() => {})
 		await waitFor(() => armed20() >= 2, 'the P2 ping deadline timer to be armed')
-		t.mock.timers.tick(20) // P2 ping deadline fires, releasing the waiter
-		assert.equal((await settleWithin(p2, 'the query to run once the P2 deadline fires')).ok, true)
+		t.mock.timers.tick(20) // P2 ping deadline fires, condemning the socket
+		await flushMicrotasks()
 		assert.equal(dbAny._probesInFlight, 1, 'P2 is in flight')
 
 		// P1 finally settles, late. It must not release P2's slot.
@@ -1588,15 +1628,23 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	}
 	if (failed) throw primaryError
 
-	// P3 must not start while P2 is still in flight: the next query runs without a ping.
+	// P3 must not start while P2 is still in flight: the next query joins P2's still-pending
+	// ping (no third ping), and fails together with P2 once its confirmation times out.
 	now = 100_000
-	await settleWithin(db.exec('SELECT 3', []), 'SELECT 3 to run without a ping while P2 is in flight')
+	const r3 = db.exec('SELECT 3', [])
+	r3.catch(() => {})
+	await flushMicrotasks()
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 2, 'no third ping while P2 is in flight')
 
-	// Once P2's grace passes, liveness is unblocked and the next idle query pings.
+	// Once P2's grace passes, liveness is unblocked and P2's confirmation fails: both P2's own
+	// query and the joining SELECT 3 fail, then the next idle query pings again.
 	await waitFor(() => armed60() >= 2, 'the P2 grace timer to be armed')
 	t.mock.timers.tick(60) // P2 grace expires
 	assert.equal(dbAny._probesInFlight, 0, 'P2 grace released its flight slot')
+	const rr3 = await settleWithin(r3, 'the joining SELECT 3 to fail with P2')
+	assert.equal(rr3.ok, false, 'a query joining an unconfirmed condemnation must fail')
+	assert.equal(rr3.error?.kind, 'connect', 'the joining failure is a connection error')
+	await flushMicrotasks() // let P2's own query also release its slot before the next ping
 	now = 150_000
 	await settleWithin(db.exec('SELECT 4', []), 'SELECT 4 to run with a ping once P2 grace passes')
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 3, 'P3 starts only after P2 grace')
@@ -2061,4 +2109,122 @@ test('dbTitle prints a named mssql instance without a port', () => {
 		dbTitle({ kind: 'mssql', server: 'dbsrv', port: 1499, auth: { kind: 'mssql', user: 'u', password: 'p' } }),
 		'dbsrv:1499 [default]',
 	)
+})
+
+// scan-20261205-0013 #2: version() used to run the fallback query for ANY kind:'query'
+// failure, but a connection loss reported under kind 'query' (FB_CONN_LOST / CONNECTION_LOST)
+// is a dead socket, not a permission problem: the fallback would fail the same way, so the
+// original failure must be returned untouched and the fallback must not run.
+test('version does not fall back on a query-kind connection loss', async (t) => {
+	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
+	for (const code of ['FB_CONN_LOST', 'CONNECTION_LOST'] as const) {
+		const originalError: TDbError = { message: 'connection lost', kind: 'query', code }
+		const exec = t.mock.method(db, 'exec', async () => ({ ok: false, error: originalError }) as TResult<TDbRes[], TDbError>)
+		const v = await db.version()
+		assert.equal(v.ok, false)
+		assert.deepEqual(v.error, originalError, `${code} must be returned untouched`)
+		assert.equal(exec.mock.callCount(), 1, `the fallback must not run on ${code}`)
+		exec.mock.restore()
+	}
+})
+
+// scan-20261205-0013 #2 (counterpart): a connection loss under kind 'query' must flag the
+// connection suspect through the SAME predicate the auto-probe uses - a dead socket surfaced
+// as a query failure is not a plain SQL error, so the next query re-probes instead of
+// reusing it.
+test('a query-kind connection loss flags the connection suspect', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	const calls: string[] = []
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
+			calls.push(query)
+			if (query === 'SELECT A') {
+				cb({ kind: 'finish', error: { message: 'pg: connection lost', kind: 'query', code: 'CONNECTION_LOST' } })
+				return
+			}
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	const rA = await db.exec('SELECT A', [])
+	assert.equal(rA.ok, false)
+	assert.equal(rA.error?.kind, 'query', 'the failure surfaces with its own query kind')
+	assert.equal((db as unknown as { _suspect: boolean })._suspect, true, 'a query-kind connection loss flags the connection suspect')
+
+	// The next query must re-probe the suspect connection instead of reusing the dead socket.
+	now = 31_000
+	const rB = await db.exec('SELECT B', [])
+	assert.equal(rB.ok, true)
+	assert.deepEqual(calls, ['SELECT A', 'SELECT 1 AS p', 'SELECT B'], 'the next query pings before reusing the suspect connection')
+})
+
+// scan-20261205-0013 #3: a rowsAffected event landing after a SELECT result (which has a
+// non-empty schema and no counter) belongs to a following DML statement, not to the SELECT.
+// The schema boundary must split them into two results instead of misattributing the count
+// to the SELECT and dropping the separate DML result.
+test('exec() separates a rowsAffected after a SELECT result into its own result', async (t) => {
+	const db = new DbConnection(unknown)
+	t.mock.method(db, 'execStream', async (_q: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
+		cb({ kind: 'schema', schema: [{ name: 'id', kind: 'int' }] })
+		cb({ kind: 'row', row: { id: 1 } })
+		cb({ kind: 'rowsAffected', count: 3 })
+		cb({ kind: 'finish' })
+	})
+	const r = await db.exec('SELECT 1; UPDATE t SET x = 1', [])
+	assert.equal(r.ok, true)
+	if (!r.ok) return
+	assert.equal(r.result.length, 2, 'the SELECT result and the DML count must be two separate results')
+	assert.deepEqual(r.result[0]!.schema, [{ name: 'id', kind: 'int' }])
+	assert.deepEqual(r.result[0]!.rows, [{ id: 1 }])
+	assert.equal(r.result[0]!.rowsAffected, undefined, 'the SELECT result must not carry the DML count')
+	assert.deepEqual(r.result[1]!.schema, [])
+	assert.deepEqual(r.result[1]!.rows, [])
+	assert.equal(r.result[1]!.rowsAffected, 3, 'the DML count lands on its own result')
+})
+
+// scan-20261205-0013 #4: the external-abort handler used to read signal.reason BEFORE
+// calling finishEarly(), so a hostile reason getter that throws stopped the cancellation
+// from reaching the adapter and left the call with no finish (an unhandled exception). The
+// reason must be read once under guard, so the internal signal still fires and the call
+// still ends as aborted.
+test('an external abort with a throwing reason getter still cancels the stream', { timeout: 5_000 }, async () => {
+	const controller = new AbortController()
+	Object.defineProperty(controller.signal, 'reason', {
+		get() { throw new Error('hostile reason getter') },
+		configurable: true,
+	})
+	let internalFired = false
+	let release!: () => void
+	const gate = new Promise<void>((r) => { release = r })
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (_q: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void, signal?: AbortSignal) => {
+			signal?.addEventListener('abort', () => { internalFired = true }, { once: true })
+			await gate
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	const p = db.exec('SELECT 1', [], { signal: controller.signal })
+	p.catch(() => {})
+	let r: TResult<TDbRes[], TDbError> | undefined
+	try {
+		await flushMicrotasks() // the adapter starts and subscribes to the internal signal
+		controller.abort(new Error('cancelled by caller'))
+		r = await settleWithin(p, 'the aborted call to settle')
+		assert.equal(r.ok, false)
+		assert.equal(r.error?.kind, 'aborted', 'the call ends as aborted, not as an unhandled exception')
+		assert.equal(internalFired, true, 'the internal signal must still fire despite the throwing reason getter')
+	} finally {
+		release() // let the gated adapter call settle so its slot and orphan grace are cleaned up
+		await flushMicrotasks()
+	}
 })

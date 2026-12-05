@@ -369,15 +369,16 @@ test('meta pg: relname/nspname сравниваются как text (без об
 // #23 (listForeignKeys): стороны FK сравниваются как text.
 test('meta pg: listForeignKeys сравнивает имена сторон как text', async () => {
 	const sqlLog: string[] = []
-	const db = metaDb('pg', [[], []], sqlLog)
+	const db = metaDb('pg', [[{ version_num: 150000 }], [], []], sqlLog)
 	const r = await pgCatalog.listForeignKeys(db, { schema: 's', table: 't' })
 	assert.ok(r.ok)
-	assert.ok(sqlLog[0]!.includes('n1.nspname::text = :schema'))
-	assert.ok(sqlLog[0]!.includes('c1.relname::text = :table'))
-	assert.ok(sqlLog[0]!.includes('n2.nspname::text = :schema'))
-	assert.ok(sqlLog[0]!.includes('c2.relname::text = :table'))
-	assert.ok(!sqlLog[0]!.includes('n1.nspname = :schema'))
-	assert.ok(!sqlLog[0]!.includes('c1.relname = :table'))
+	assert.ok(sqlLog[0]!.includes('server_version_num'))
+	assert.ok(sqlLog[1]!.includes('n1.nspname::text = :schema'))
+	assert.ok(sqlLog[1]!.includes('c1.relname::text = :table'))
+	assert.ok(sqlLog[1]!.includes('n2.nspname::text = :schema'))
+	assert.ok(sqlLog[1]!.includes('c2.relname::text = :table'))
+	assert.ok(!sqlLog[1]!.includes('n1.nspname = :schema'))
+	assert.ok(!sqlLog[1]!.includes('c1.relname = :table'))
 })
 
 // #24: ON DELETE SET NULL (col)/SET DEFAULT (col) хранит список колонок в
@@ -385,6 +386,7 @@ test('meta pg: listForeignKeys сравнивает имена сторон ка
 test('meta pg: FK с ON DELETE SET NULL (col) возвращает список колонок', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[
 			{ name: 'fk_set', schema_name: 'public', table_name: 'child', referenced_schema: 'public', referenced_table: 'parent', on_delete: 'n', on_update: 'a', on_delete_cols: ['x', 'y'] },
 			{ name: 'fk_plain', schema_name: 'public', table_name: 'child', referenced_schema: 'public', referenced_table: 'parent', on_delete: 'c', on_update: 'a', on_delete_cols: null },
@@ -396,7 +398,7 @@ test('meta pg: FK с ON DELETE SET NULL (col) возвращает список 
 	], sqlLog)
 	const r = await pgCatalog.listForeignKeys(db, {})
 	assert.ok(r.ok)
-	assert.ok(sqlLog[0]!.includes('confdelsetcols'))
+	assert.ok(sqlLog[1]!.includes('confdelsetcols'))
 	assert.deepEqual(r.result.find((f) => f.name === 'fk_set')!.onDeleteColumns, ['x', 'y'])
 	assert.equal(r.result.find((f) => f.name === 'fk_plain')!.onDeleteColumns, null)
 })
@@ -449,6 +451,157 @@ test('meta DbMeta: listConstraints сортирует по имени, зате�
 	const r = await m.listConstraints({ schema: 'dbo', table: 't', type: 'check' })
 	assert.ok(r.ok)
 	assert.deepEqual(r.result.map((c) => `${c.schema}:${c.name}`), ['ALPHA:CK_OTHER', 'ALPHA:CK_SAME', 'ZETA:CK_SAME'])
+})
+
+// ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #22–#29 (scan-20261205-0013).
+// ---------------------------------------------------------------------------
+
+// #22: ALL_INDEXES.INDEX_TYPE='LOB' — служебные индексы хранения LOB-колонок; их не
+// должно быть в списке пользовательских индексов — исключаем в SQL.
+test('meta ora: listIndexes исключает служебные LOB-индексы', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[],
+		[],
+		[],
+	], sqlLog)
+	const r = await oraCatalog.listIndexes(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[2]!.includes("i.index_type <> 'LOB'"))
+})
+
+// #23: SYS_OP_DESCEND("col") восстанавливает имя колонки только при реальном DESC и
+// точном совпадении с реальной колонкой таблицы — те же проверки, что и для простого
+// идентификатора "col". Иначе (не DESC или колонка не из таблицы) — name: null.
+test('meta ora: SYS_OP_DESCEND восстанавливается только при DESC и реальной колонке', async () => {
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ owner: 'APP', name: 'IX_DESC_OK', uniqueness: 'NONUNIQUE', column_name: 'SYS_NC00001$', descend: 'DESC', expr_position: 1, column_expression: 'SYS_OP_DESCEND("DK")', col_table_owner: 'APP', col_table_name: 'T' },
+			{ owner: 'APP', name: 'IX_ASC', uniqueness: 'NONUNIQUE', column_name: 'SYS_NC00001$', descend: 'ASC', expr_position: 1, column_expression: 'SYS_OP_DESCEND("DK")', col_table_owner: 'APP', col_table_name: 'T' },
+			{ owner: 'APP', name: 'IX_OTHER_COL', uniqueness: 'NONUNIQUE', column_name: 'SYS_NC00001$', descend: 'DESC', expr_position: 1, column_expression: 'SYS_OP_DESCEND("NOPE")', col_table_owner: 'APP', col_table_name: 'T' },
+		],
+		[],
+		[{ name: 'DK' }],
+	])
+	const r = await oraCatalog.listIndexes(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.find((x) => x.name === '"APP"."IX_DESC_OK"')!.columns[0]!.name, 'DK')
+	assert.equal(r.result.find((x) => x.name === '"APP"."IX_ASC"')!.columns[0]!.name, null)
+	assert.equal(r.result.find((x) => x.name === '"APP"."IX_OTHER_COL"')!.columns[0]!.name, null)
+})
+
+// #24: pg_constraint.confdelsetcols появился только в PG 15; на PG 14 ссылка на колонку
+// роняла бы listForeignKeys. На <15 on_delete_cols подменяется NULL без обращения к колонке.
+test('meta pg: listForeignKeys на PG 14 не обращается к confdelsetcols', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 140000 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, {})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[0]!.includes('server_version_num'))
+	assert.ok(!sqlLog[1]!.includes('confdelsetcols'))
+	assert.ok(sqlLog[1]!.includes('CAST(NULL AS text[]) AS on_delete_cols'))
+})
+
+// #25: пользовательский подтип BLOB (ненулевой, отличный от 1) сводился к «blob» —
+// терялась семантика подтипа. Ненулевые подтипы ≠1 возвращаем как «blob sub_type N»,
+// 0/1 — binary/text, без значения — blob.
+test('meta fb: пользовательский BLOB-подтип сохраняется', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'BLOB_T', is_view: 0, comment: null }],
+		[
+			{ field_position: 0, name: 'BIN', field_type: 261, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: null, comment: null },
+			{ field_position: 1, name: 'TXT', field_type: 261, field_sub_type: 1, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: null, comment: null },
+			{ field_position: 2, name: 'USR', field_type: 261, field_sub_type: 7, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: null, comment: null },
+			{ field_position: 3, name: 'NO_SUB', field_type: 261, field_sub_type: null, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: null, comment: null },
+		],
+		[],
+		[],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'BLOB_T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, 'blob sub_type binary')
+	assert.equal(r.result.columns[1]!.dataType, 'blob sub_type text')
+	assert.equal(r.result.columns[2]!.dataType, 'blob sub_type 7')
+	assert.equal(r.result.columns[3]!.dataType, 'blob')
+})
+
+// #26: RDB$INDEX_INACTIVE не читался — неактивный индекс выдавался за обычный. Контракт
+// описывает только действующие индексы (как mssql/pg), поэтому фильтруем неактивные в SQL.
+test('meta fb: listIndexes исключает неактивные индексы', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [
+		[{ relation_name: 'T', is_view: 0 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await fbCatalog.listIndexes(db, { schema: null, table: 'T' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[1]!.includes('RDB$INDEX_INACTIVE'))
+})
+
+// #27: обычные и фильтрованные индексы были неразличимы. Признак (has_filter) и выражение
+// (filter_definition) возвращаем отдельно — определение может быть null даже при
+// has_filter=1 (нет прав VIEW DEFINITION).
+test('meta mssql: listIndexes различает обычные и фильтрованные индексы', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ has_cs: 1 }],
+		[
+			{ schema_name: 'dbo', name: 'IX_FILT', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0, has_filter: true, filter_definition: 'c IS NOT NULL' },
+			{ schema_name: 'dbo', name: 'IX_PLAIN', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0, has_filter: false, filter_definition: null },
+			{ schema_name: 'dbo', name: 'IX_FILT_HIDDEN', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0, has_filter: true, filter_definition: null },
+		],
+	], sqlLog)
+	const r = await mssqlCatalog.listIndexes(db, { schema: 'dbo', table: 't' })
+	assert.ok(r.ok)
+	assert.equal(r.result.find((x) => x.name === 'IX_FILT')!.filtered, true)
+	assert.equal(r.result.find((x) => x.name === 'IX_FILT')!.filterDefinition, 'c IS NOT NULL')
+	assert.equal(r.result.find((x) => x.name === 'IX_PLAIN')!.filtered, false)
+	assert.equal(r.result.find((x) => x.name === 'IX_PLAIN')!.filterDefinition, null)
+	assert.equal(r.result.find((x) => x.name === 'IX_FILT_HIDDEN')!.filtered, true)
+	assert.equal(r.result.find((x) => x.name === 'IX_FILT_HIDDEN')!.filterDefinition, null)
+	assert.ok(sqlLog[1]!.includes('i.has_filter'))
+	assert.ok(sqlLog[1]!.includes('i.filter_definition'))
+})
+
+// #28: quoted-имя «"CHAR"» (пользовательский тип) нижним регистром складывалось со
+// встроенным «"char"» (OID 18) и ошибочно получало string. Встроенный «"char"»
+// распознаётся только по точному написанию; любой иной quoted identifier — 'other'.
+test('meta pg: пользовательский тип «"CHAR"» не классифицируется как встроенный «"char"»', () => {
+	assert.equal(typeCategory('pg', '"char"'), 'string')
+	assert.equal(typeCategory('pg', '"char"[]'), 'string')
+	assert.equal(typeCategory('pg', '"CHAR"'), 'other')
+	assert.equal(typeCategory('pg', '"CHAR"[]'), 'other')
+	assert.equal(typeCategory('pg', '"Char"'), 'other')
+})
+
+// #29: Oracle без схемы при нескольких совпадениях одного имени возвращает ошибку
+// неоднозначности с предложением указать схему (правило закреплено в контракте types.ts).
+test('meta ora: describeTable без схемы при нескольких владельцах — ошибка неоднозначности', async () => {
+	const db = metaDb('ora', [
+		[
+			{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null },
+			{ schema_name: 'OTHER', object_name: 'T', object_type: 'TABLE', obj_comment: null },
+		],
+	])
+	const r = await oraCatalog.describeTable(db, { schema: null, table: 'T' })
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
+		assert.match(r.error.message, /pass an explicit schema/)
+	}
 })
 
 // ---------------------------------------------------------------------------

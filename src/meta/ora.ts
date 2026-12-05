@@ -500,17 +500,20 @@ export const oraCatalog: CatalogAdapter = {
 		const owner = S(obj.result, 'schema_name')
 		const tableName = S(obj.result, 'object_name')
 		const [rows, pkIdx, cols] = await Promise.all([
+			// LOB-индексы (INDEX_TYPE='LOB') — служебные индексы хранения LOB-колонок, а не
+			// пользовательские индексы: исключаем их из выборки.
 			queryRows(
 				db,
 				`SELECT i.owner AS owner, i.index_name AS name, i.uniqueness AS uniqueness,
-				        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression,
-				        ic.table_owner AS col_table_owner, ic.table_name AS col_table_name
-				 FROM all_indexes i
-				 JOIN all_ind_columns ic ON ${bin('ic.index_owner', 'i.owner')} AND ${bin('ic.index_name', 'i.index_name')}
-				 LEFT JOIN all_ind_expressions ie
-				   ON ${bin('ie.index_owner', 'i.owner')} AND ${bin('ie.index_name', 'i.index_name')} AND ie.column_position = ic.column_position
-				 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')} AND i.table_type = 'TABLE'
-				 ORDER BY i.index_name, ic.column_position`,
+			        ic.column_name AS column_name, ic.descend AS descend, ie.column_position AS expr_position, ie.column_expression AS column_expression,
+			        ic.table_owner AS col_table_owner, ic.table_name AS col_table_name
+			 FROM all_indexes i
+			 JOIN all_ind_columns ic ON ${bin('ic.index_owner', 'i.owner')} AND ${bin('ic.index_name', 'i.index_name')}
+			 LEFT JOIN all_ind_expressions ie
+			   ON ${bin('ie.index_owner', 'i.owner')} AND ${bin('ie.index_name', 'i.index_name')} AND ie.column_position = ic.column_position
+			 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')} AND i.table_type = 'TABLE'
+			   AND i.index_type <> 'LOB'
+			 ORDER BY i.index_name, ic.column_position`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
 			),
@@ -576,16 +579,19 @@ export const oraCatalog: CatalogAdapter = {
 			// кодирует как SYS_OP_DESCEND("col") — но в некоторых версиях/случаях каталог
 			// возвращает вместо обёртки простой кавычечный идентификатор "col". Обе формы
 			// по-прежнему обозначают колонку таблицы, поэтому имя восстанавливаем (а не
-			// теряем как непрозрачное выражение); простой идентификатор засчитывается только
-			// при реальном DESC и точном совпадении с реальной колонкой таблицы (не с именем
-			// из ALL_IND_COLUMNS, которое для такого ключа указывает на SYS_NC…$).
+			// теряем как непрозрачное выражение); и простая, и обёрнутая форма засчитываются
+			// только при реальном DESC и точном совпадении с реальной колонкой таблицы (не с
+			// именем из ALL_IND_COLUMNS, которое для такого ключа указывает на SYS_NC…$).
+			// Если колонку нельзя однозначно восстановить — name: null.
 			const expr = S(r, 'column_expression')
 			const exprTrim = expr?.trim() ?? ''
 			const columnName = S(r, 'column_name')
 			const isDesc = S(r, 'descend')!.toUpperCase() === 'DESC'
 			const desc = /^SYS_OP_DESCEND\("([^"]+)"\)$/i.exec(exprTrim)
 			const plainName = /^"([^"]+)"$/.exec(exprTrim)?.[1]
-			const descColumn = desc?.[1] ?? (isDesc && plainName !== undefined && tableColumns.has(plainName) ? plainName : undefined)
+			const descColumn =
+				(isDesc && desc?.[1] !== undefined && tableColumns.has(desc[1]) ? desc[1] : undefined) ??
+				(isDesc && plainName !== undefined && tableColumns.has(plainName) ? plainName : undefined)
 			// У bitmap join index ALL_IND_COLUMNS указывает на колонку присоединённой таблицы:
 			// владелец/таблица колонки отличаются от индексируемой таблицы, и плоский список
 			// локальных колонок IndexInfo не может её представить — name: null, как у выражения.

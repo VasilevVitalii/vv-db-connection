@@ -58,11 +58,11 @@ const MSSQL_COMMIT_REFUSED_CODES = new Set<number>([
 function buildMssqlQuery(query: string, params: TDbParam[]): string {
 	// SQL Server nests block comments; mask them (nesting included) before the placeholder
 	// scan so a :name inside an outer comment is not rewritten, then restore after.
-	const { masked, restore } = maskBlockComments(query, { brackets: true })
+	const { masked, restore, skip } = maskBlockComments(query, { brackets: true })
 	const rewritten = mapPlaceholders(masked, (name) => {
 		if (!params.some((p) => p.name === name)) throw new Error(`mssql: param not found: ${name}`)
 		return `@${name}`
-	}, undefined, SQL_ATOM_MSSQL)
+	}, undefined, SQL_ATOM_MSSQL, false, true, skip)
 	return restore(rewritten)
 }
 
@@ -229,6 +229,59 @@ class MssqlStatementTracker {
 			return count
 		}
 		return count
+	}
+}
+
+// Reads TOP-LEVEL statement completion from the tedious request underneath a mssql
+// Request. mssql re-emits BOTH tedious `done` (a top-level statement) and `doneInProc`
+// (a statement inside a trigger or stored procedure) as one conflated `rowsaffected`
+// event, so a trigger's internal DML count is indistinguishable from the statement's own
+// and would be summed into rowsAffected — an UPDATE of one row on a table whose trigger
+// logs one row then reports 2 instead of 1. tedious keeps the levels apart (`done` vs
+// `doneInProc`), so where the driver emits a top-level `done` the adapter reads it
+// directly and drops `doneInProc` entirely.
+//
+// The adapter submits via `query()` (sp_executesql), where tedious emits NO top-level
+// `done` — every statement, and every DML inside a trigger, arrives as `doneInProc`.
+// SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's own,
+// so the LAST numeric `doneInProc` count before `doneProc` is the top-level statement's
+// count. The adapter therefore remembers the last `doneInProc` and flushes it on
+// `doneProc` only when no top-level `done` was seen: the trigger's counts are dropped
+// (not summed), and the statement's own count survives. A NOCOUNT statement carries no
+// COUNT flag, so tedious reports `undefined` for it and it is ignored here exactly as
+// mssql's `rowsaffected` ignores it.
+//
+// The tedious request is stored on the mssql Request under `_currentRequest` only once
+// it is assigned after acquire — i.e. after the adapter has already handed query() to the
+// driver — so the adapter hooks `_setCurrentRequest` and attaches the listeners at the
+// exact moment the request appears, before any token streams. If `_setCurrentRequest` is
+// missing (a test double, or a driver that changed shape) no count can be produced and
+// `cb` is never called: the caller then reports no rowsAffected rather than a sum that
+// may include nested statements.
+function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void): void {
+	const r = request as unknown as { _setCurrentRequest?: (req: unknown) => void }
+	const orig = r._setCurrentRequest
+	if (typeof orig !== 'function') return
+	r._setCurrentRequest = (tediousReq: unknown): void => {
+		orig.call(request, tediousReq)
+		const tr = tediousReq as { on?: (event: string, fn: (count: number | undefined) => void) => unknown }
+		if (typeof tr?.on !== 'function') return
+		let topLevelDone = false
+		let lastInProc: number | undefined
+		tr.on('done', (count) => {
+			// A tedious `done` is the authoritative top-level count (batch mode): forward
+			// it and keep the `doneInProc` fallback silent.
+			topLevelDone = true
+			if (typeof count === 'number') cb(count)
+		})
+		tr.on('doneInProc', (count) => {
+			// query() path: only the last DONEINPROC is the top-level statement's own
+			// count (trigger DML precedes it); remember it for the `doneProc` flush.
+			if (typeof count === 'number') lastInProc = count
+		})
+		tr.on('doneProc', () => {
+			if (!topLevelDone && typeof lastInProc === 'number') cb(lastInProc)
+		})
 	}
 }
 
@@ -454,7 +507,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					: row as Record<string, unknown>
 				callback({ kind: 'row', row: value })
 			})
-			request.on('rowsaffected', (count: number) => {
+			onTopLevelDone(request, (count) => {
 				if (done) return
 				if (typeof count === 'number' && tracker.rowsAffected(count) !== null) {
 					callback({ kind: 'schema', schema: [] })
@@ -578,39 +631,41 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// stuck server never releases). _acquiredConnection and socket are not public API,
 			// so this is best-effort: if mssql moves them the call is a no-op and pool.close()
 			// still frees the slot once the statement ends.
+			let excludedConn: unknown
 			let releasedConn: unknown
-			// The transaction's borrowed connection, released exactly once. Destroying the
-			// socket + tarn release() is the hard stop; the driver may later try to release
-			// the same borrow, so it is tracked by identity to stay idempotent.
+			// Two independent marks: the connection must be torn down (excluded) AND its
+			// borrow handed back to the pool (released), exactly once each. The socket is
+			// destroyed / closed FIRST so a waiting borrower never receives a live session
+			// still carrying the unfinished transaction; each teardown step is retried once on
+			// a throw and only then is the exclusion recorded. The borrow hand-back is a
+			// SEPARATE step: pool.release() can throw even after the socket is gone, and if the
+			// two were a single mark, a release() failure would leave the next call believing
+			// the borrow is already returned — skipping the release and letting a background
+			// pool.close() wait forever. Tracking them separately makes the next call retry the
+			// release on the already-closed connection without closing it a second time.
 			const forceReleaseTx = (): void => {
 				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
 				if (conn === undefined || conn === releasedConn) return
 				const c = conn as { socket?: { destroy(): void }; close?: () => void }
-				// Exclude the connection from re-issuance FIRST: rip the socket (falling back to
-				// close() when there is no socket) so a waiting borrower never receives a live
-				// session still carrying the unfinished transaction. Each teardown step is retried
-				// once on a throw — a half-torn connection must never be handed back — and the
-				// borrow is only marked handled (releasedConn) once exclusion actually SUCCEEDED.
-				// A failed teardown leaves the mark unset, so the next call retries instead of
-				// skipping it and letting pool.close() wait forever on a connection that was never
-				// torn down. release() runs in its own try on the already-excluded connection; its
-				// failure is harmless because a culled connection is never re-issued.
-				let excluded = false
-				if (c.socket) {
-					try { c.socket.destroy(); excluded = true } catch {
-						try { c.socket.destroy(); excluded = true } catch { /* fall through to close() */ }
+				if (conn !== excludedConn) {
+					let excluded = false
+					if (c.socket) {
+						try { c.socket.destroy(); excluded = true } catch {
+							try { c.socket.destroy(); excluded = true } catch { /* fall through to close() */ }
+						}
 					}
-				}
-				if (!excluded && c.close) {
-					try { c.close(); excluded = true } catch {
-						try { c.close(); excluded = true } catch { /* best effort */ }
+					if (!excluded && c.close) {
+						try { c.close(); excluded = true } catch {
+							try { c.close(); excluded = true } catch { /* best effort */ }
+						}
 					}
+					if (!excluded) return
+					excludedConn = conn
 				}
-				if (!excluded) return
-				releasedConn = conn
 				try {
 					;(pool as unknown as { release(c: unknown): void }).release(conn)
-				} catch { /* best effort: the culled connection is already out of re-issuance */ }
+					releasedConn = conn
+				} catch { /* best effort: the connection is already excluded; the next call retries the release only */ }
 			}
 			const teardown = (): void => {
 				forceReleaseTx()
@@ -828,7 +883,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 							: row as Record<string, unknown>
 						rows.push(value)
 					})
-					req.on('rowsaffected', (count: number) => {
+					onTopLevelDone(req, (count) => {
 						if (settled) return
 						const dml = typeof count === 'number' ? tracker.rowsAffected(count) : null
 						if (dml !== null) { hasDml = true; dmlTotal += dml }

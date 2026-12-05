@@ -507,3 +507,40 @@ test('awaitWithSignal rejects the waiter even when the signal reason getter thro
 	dead.abort(new Error('cancelled by caller'))
 	await assert.rejects(awaitWithSignal(new Promise<number>(() => {}), dead.signal), (err: unknown) => (err as { kind?: string }).kind === 'aborted')
 })
+
+// scan-20261205-0013 #6: a reason getter that synchronously re-enters commitConfirmed() while
+// the abort handler is deciding the outcome must not flip a mid-COMMIT cancellation into
+// success. `settled` and the commitPhase snapshot are frozen BEFORE the reason is read, so
+// the re-entrant commitConfirmed() finds `settled` already set and is a no-op - the outcome
+// stays COMMIT_ABORTED.
+test('a reason getter re-entering commitConfirmed does not turn a mid-COMMIT abort into success', { timeout: 5_000 }, async () => {
+	const controller = new AbortController()
+	let confirm: ((r: number) => void) | undefined
+	let confirmed = false
+	Object.defineProperty(controller.signal, 'reason', {
+		get() {
+			// A misbehaving getter that acknowledges COMMIT from inside the abort handler.
+			if (confirm) { confirmed = true; confirm(42) }
+			return new Error('cancelled by caller')
+		},
+		configurable: true,
+	})
+	let bodyRan = false
+	const rPromise = withTxTimeout(undefined, async (_signal, armCommitDeadline, commitConfirmed) => {
+		bodyRan = true
+		confirm = commitConfirmed
+		armCommitDeadline() // enter COMMIT phase: an abort here is COMMIT_ABORTED, not ABORTED
+		await new Promise<void>(() => {}) // the body hangs; the external abort settles the race
+		return { ok: true as const, result: 42 }
+	}, controller.signal)
+	await flushMicrotasks() // let the body run and enter the COMMIT phase
+	controller.abort(new Error('cancelled by caller'))
+	const r = await rPromise
+	assert.equal(r.ok, false, 'the re-entrant commitConfirmed must not flip the abort into success')
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'aborted')
+		assert.equal(r.error.code, 'COMMIT_ABORTED', 'a mid-COMMIT abort stays COMMIT_ABORTED')
+	}
+	assert.equal(bodyRan, true)
+	assert.equal(confirmed, true, 'the getter must have re-entered commitConfirmed; it is just a no-op')
+})

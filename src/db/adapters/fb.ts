@@ -387,21 +387,26 @@ function readBinaryBlob(read: unknown, transaction: unknown): Promise<Buffer> {
 		// rejection must not resolve/reject again); Buffer.concat can throw when the
 		// accumulated bytes exceed the buffer ceiling, and the running total is
 		// checked per chunk so an over-long BLOB is rejected while it streams rather
-		// than by an allocation throw inside the 'end' handler.
+		// than by an allocation throw inside the 'end' handler. The accumulated chunks
+		// live in this closure (not the reader callback) so fail/succeed can drop the
+		// references the moment the read settles; each handler checks `settled` first,
+		// so a late 'data'/'end' after a rejection neither keeps accumulating nor
+		// re-runs Buffer.concat on data nobody needs.
 		let settled = false
-		const fail = (err: unknown): void => { if (!settled) { settled = true; reject(err) } }
-		const succeed = (buf: Buffer): void => { if (!settled) { settled = true; resolve(buf) } }
+		let chunks: Buffer[] = []
+		let total = 0
+		const fail = (err: unknown): void => { if (!settled) { settled = true; chunks = []; reject(err) } }
+		const succeed = (buf: Buffer): void => { if (!settled) { settled = true; chunks = []; resolve(buf) } }
 		try {
 			(read as FbBlobReader)(transaction, (err, _name, emitter): void => {
 				if (err) { fail(err); return }
-				const chunks: Buffer[] = []
-				let total = 0
 				// A hostile reader may return an emitter whose .on() throws: guard the
 				// registration too, or the throw escapes the callback (the outer try/catch
 				// only sees a synchronous throw from the reader invocation itself) and the
 				// promise never settles.
 				try {
 					emitter.on('data', (chunk): void => {
+						if (settled) return
 						try {
 							total += chunk.length
 							if (total > bufferConstants.MAX_LENGTH) {
@@ -413,6 +418,7 @@ function readBinaryBlob(read: unknown, transaction: unknown): Promise<Buffer> {
 					})
 					emitter.on('error', (e): void => { fail(e) })
 					emitter.on('end', (): void => {
+						if (settled) return
 						try { succeed(Buffer.concat(chunks)) } catch (e) { fail(e) }
 					})
 				} catch (e) { fail(e) }

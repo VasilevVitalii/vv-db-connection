@@ -105,9 +105,15 @@ const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
 // their own ';' is hidden). Code stays verbatim. Built on maskBlockComments so nested block
 // comments are balanced exactly as in buildQuery, and the mask token is flattened to a space
 // instead of a control-character token that would read as a non-whitespace boundary. An
-// optional keepQuotedName preserves one exact quoted identifier verbatim instead of flattening
-// it, so a direct command written with that name quoted stays recognizable (see
-// changesStandardConformingStrings).
+// optional keepQuotedName preserves any quoted identifier whose DECODED name equals it ASCII
+// case-insensitively (instead of flattening it to 'x'), so a direct command written with that
+// name quoted - in any casing - stays recognizable (see changesStandardConformingStrings).
+// PostgreSQL resolves a GUC parameter name without regard to ASCII case even when it is written
+// as a quoted identifier, so the casing cannot be used to smuggle a different parameter past
+// the guard.
+function decodeQuotedIdentifier(tok: string): string {
+	return tok.slice(1, -1).replace(/""/g, '"')
+}
 function toBoundaryText(sql: string, keepQuotedName?: string): string {
 	const { masked, skip } = maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
 	// Flatten every block-comment token `<sep><index><sep> ` to a single space. sep is chosen
@@ -128,7 +134,7 @@ function toBoundaryText(sql: string, keepQuotedName?: string): string {
 	let m: RegExpExecArray | null
 	while ((m = PG_ATOM_SCAN.exec(noBlockComments)) !== null) {
 		out += noBlockComments.slice(pos, m.index)
-		out += m[0].startsWith('--') ? ' ' : keepQuotedName !== undefined && m[0] === `"${keepQuotedName}"` ? m[0] : 'x'
+		out += m[0].startsWith('--') ? ' ' : keepQuotedName !== undefined && m[0].startsWith('"') && decodeQuotedIdentifier(m[0]).toLowerCase() === keepQuotedName.toLowerCase() ? m[0] : 'x'
 		pos = m.index + m[0].length
 	}
 	out += noBlockComments.slice(pos)
@@ -159,6 +165,13 @@ function splitStatements(boundary: string): string[] {
 	// and the lookbehind stops an identifier that merely ends in the keyword (weekend, atbegin):
 	// `weekend` must not close a body early and `atbegin atomic` must not open a phantom one.
 	const ident = String.raw`[A-Za-z0-9_$\x80-\u{10FFFF}]`
+	// A BEGIN ATOMIC only opens a routine body where a CREATE FUNCTION / CREATE PROCEDURE
+	// header precedes it. The prefix up to the match is code only (atoms were flattened to
+	// 'x'/' ' by toBoundaryText) and cannot contain a ';' (one would have closed the statement
+	// first), so testing it for a CREATE-routine header is exact. Keyword boundaries use the
+	// same ident class as the scanner below: CREATE/FUNCTION/PROCEDURE must be whole tokens,
+	// never the prefix/suffix of a longer identifier.
+	const CREATE_ROUTINE = new RegExp(`^[ \	\\r\\n]*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
 	const re = new RegExp(
 		`(?<!${ident})BEGIN[ \	\\r\\n]+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
@@ -176,11 +189,13 @@ function splitStatements(boundary: string): string[] {
 				start = m.index + 1
 			}
 		} else if (tok.startsWith('BEGIN') && tok.includes('ATOMIC')) {
-			// A routine body's BEGIN ATOMIC always follows the routine header, so it is never the
-			// leading token of its statement. A statement that BEGINS with BEGIN (a transaction,
-			// possibly with a stray ATOMIC after it) must surface as tx control, not swallow every
-			// later statement into a phantom body. Only the former opens an atomic body.
-			if (boundary.slice(start, m.index).trim() !== '') stack.push('atomic')
+			// A routine body's BEGIN ATOMIC only ever follows a CREATE FUNCTION / CREATE
+			// PROCEDURE header. Anywhere else the words are ordinary identifiers - `SELECT begin
+			// atomic FROM t` is `begin AS atomic`, a column and its alias - and must NOT open a
+			// phantom body that would swallow every later ';' (and a trailing COMMIT that ends the
+			// managed transaction). A statement that merely BEGINS with BEGIN (a transaction) also
+			// fails the CREATE-routine test and stays tx control.
+			if (CREATE_ROUTINE.test(boundary.slice(start, m.index))) stack.push('atomic')
 		} else if (tok === 'CASE') {
 			stack.push('case')
 		} else if (tok === 'END') {
@@ -231,12 +246,13 @@ function txControlStatement(sql: string): string | undefined {
 // default, which may be off even though the session was started with on.
 function changesStandardConformingStrings(sql: string): boolean {
 	// The parameter name may be written bare (standard_conforming_strings, case-insensitive)
-	// or quoted ("standard_conforming_strings" - a quoted identifier is case-sensitive, so only
-	// this exact spelling is the same parameter). toBoundaryText flattens quoted identifiers to
-	// 'x', so it is passed the exact quoted name to keep it visible; any other quoted
-	// identifier still flattens, so a SET of a different parameter whose value merely mentions
-	// the name never matches. set_config(...) / a server-side function that flips the mode is
-	// NOT detected: this is a direct-command guard, not a guarantee of session state (accepted
+	// or quoted ("standard_conforming_strings", in any ASCII casing - PostgreSQL looks up GUC
+	// names without regard to ASCII case even for a quoted identifier). toBoundaryText flattens
+	// quoted identifiers to 'x', so it is passed the target name to keep any quoted identifier
+	// whose decoded name matches it (case-insensitively) visible; any other quoted identifier
+	// still flattens, so a SET of a different parameter whose value merely mentions the name
+	// never matches. set_config(...) / a server-side function that flips the mode is NOT
+	// detected: this is a direct-command guard, not a guarantee of session state (accepted
 	// limitation - _clientConfig still pins the mode at connect).
 	const boundary = toBoundaryText(sql, 'standard_conforming_strings')
 	for (const rawStmt of splitStatements(boundary)) {
@@ -244,14 +260,17 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// SET [ SESSION | LOCAL ] <name> [ = | TO ] ... (any value: the mode is pinned to on,
 		// so even a redundant = on is rejected as unsupported)
 		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
-		// SET/SESSION/LOCAL are matched case-insensitively (PostgreSQL accepts any casing of the
-		// keyword); only the quoted name stays exact, because a quoted identifier is case-sensitive.
-		if (/^(?i:SET(?:\s+(?:SESSION|LOCAL))?\s+)"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// SET/SESSION/LOCAL and the quoted name are all matched ASCII case-insensitively:
+		// PostgreSQL accepts any casing of the keyword and resolves the quoted GUC name without
+		// regard to case, so `SET "STANDARD_CONFORMING_STRINGS" = off` is the same parameter.
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
 		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
-		// role/database default, which may be off even though the session started with on.
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
-		// RESET/SESSION/LOCAL are matched case-insensitively; only the quoted name stays exact.
-		if (/^(?i:RESET(?:\s+(?:SESSION|LOCAL))?\s+)"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// role/database default, which may be off even though the session started with on. ALL
+		// is matched as a whole keyword - a RESET of a different parameter whose name merely
+		// STARTS with "all" (e.g. RESET allocation) is not this and must not be blocked.
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
+		// RESET/SESSION/LOCAL and the quoted name: same ASCII case-insensitivity as SET.
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
 		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
 		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
 		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
@@ -278,7 +297,7 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 	for (const p of params) counts.set(p.name, (counts.get(p.name) ?? 0) + 1)
 	// pg nests block comments; mask them (nesting included) before the placeholder scan
 	// so a :name inside an outer comment is not rewritten, then restore the tokens after.
-	const { masked, restore } = maskPgBlockComments(query)
+	const { masked, restore, skip } = maskPgBlockComments(query)
 	const rewritten = mapPlaceholders(masked, (name) => {
 		if (!nameToIndex.has(name)) {
 			const count = counts.get(name)
@@ -294,7 +313,7 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 			nameToIndex.set(name, values.length)
 		}
 		return `$${nameToIndex.get(name)}`
-	}, undefined, SQL_ATOM_PG)
+	}, undefined, SQL_ATOM_PG, false, true, skip)
 	return { text: restore(rewritten), values }
 }
 

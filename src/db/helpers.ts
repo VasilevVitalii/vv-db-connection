@@ -24,8 +24,11 @@ export function onAbort(signal: AbortSignal, handler: () => void): () => void {
 // skipped after the call was already marked settled and its timer cleared - a hang. The
 // fallback (undefined) flows through abortError/abortedError into a generic 'aborted'
 // error. The single snapshot is reused for both the reported error and any cancellation
-// forwarding, so a re-entrant getter cannot flip the outcome between the two uses.
-function safeReason(signal: AbortSignal): unknown {
+// forwarding, so a re-entrant getter cannot flip the outcome between the two uses. A
+// missing signal reads as the "no reason" case (undefined) rather than throwing, so the
+// facade's early-abort branches can call it with an optional signal.
+export function safeReason(signal: AbortSignal | undefined): unknown {
+	if (signal === undefined) return undefined
 	try { return signal.reason } catch { return undefined }
 }
 
@@ -264,14 +267,19 @@ export function withTxTimeout<T>(
 			// retry must be idempotent. Freeze the winner (settled) and the commitPhase
 			// snapshot BEFORE reading external.reason: reason.message / toString() may be a
 			// user getter that synchronously calls commitConfirmed(), which must not flip a
-			// COMMIT_ABORTED into success (or downgrade it to a plain ABORTED).
+			// COMMIT_ABORTED into success (or downgrade it to a plain ABORTED). `settled` is
+			// therefore set before the reason read - a getter that re-enters commitConfirmed()
+			// (or any settle() path) finds `settled` already set and is a no-op, so the
+			// transaction cannot report success from inside its own abort handler while the
+			// internal signal below still fires. cleanup() runs at the same point so the
+			// timer and the external listener are gone before the getter runs.
 			const wasCommitPhase = commitPhase
+			settled = true
+			cleanup()
 			// Read the reason once under guard: a throwing `reason` getter must not leave the
 			// call settled-without-resolving (settled/cleanup already ran) nor skip the
 			// internal abort below. The snapshot feeds both the error and the forwarding.
 			const reason = safeReason(external!)
-			settled = true
-			cleanup()
 			resolve({
 				ok: false,
 				error: wasCommitPhase ? commitAbortedError(reason) : abortedError(reason),

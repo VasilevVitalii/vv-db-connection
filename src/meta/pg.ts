@@ -1,10 +1,12 @@
-import type { TDbParam } from '../db/types'
+import type { DbConnection } from '../db'
+import type { TDbParam, TResult, TDbError } from '../db/types'
 import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
 	ForeignKey,
 	IndexInfo,
+	MetaOpts,
 	ReferentialAction,
 	RoutineRef,
 	SequenceRef,
@@ -47,6 +49,18 @@ function refAction(code: string | null): ReferentialAction {
  * приводится. */
 function pgDataType(dataType: string): string {
 	return dataType
+}
+
+/** Старшая версия сервера из current_setting('server_version_num'): 15 и выше имеют
+ * pg_constraint.confdelsetcols (список колонок в ON DELETE SET NULL (col)/SET DEFAULT
+ * (col)); на 14 и раньше колонки нет, и ссылка на неё уронила бы любой listForeignKeys. */
+async function pgServerMajor(db: DbConnection, o: MetaOpts): Promise<TResult<number, TDbError>> {
+	const rows = await queryRows(db, `SELECT current_setting('server_version_num')::int AS version_num`, [], o)
+	if (!rows.ok) return rows
+	const raw = rows.result[0]?.version_num
+	const v = raw == null ? 0 : Number(raw)
+	// server_version_num = major*10000 + minor*100 + patch (150002 → major 15).
+	return { ok: true, result: v >= 10000 ? Math.floor(v / 10000) : v }
 }
 
 export const pgCatalog: CatalogAdapter = {
@@ -254,6 +268,9 @@ export const pgCatalog: CatalogAdapter = {
 	},
 
 	async listForeignKeys(db, o) {
+		const ver = await pgServerMajor(db, o)
+		if (!ver.ok) return ver
+		const hasDelSetCols = ver.result >= 15
 		const filters: string[] = []
 		const params: TDbParam[] = []
 		if (o.schema !== undefined && o.table !== undefined) {
@@ -277,27 +294,35 @@ export const pgCatalog: CatalogAdapter = {
 		// partition and would then be wrongly dropped.
 		const fkWhere = `con.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.confrelid <> con.confrelid)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
 
+		// confdelsetcols (список колонок ON DELETE SET NULL/SET DEFAULT (col)) появился в
+		// PostgreSQL 15: на 14 и раньше колонки нет, и безусловная ссылка роняла бы любой
+		// listForeignKeys. На старых версиях on_delete_cols подменяем NULL.
+		const delColsLateral = hasDelSetCols
+			? `LEFT JOIN LATERAL (
+			        SELECT array_agg(a.attname ORDER BY u.ord) AS del_cols
+			        FROM unnest(con.confdelsetcols) WITH ORDINALITY AS u(attnum, ord)
+			        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+			        ) dcols ON true`
+			: ''
+		const delColsSelect = hasDelSetCols ? 'dcols.del_cols AS on_delete_cols' : 'CAST(NULL AS text[]) AS on_delete_cols'
+
 		// FK читаются двумя запросами без общего снимка каталога: конкурентный DDL между
 		// ними может «порвать» описание (чтение не атомарно).
 		const [meta, cols] = await Promise.all([
 			queryRows(
 				db,
 				`SELECT con.conname AS name,
-				        n1.nspname AS schema_name, c1.relname AS table_name,
-				        n2.nspname AS referenced_schema, c2.relname AS referenced_table,
-				        con.confdeltype AS on_delete, con.confupdtype AS on_update,
-				        dcols.del_cols AS on_delete_cols
-				        FROM pg_constraint con
-				        JOIN pg_class c1 ON c1.oid = con.conrelid
-				        JOIN pg_namespace n1 ON n1.oid = c1.relnamespace
-				        JOIN pg_class c2 ON c2.oid = con.confrelid
-				        JOIN pg_namespace n2 ON n2.oid = c2.relnamespace
-				        LEFT JOIN LATERAL (
-				        SELECT array_agg(a.attname ORDER BY u.ord) AS del_cols
-				        FROM unnest(con.confdelsetcols) WITH ORDINALITY AS u(attnum, ord)
-				        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
-				        ) dcols ON true
-				        WHERE ${fkWhere}`,
+			        n1.nspname AS schema_name, c1.relname AS table_name,
+			        n2.nspname AS referenced_schema, c2.relname AS referenced_table,
+			        con.confdeltype AS on_delete, con.confupdtype AS on_update,
+			        ${delColsSelect}
+			        FROM pg_constraint con
+			        JOIN pg_class c1 ON c1.oid = con.conrelid
+			        JOIN pg_namespace n1 ON n1.oid = c1.relnamespace
+			        JOIN pg_class c2 ON c2.oid = con.confrelid
+			        JOIN pg_namespace n2 ON n2.oid = c2.relnamespace
+			        ${delColsLateral}
+			        WHERE ${fkWhere}`,
 				params,
 				o,
 			),

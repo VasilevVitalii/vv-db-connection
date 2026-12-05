@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { DbConnection } from '../src/index'
 import type { TDbTxResult, TDbStreamEvent, TResult, TDbRes } from '../src/index'
-import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames, materializeLob, materializeRow, materializeRows, materializeLobs } from '../src/db/adapters/ora'
+import { OraAdapter, oraBind, buildQuery, isRowQuery, oracleReferencingNames, txTerminatingKeyword, materializeLob, materializeRow, materializeRows, materializeLobs } from '../src/db/adapters/ora'
 
 type FinishEvent = Extract<TDbStreamEvent, { kind: 'finish' }>
 type SchemaEvent = Extract<TDbStreamEvent, { kind: 'schema' }>
@@ -3369,4 +3369,243 @@ test('ora: the transaction exec() promise rejects on abort even when its driver 
 	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'aborted')
+})
+
+// --- scan-20261205-0013 regression tests (#14–#18) ---
+
+// scan-0013 #15: the ALTER SESSION filter accepted ANY ALTER SESSION, but
+// ALTER SESSION ENABLE|DISABLE RESUMABLE implicitly commit the transaction and must be
+// rejected before execute() like COMMIT/ROLLBACK/DDL. ALTER SESSION forms that do not
+// commit (SET ..., or ENABLE <anything but RESUMABLE>) stay allowed.
+test('ora: ALTER SESSION ENABLE|DISABLE RESUMABLE is a terminating statement (scan-0013 #15)', () => {
+	assert.equal(txTerminatingKeyword('ALTER SESSION ENABLE RESUMABLE'), 'ALTER SESSION', 'ENABLE RESUMABLE implicitly commits')
+	assert.equal(txTerminatingKeyword('ALTER SESSION DISABLE RESUMABLE'), 'ALTER SESSION', 'DISABLE RESUMABLE implicitly commits')
+	assert.equal(txTerminatingKeyword('alter /* x */ session enable resumable'), 'ALTER SESSION', 'the filter is case/comment tolerant like the rest of the scanner')
+	assert.equal(txTerminatingKeyword('ALTER SESSION SET NLS_LANGUAGE = AMERICAN'), undefined, 'ALTER SESSION SET does not commit')
+	assert.equal(txTerminatingKeyword('ALTER SESSION SET sql_trace = true'), undefined, 'ALTER SESSION SET stays allowed')
+	assert.equal(txTerminatingKeyword('ALTER SESSION ENABLE COMMIT IN PROCEDURE'), undefined, 'ENABLE COMMIT IN PROCEDURE does not implicitly commit')
+	assert.equal(txTerminatingKeyword('ALTER SESSION ENABLE PARALLEL DML'), undefined, 'ENABLE PARALLEL DML does not implicitly commit')
+	assert.equal(txTerminatingKeyword('ALTER SYSTEM FLUSH SHARED_POOL'), undefined, 'ALTER SYSTEM stays allowed')
+})
+
+// scan-0013 #16: connectTimeout was passed as a top-level createPool property, which
+// oracledb ignores, so a stuck physical connect was unbounded. It must ride on the Oracle
+// Net connect string as `?connect_timeout=<seconds>` (Easy Connect Plus), not as a pool
+// property.
+test('ora: connectTimeout is encoded as connect_timeout on the connect string (scan-0013 #16)', async (t) => {
+	let poolCreated = false
+	let poolParams: Record<string, unknown> = {}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
+		execute: async () => ({ resultSet: undefined, rowsAffected: 0, implicitResults: undefined, outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', (params: Record<string, unknown>) => {
+		poolCreated = true
+		poolParams = params
+		return Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} })
+	})
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p', connectTimeout: 5000 } as TConnOra)
+	await withTimeout(adapter.execStream('UPDATE t SET x = 1', [], () => {}), 5000, 'execStream to build the pool')
+	assert.ok(poolCreated, 'createPool must have been called')
+	assert.equal(poolParams.connectTimeout, undefined, 'connectTimeout must not be a top-level pool property (oracledb ignores it)')
+	assert.equal(poolParams.connectString, '127.0.0.1:1521/x?connect_timeout=5', 'connectTimeout must be encoded as connect_timeout (seconds) on the connect string')
+})
+
+// scan-0013 #14 (re-flag of scan-0012 #14, now on the OUT/INOUT and stream-fetch paths):
+// an abort left the OUT/INOUT Lobs execute() had already returned (DML and transaction
+// paths) and the Lobs in a fetched-but-unprocessed row batch (stream path) without a
+// teardown, and materializeLob() swallowed a failed close on the abort path so a session
+// with a leaked descriptor could still return to the pool. The fixes destroy those Lobs
+// without getData() and mark (never swallow) a failed teardown so the session is dropped.
+
+// The DML path: an abort while execute() is in flight must still release the OUT Lob that
+// arrives with the late execute() result — destroyed WITHOUT reading.
+test('ora: an OUT Lob arriving after an abort is destroyed without reading (scan-0013 #14)', async (t) => {
+	let readCalls = 0
+	let destroyCalls = 0
+	let resolveExecute!: (res: unknown) => void
+	const controller = new AbortController()
+	const lob = fakeLob({ getData: async () => { readCalls += 1; return 'lob-data' } })
+	lob.destroy = () => { destroyCalls += 1; lob.emitClose() }
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
+		execute: () => new Promise((resolve) => { resolveExecute = resolve }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const run = adapter.execStream('UPDATE t SET x = 1', [], () => {}, controller.signal)
+	run.catch(() => {})
+	await new Promise((resolve) => setImmediate(resolve)) // execute() started, still in flight
+	controller.abort(new Error('cancelled'))
+	await new Promise((resolve) => setImmediate(resolve)) // flush the abort handler + finish
+	resolveExecute({ resultSet: undefined, rowsAffected: 1, implicitResults: undefined, outBinds: { LOB: lob } })
+	await withTimeout(run, 5000, 'execStream to settle after the late OUT Lob is released')
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(readCalls, 0, 'the late OUT Lob must not be read after the abort')
+	assert.equal(destroyCalls, 1, 'the late OUT Lob descriptor must be destroyed, not leaked')
+})
+
+// The stream path (implicit result sets): a fetched row batch with more than one row must
+// release the Lobs of every not-yet-processed row when an abort fires during the first.
+test('ora: Lobs in a fetched-but-unprocessed row batch are destroyed on abort (scan-0013 #14)', async (t) => {
+	const calls: string[] = []
+	const controller = new AbortController()
+	const lob = (name: string): FakeLob => {
+		const l = fakeLob({ getData: async () => { calls.push(`read:${name}`); return `data-${name}` } })
+		l.destroy = () => { calls.push(`destroy:${name}`); l.emitClose() }
+		return l
+	}
+	const cursor = {
+		metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+		getRows: async () => [{ a: lob('row0') }, { b: lob('row1') }],
+		close: () => Promise.resolve(),
+	}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
+		execute: async () => ({ resultSet: undefined, rows: undefined, rowsAffected: undefined, implicitResults: [cursor], outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	await withTimeout(adapter.execStream('BEGIN RETURN_RESULT; END;', [], (event) => {
+		if (event.kind === 'row') controller.abort(new Error('cancel'))
+	}, controller.signal), 5000, 'execStream to settle')
+	assert.ok(calls.includes('read:row0'), 'the first row is materialized')
+	assert.ok(calls.includes('destroy:row0'), 'the first row Lob is destroyed after the read')
+	assert.ok(calls.includes('destroy:row1'), 'the unprocessed row Lob must be destroyed on abort')
+	assert.ok(!calls.includes('read:row1'), 'the unprocessed row Lob must not be read after the abort')
+})
+
+// The transaction path: a failed OUT Lob teardown on the aborted path must drop the session,
+// not pool it with a leaked descriptor.
+test('ora: a failed OUT Lob teardown on the aborted transaction path drops the session (scan-0013 #14)', async (t) => {
+	let readCalls = 0
+	let destroyCalls = 0
+	let dropCalls = 0
+	let closedCalls = 0
+	let executeStarted = false
+	let resolveExecute!: (res: unknown) => void
+	const controller = new AbortController()
+	const lob = fakeLob({ getData: async () => { readCalls += 1; return 'lob-data' } })
+	lob.destroy = () => { destroyCalls += 1; throw new Error('teardown failed') }
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropCalls += 1; return Promise.resolve() }
+			closedCalls += 1
+			return Promise.resolve()
+		},
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => {
+			executeStarted = true
+			return new Promise((resolve) => { resolveExecute = resolve })
+		},
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1 FROM dual', [])
+	}, undefined, controller.signal)
+	await waitUntil(() => executeStarted, 5000, 'the execute() to start')
+	controller.abort(new Error('cancel'))
+	await new Promise((resolve) => setImmediate(resolve))
+	resolveExecute({ resultSet: undefined, rowsAffected: 0, implicitResults: undefined, outBinds: { LOB: lob } })
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	await waitUntil(() => dropCalls === 1, 5000, 'the session to be dropped')
+	assert.equal(destroyCalls, 1, 'the OUT Lob teardown must be attempted')
+	assert.equal(readCalls, 0, 'the OUT Lob must not be read after the abort')
+	assert.equal(dropCalls, 1, 'the failed teardown must drop the session, not pool it')
+	assert.equal(closedCalls, 0, 'a session with a leaked descriptor must not be pooled')
+})
+
+// scan-0013 #17: a bounded wait that timed out (here: a stuck DML handler) used to issue a
+// single close({drop:true}) and swallow a refusal, so a busy connection was never dropped.
+// The drop must retry keyed off the ACTUAL rejection of the close promise, after the blocking
+// operation settles.
+test('ora: a refused drop after a DML timeout is retried once the DML settles (scan-0013 #17)', async (t) => {
+	let breakCalls = 0
+	let dropCalls = 0
+	let closedCalls = 0
+	let rejectExecute!: (e: unknown) => void
+	const controller = new AbortController()
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (!opts?.drop) { closedCalls += 1; return Promise.resolve() }
+			dropCalls += 1
+			if (dropCalls === 1) {
+				// The interrupted DML settles the moment the drop is refused (the driver's
+				// break() only now rejects the statement), then the drop is refused as busy.
+				rejectExecute(new Error('ORA-01013: user requested cancel'))
+				return Promise.reject(new Error('NJS-041: connection is busy'))
+			}
+			return Promise.resolve()
+		},
+		queryStream: () => { throw new Error('not a row query') },
+		commit: () => Promise.resolve(),
+		execute: () => new Promise((_, reject) => { rejectExecute = reject }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const run = adapter.execStream('UPDATE t SET x = 1', [], () => {}, controller.signal)
+	run.catch(() => {})
+	await new Promise((resolve) => setImmediate(resolve)) // execute() started, still in flight (stuck DML)
+	controller.abort(new Error('cancel'))
+	await withTimeout(run, 10000, 'execStream to settle after the DML timeout drop + retry')
+	await waitUntil(() => dropCalls >= 2, 5000, 'the refused drop to be retried after the DML settles')
+	assert.equal(breakCalls, 1, 'the abort must break() the in-flight statement')
+	assert.equal(dropCalls, 2, 'the refused drop must be retried once the DML settled')
+	assert.equal(closedCalls, 0, 'a timed-out DML session must be dropped, not closed')
+})
+
+// scan-0013 #18 (re-flag of scan-0012 #16): the drop retry must key off the ACTUAL rejection
+// of the close promise, not a boundedWait timeout, so a drop that refuses LATE (after any
+// bounded wait would have returned) still gets its retry in the background without delaying
+// execStream()'s release.
+test('ora: a closeFailed drop that refuses late still retries after the cursor close settles (scan-0013 #18)', async (t) => {
+	let dropCalls = 0
+	let resolveCursorClose!: () => void
+	let rejectDrop!: (e: unknown) => void
+	const cursor = {
+		metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+		getRows: async () => [{ A: 1 }],
+		close: () => new Promise<void>((resolve) => { resolveCursorClose = resolve }),
+	}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: (opts?: { drop?: boolean }) => {
+			if (!opts?.drop) return Promise.resolve()
+			dropCalls += 1
+			if (dropCalls === 1) {
+				// The driver refuses the drop LATER (its refusal is not yet delivered): the
+				// retry must still fire, keyed off the actual rejection, not a boundedWait.
+				return new Promise((_, reject) => { rejectDrop = reject })
+			}
+			return Promise.resolve()
+		},
+		queryStream: () => { throw new Error('not a row query') },
+		execute: () => Promise.resolve({ resultSet: undefined, rows: undefined, rowsAffected: 0, implicitResults: [cursor], outBinds: undefined }),
+		commit: () => Promise.resolve(),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	await withTimeout(adapter.execStream('BEGIN RETURN_RESULT; END;', [], (event) => {
+		if (event.kind === 'schema') controller.abort(new Error('cancel'))
+	}, controller.signal), 10000, 'execStream to settle (the drop refusal is still pending)')
+	// The first drop is still pending; deliver the late refusal now and the retry must fire.
+	resolveCursorClose()
+	rejectDrop(new Error('NJS-041: connection is busy'))
+	await waitUntil(() => dropCalls >= 2, 5000, 'the late-refused drop to be retried')
+	assert.equal(dropCalls, 2, 'a late refusal must still get a retry after the cursor close settles')
 })

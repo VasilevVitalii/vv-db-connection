@@ -2,7 +2,7 @@ import type { TResult } from '../tresult'
 import type { TConnectionParam, TDbKind } from './connection'
 import { dbTitle, dbUser } from './connection'
 import type { IDbAdapterInternal, TDbError, TDbErrorKind, TDbParam, TDbRes, TDbStreamEvent, TDbTxCb, TExecOptions, TTxOptions } from './types'
-import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort, onAbort } from './helpers'
+import { toDbError, assertTimeoutMs, abortError, commitAbortedError, assertOraPool, awaitWithSignal, StreamAbort, onAbort, safeReason } from './helpers'
 import { DbMeta } from '../meta'
 
 // How long a streaming query may stay silent by default: until the first data after it
@@ -114,6 +114,28 @@ function consumerError(err: unknown): TDbError {
 function isConnectionFailure(error: { kind?: TDbErrorKind; code?: string }): boolean {
 	if (error.kind === 'timeout' || error.kind === 'connect' || error.kind === 'aborted') return true
 	return error.code === 'FB_CONN_LOST' || error.code === 'CONNECTION_LOST'
+}
+
+// Outcome of a liveness ping. 'alive' - the finish carried no error (socket healthy).
+// 'suspect' - the ping failed WITHOUT a connection failure (a plain SQL error, or an
+// adapter that resolved without a finish): the socket is NOT condemned, the caller's
+// query proceeds on it, and suspicion is raised for the next query. 'condemned' - the
+// socket was condemned (a connection failure/timeout/rejection) AND its teardown was
+// confirmed before the caller's query may proceed.
+type LivenessOutcome = 'alive' | 'suspect' | 'condemned'
+
+// The liveness ping condemned the socket (a connection failure) but the adapter's
+// teardown was not confirmed within the orphan grace. This is the ONLY ping outcome that
+// fails the waiting query: every other ping failure is swallowed so the query runs on a
+// fresh connection, but here the facade cannot guarantee the condemned socket is out of
+// the pool, so running the query would risk grabbing the very half-open socket the probe
+// just caught. The marker class lets the catch sites report a structured connection error
+// instead of a generic 'query'/'tx' failure.
+class LivenessUnconfirmedError extends Error {
+	constructor() {
+		super('liveness ping condemned the connection but its teardown was not confirmed in time')
+		this.name = 'LivenessUnconfirmedError'
+	}
 }
 
 export class DbConnection {
@@ -256,11 +278,20 @@ export class DbConnection {
 			// a suspicion raised during the flight survives a later successful ping.
 			const epoch = this._suspectEpoch
 			p = this._livenessPromise = this._runLivenessPing(adapter)
-				.then((alive) => {
-					if (!alive) this._raiseSuspicion()
-					else if (this._suspectEpoch === epoch) this._suspect = false
+				.then((outcome) => {
+					if (outcome === 'alive') {
+						if (this._suspectEpoch === epoch) this._suspect = false
+					} else {
+						this._raiseSuspicion()
+					}
 				})
-				.catch(() => { this._raiseSuspicion() })
+				.catch((err) => {
+					// Every ping failure raises suspicion - including the unconfirmed
+					// condemnation, which is then rethrown so the waiting query fails instead
+					// of running on the socket that may still be half-open.
+					this._raiseSuspicion()
+					if (err instanceof LivenessUnconfirmedError) throw err
+				})
 				.finally(() => {
 					this._lastUseAt = performance.now()
 					this._livenessPromise = undefined
@@ -274,7 +305,7 @@ export class DbConnection {
 		// (e.g. an application shutdown signal) does not accumulate abort listeners. onAbort
 		// (addAbortListener) also prevents a previously-registered listener on the same signal
 		// from blocking this wait with stopImmediatePropagation().
-		await new Promise<void>((resolve) => {
+		await new Promise<void>((resolve, reject) => {
 			// Re-check aborted inside the synchronous executor: the ping's own synchronous
 			// adapter call above could have aborted the external signal after the check at the
 			// top of this method but before this listener was registered, and addEventListener
@@ -283,20 +314,26 @@ export class DbConnection {
 			const off = onAbort(signal, resolve)
 			p.then(
 				() => { off(); resolve() },
-				() => { off(); resolve() },
+				// An unconfirmed condemnation must fail THIS caller, not just the next query:
+				// it is the one outcome the ping does not swallow (see _runLivenessPing).
+				(err) => { off(); reject(err) },
 			)
 		})
 	}
 
 	// The ping runs straight through the adapter (not through execStream) so it cannot
-	// trigger liveness recursively. Its failure is swallowed on purpose: whether the ping
-	// times out or the driver throws, the connection is already being torn down by the
-	// adapter's abort path, and the caller's real query must not be failed by the ping
-	// itself - it goes out on a fresh connection instead. Returns whether the connection
-	// actually answered: true only for a finish WITHOUT an error. For a liveness probe any
-	// error means "not healthy": a plain query error on a SELECT 1 is still evidence the
-	// ping could not be served, so the socket is not to be trusted either way.
-	private async _runLivenessPing(adapter: IDbAdapterInternal): Promise<boolean> {
+	// trigger liveness recursively. Its failure is swallowed on purpose for every outcome
+	// except an unconfirmed condemnation: whether the ping times out or the driver throws,
+	// the connection is being torn down by the adapter's abort path, and the caller's real
+	// query must not be failed by the ping itself - it goes out on a fresh connection
+	// instead. The one exception is a condemned socket whose teardown is NOT confirmed in
+	// time: running the query then would risk grabbing the half-open socket the probe just
+	// caught, so that case throws LivenessUnconfirmedError and the query is failed. The
+	// outcome distinguishes 'alive' (finish without an error) from 'suspect' (any failure
+	// that is NOT a connection failure - the socket stays in the pool) and 'condemned'
+	// (connection failure / timeout / rejection - the socket is torn down, and the adapter's
+	// settle is awaited as the confirmation that it cannot be handed out again).
+	private async _runLivenessPing(adapter: IDbAdapterInternal): Promise<LivenessOutcome> {
 		// The probe occupies a flight slot from here until its adapter promise settles or
 		// the orphan grace passes - not merely until the 5s wait deadline below. A driver
 		// stuck in cancel after the deadline still holds a pool slot, and _ensureLiveness
@@ -326,18 +363,19 @@ export class DbConnection {
 			probeGrace.unref?.()
 		}
 		const ctrl = new AbortController()
-		// The terminal result, locked at the first event that settles the ping: a finish
-		// (alive only if it carried no error) or the 5s timeout (alive=false,
-		// locked BEFORE the abort goes out so a late finish after the abort can't turn the
-		// timeout back into a success). A later event is ignored.
+		// The terminal outcome, locked at the first event that settles the ping: a finish
+		// ('alive' only if it carried no error, 'suspect' for a plain SQL error, 'condemned'
+		// for a connection failure) or the 5s timeout ('condemned', locked BEFORE the abort
+		// goes out so a late finish after the abort can't turn the timeout back into a
+		// success). A later event is ignored.
 		let settled = false
-		let alive = false
+		let outcome: LivenessOutcome = 'suspect' as LivenessOutcome
 		let giveUp!: () => void
 		const gaveUp = new Promise<void>((resolve) => { giveUp = resolve })
 		const abortTimer = setTimeout(() => {
 			if (settled) return
 			settled = true
-			alive = false
+			outcome = 'condemned'
 			// Fix the outcome before the abort so a late finish can never turn this timeout
 			// back into a success. The waiter is released on the same line; the abort below
 			// follows it (the adapter's synchronous abort handler runs before the await
@@ -355,7 +393,6 @@ export class DbConnection {
 				await adapter.execStream(adapter.pingQuery(), [], (event) => {
 					if (event.kind !== 'finish' || settled) return
 					settled = true
-					alive = event.error === undefined
 					// The finish ends the wait on its own; clear the timeout so a healthy
 					// connection is not torn down because the adapter resolves late (or never)
 					// in its own teardown after the finish was already delivered. That teardown
@@ -369,8 +406,13 @@ export class DbConnection {
 					// microtask). A plain SQL error is not a connection failure - the server
 					// answered, so the socket is healthy and must stay in the pool. Wrapping in
 					// StreamAbort keeps the adapter's abortError() from relabelling the failure.
-					if (event.error !== undefined && isConnectionFailure(event.error)) {
+					if (event.error === undefined) {
+						outcome = 'alive'
+					} else if (isConnectionFailure(event.error)) {
+						outcome = 'condemned'
 						ctrl.abort(new StreamAbort(event.error))
+					} else {
+						outcome = 'suspect'
 					}
 				}, ctrl.signal)
 			})()
@@ -380,11 +422,17 @@ export class DbConnection {
 			// pointless grace), and the reject branch also swallows the rejection so a
 			// later reject (after the race settled) never becomes an unhandledRejection.
 			run.then(
-				() => { if (!settled) { settled = true; alive = false }; releaseProbe() },
+				() => {
+					// A resolve WITHOUT a finish is an adapter bug: no error surfaced, but the
+					// probe could not be served, so the socket is not trusted (suspect) - not
+					// condemned, since nothing claimed the socket is dead.
+					if (!settled) { settled = true; outcome = 'suspect' }
+					releaseProbe()
+				},
 				(reason) => {
 					if (!settled) {
 						settled = true
-						alive = false
+						outcome = 'condemned'
 						// A rejection is an adapter crash the caller did not cause: the
 						// connection state is unknown, so condemn the socket the same way the
 						// timeout path does, before the waiter is released - not merely raise
@@ -395,15 +443,38 @@ export class DbConnection {
 					releaseProbe()
 				},
 			)
+			// The race releases the waiter at the logical end (finish/timeout). For a
+			// condemned outcome the confirmation is `run` settling (its own .then above), so
+			// after the race the wait must still await that confirmation - bounded by the
+			// orphan grace - before the caller's query may proceed. run may already have
+			// settled (the common case), in which case the confirmation resolves immediately.
 			await Promise.race([run, gaveUp])
-		} catch {
-			// A ping crash must not fail the caller's query; it leaves the result as
-			// "not alive" so the next query pings again.
-			if (!settled) { settled = true; alive = false }
+			if (outcome === 'condemned') {
+				await new Promise<void>((resolve, reject) => {
+					let confirmationTimer: ReturnType<typeof setTimeout> | undefined
+					const settleConfirmed = (): void => {
+						if (confirmationTimer) clearTimeout(confirmationTimer)
+						resolve()
+					}
+					run.then(settleConfirmed, settleConfirmed)
+					confirmationTimer = setTimeout(() => {
+						confirmationTimer = undefined
+						reject(new LivenessUnconfirmedError())
+					}, this._orphanGraceMs)
+					confirmationTimer.unref?.()
+				})
+			}
+		} catch (err) {
+			// A ping crash must not fail the caller's query; it leaves the outcome as
+			// 'suspect' so the next query pings again - EXCEPT an unconfirmed condemnation,
+			// which is the one ping failure the caller's query must see (the socket may still
+			// be half-open and re-issued).
+			if (err instanceof LivenessUnconfirmedError) throw err
+			if (!settled) { settled = true; outcome = 'suspect' }
 		} finally {
 			clearTimeout(abortTimer)
 		}
-		return alive
+		return outcome
 	}
 
 	// Raises the suspicion in one place so the epoch bump can never be missed. The
@@ -426,8 +497,12 @@ export class DbConnection {
 		// COMMIT_TIMEOUT (kind 'tx') means the COMMIT got no confirmation, so the connection
 		// is as suspect as after a timeout/abort. COMMIT_ABORTED (also 'tx') is the same: an
 		// aborted/ambiguous COMMIT leaves the connection in an unknown state. COMMIT_ROLLED_BACK
-		// does not: the server answered, so the socket is alive.
-		if (kind === 'timeout' || kind === 'connect' || kind === 'aborted' || error?.code === 'COMMIT_TIMEOUT' || error?.code === 'COMMIT_ABORTED') {
+		// does not: the server answered, so the socket is alive. Connection failures are
+		// classified by the same predicate the auto-probe uses (isConnectionFailure), so a
+		// FB_CONN_LOST/CONNECTION_LOST that a driver reports under kind 'query' (not just
+		// 'connect'/'timeout'/'aborted') also flags the connection suspect instead of being
+		// treated as a plain SQL error.
+		if ((error !== undefined && isConnectionFailure(error)) || error?.code === 'COMMIT_TIMEOUT' || error?.code === 'COMMIT_ABORTED') {
 			this._raiseSuspicion()
 		} else if ((kind === undefined || error?.code === 'COMMIT_ROLLED_BACK') && startEpoch === this._suspectEpoch) {
 			this._suspect = false
@@ -475,11 +550,18 @@ export class DbConnection {
 				} else if (event.kind === 'row') {
 					if (currentHasSchema) current?.rows.push(event.row)
 				} else if (event.kind === 'rowsAffected') {
-					// One result per affected statement: a rowsAffected event landing on a
+					// One result per affected statement. A rowsAffected event landing on a
 					// result that already carries a count (two DML statements with no schema in
 					// between) opens a fresh result instead of overwriting the first statement's
-					// count.
-					if (current?.rowsAffected !== undefined) {
+					// count. The same guard fires when the current result was opened by a
+					// NON-empty schema: a rowsAffected belongs to a DML statement (which the
+					// adapters open with an EMPTY schema), never to a SELECT/RETURNING result
+					// set, so a count landing on one is the NEXT statement's - a SELECT followed
+					// by a DML whose empty-schema boundary a driver omitted is otherwise
+					// indistinguishable from a single statement that returned both rows and a
+					// count. Grouping on the schema boundary (not the previous counter) is what
+					// keeps the two apart.
+					if (current?.rowsAffected !== undefined || current?.schema.length) {
 						current = { schema: [], rows: [] }
 						currentHasSchema = false
 						results.push(current)
@@ -532,7 +614,7 @@ export class DbConnection {
 		if (signal?.aborted) {
 			// The finish reaches the consumer's callback too; a throw from that handler must
 			// not reject execStream (symmetric with the other finish paths).
-			invokeConsumer(callback, { kind: 'finish', error: abortError(signal.reason) }, () => {})
+			invokeConsumer(callback, { kind: 'finish', error: abortError(safeReason(signal)) }, () => {})
 			return
 		}
 		let adapter: IDbAdapterInternal
@@ -546,7 +628,7 @@ export class DbConnection {
 			// The driver is missing (an optional peer dependency), the kind is unknown, or the
 			// caller aborted during the load: end with a finish instead of a bare rejection,
 			// matching exec()'s contract.
-			invokeConsumer(callback, { kind: 'finish', error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }, () => {})
+			invokeConsumer(callback, { kind: 'finish', error: signal?.aborted ? abortError(safeReason(signal)) : toDbError(err, 'connect') }, () => {})
 			return
 		}
 		// Reserve this call's slot BEFORE the liveness decision: _ensureLiveness starts a ping
@@ -607,7 +689,7 @@ export class DbConnection {
 			// gave up on. End as aborted without touching the connection (the adapter call below
 			// never launched, so the surrounding finally releases the slot).
 			if (signal?.aborted) {
-				invokeConsumer(callback, { kind: 'finish', error: abortError(signal.reason) }, () => {})
+				invokeConsumer(callback, { kind: 'finish', error: abortError(safeReason(signal)) }, () => {})
 				return
 			}
 			const abort = new AbortController()
@@ -637,7 +719,7 @@ export class DbConnection {
 				// timer fires with COMMIT_TIMEOUT, and the rejection branch keeps a known
 				// commit code. finishEarly must not re-classify by kind, or an adapter that
 				// rejects with kind 'aborted' + code 'COMMIT_ABORTED' would lose its own
-				// diagnostic to a fresh commitAbortedError(signal.reason).
+				// diagnostic to a fresh commitAbortedError(safeReason(signal)).
 				settled = true
 				clearTimeout(timer)
 				endError = error
@@ -721,7 +803,7 @@ export class DbConnection {
 					// ambiguous outcome (the server may already have applied the changes): classify
 					// here so finishEarly receives the final error and never re-classifies by kind
 					// (which would overwrite a rejection that already carried a known commit code).
-					offExternal = onAbort(signal, () => finishEarly(committing ? commitAbortedError(signal.reason) : abortError(signal.reason)))
+					offExternal = onAbort(signal, () => finishEarly(committing ? commitAbortedError(safeReason(signal)) : abortError(safeReason(signal))))
 				}
 				// The adapter signals it is about to send COMMIT through this separate hook (not
 				// through the stream callback, so the consumer's event type stays TDbStreamEvent).
@@ -861,7 +943,14 @@ export class DbConnection {
 			// getter/toString) can never leave the call with zero finish.
 			if (!settled) {
 				let error: TDbError
-				try { error = toDbError(err, 'query') } catch { error = { message: 'unknown error', kind: 'query' } }
+				if (err instanceof LivenessUnconfirmedError) {
+					// The liveness ping condemned the socket but its teardown was never
+					// confirmed: the query was withheld so it would not grab the half-open
+					// socket, and now the caller learns why via a connection-level error.
+					error = { message: err.message, kind: 'connect' }
+				} else {
+					try { error = toDbError(err, 'query') } catch { error = { message: 'unknown error', kind: 'query' } }
+				}
 				settled = true
 				invokeConsumer(callback, { kind: 'finish', error }, () => {})
 			}
@@ -890,7 +979,7 @@ export class DbConnection {
 		const opts: TExecOptions = { signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
-		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 		let adapter: IDbAdapterInternal
 		try {
 			// The shared load must not be cancelled for everyone, but a cancellation while it
@@ -898,7 +987,7 @@ export class DbConnection {
 			// then report its outcome (or a 'connect' failure) instead.
 			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(safeReason(signal)) : toDbError(err, 'connect') }
 		}
 		const res = await this.exec(adapter.versionQuery(), [], opts)
 		if (res.ok) {
@@ -913,17 +1002,16 @@ export class DbConnection {
 		}
 		// Some servers hide the primary version source from unprivileged users (Oracle's
 		// v$version needs SELECT_CATALOG_ROLE). Fall back to a query anyone can run - but
-		// only when the primary failed as a query: a timeout, abort or connect failure
-		// would just repeat the same failure against the fallback and wait it out again.
-		// The fallback is a call of its own, so it gets its own silence timers - there is no
-		// overall deadline for version(): adapter load and liveness run before the first query's
-		// silence timer starts, and each query's idle timer refreshes per chunk. The wall time is
-		// therefore unbounded; documented in the README.
-		if (res.error.kind === 'query' && adapter.versionFallbackQuery) {
+		// only when the primary failed as a plain query: a timeout, abort or connect
+		// failure would just repeat the same failure against the fallback and wait it out
+		// again. A connection failure reported under kind 'query' (FB_CONN_LOST /
+		// CONNECTION_LOST) is the same: the socket is dead, so the fallback would fail the
+		// same way - report the original failure instead of masking it with a retry.
+		if (res.error.kind === 'query' && !isConnectionFailure(res.error) && adapter.versionFallbackQuery) {
 			// An abort that fired between the primary query and the fallback must not run
 			// the fallback: it would come back 'aborted' and get folded into the primary
 			// 'query' error as a confusing "fallback also failed" message. Report it directly.
-			if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+			if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 			const fb = await this.exec(adapter.versionFallbackQuery(), [], opts)
 			if (fb.ok) {
 				const firstRow = fb.result[0]?.rows[0]
@@ -1003,7 +1091,7 @@ export class DbConnection {
 		assertTimeoutMs('execTxDynamic: timeoutMs', timeoutMs)
 		// An already-aborted signal should fail the transaction without loading a driver,
 		// symmetric with execStream's early abort.
-		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 		let adapter: IDbAdapterInternal
 		try {
 			// Same as execStream: a cancellation while the shared load is still running ends
@@ -1011,11 +1099,11 @@ export class DbConnection {
 			// 'connect' error.
 			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(safeReason(signal)) : toDbError(err, 'connect') }
 		}
 		// The signal may have aborted right after the load resolved: do not open a
 		// transaction the caller has already given up on.
-		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 		// Reserve the slot, then share the same liveness admission as execStream: a tx started
 		// while a streaming query's ping is in flight must wait for it, because the ping probes
 		// the pool's NEXT socket - a tx racing it would grab exactly the half-open socket the
@@ -1031,13 +1119,19 @@ export class DbConnection {
 			startEpoch = this._suspectEpoch
 			// A cancel that arrived while the call waited on the shared ping must not open a
 			// transaction the caller already gave up on.
-			if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+			if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 			const res = await adapter.execTxDynamic(cb, timeoutMs, signal)
 			this._markUsed(res.ok ? undefined : res.error, startEpoch)
 			return res
 		} catch (err) {
 			// The adapter contract is to resolve TResult, so a rejection here is an adapter
-			// bug - report 'tx' (not a retryable 'query') and still record the use.
+			// bug - report 'tx' (not a retryable 'query') and still record the use. The one
+			// exception is an unconfirmed condemnation from the shared liveness ping: the tx
+			// never opened, and the ping already raised suspicion, so report the connection
+			// error without recording a use that never happened.
+			if (err instanceof LivenessUnconfirmedError) {
+				return { ok: false, error: { message: err.message, kind: 'connect' } }
+			}
 			const e = toDbError(err, 'tx')
 			this._markUsed(e, startEpoch)
 			return { ok: false, error: e }
@@ -1069,14 +1163,14 @@ export class DbConnection {
 		const opts: TExecOptions = { signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
-		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(safeReason(signal)) }
 		let adapter: IDbAdapterInternal
 		try {
 			// A cancellation during the shared load must end THIS call as aborted, exactly as
 			// execStream's load does - without cancelling the load itself.
 			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(safeReason(signal)) : toDbError(err, 'connect') }
 		}
 		// Run the ping query through execStream, but never start a fresh auto-probe: an
 		// explicit ping is itself a probe, and the auto-probe would not be bounded by

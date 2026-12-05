@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
+import { constants as bufferConstants } from 'node:buffer'
 import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
 import { loadConnections, reachable, runDbSuite, connHost, connPort, scratchName, withScratchDrop } from './helpers'
 import { DbConnection } from '../src/index'
@@ -776,6 +777,62 @@ test('fb: a BLOB reader whose emitter.on() throws fails as query', async (t) => 
 		assert.equal(r.error.kind, 'query')
 		assert.match(String(r.error.message), /emitter\.on threw/)
 	}
+})
+
+// scan-20261205-0013 #10: after the read was rejected the data/end handlers kept running, so
+// a late 'end' still called succeed(Buffer.concat(chunks)) and allocated a buffer for data
+// nobody needs. The handlers now check `settled` first and the accumulated chunks are dropped
+// on rejection, so a late 'end' neither concatenates nor re-settles the promise.
+test('fb: a rejected BLOB read does not concatenate on a late end', async (t) => {
+	guardFbConnection(t)
+	let concatCalls = 0
+	t.mock.method(Buffer, 'concat', () => { concatCalls += 1; return Buffer.alloc(0) })
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	// The reader registers the listeners and then fires an over-limit chunk (which rejects
+	// the read) followed by a late 'end' - the exact sequence that used to concatenate.
+	const listeners: Record<string, Array<(arg?: unknown) => void>> = {}
+	const emitter = {
+		on(ev: string, l: (arg?: unknown) => void): unknown { (listeners[ev] = listeners[ev] ?? []).push(l); return undefined },
+		emit(ev: string, arg?: unknown): void { for (const l of listeners[ev] ?? []) l(arg) },
+	}
+	const overLimit = { length: bufferConstants.MAX_LENGTH + 1 } as unknown as Buffer
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [{ type: Const.SQL_BLOB, subType: 0, alias: 'b' }], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => ({
+			rows: [{
+				b: (_tx: unknown, cb: (e: unknown, n: unknown, em: unknown) => void): void => {
+					cb(null, 'b', emitter)
+					emitter.emit('data', overLimit)
+					emitter.emit('end')
+				},
+			}],
+			recordCounts: undefined,
+		}),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT b FROM t', [])
+		return undefined
+	}), 'the transaction to reject the over-limit BLOB')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query')
+		assert.match(String(r.error.message), /exceeds the maximum buffer size/)
+	}
+	assert.equal(concatCalls, 0, 'a late end after the rejection must not concatenate the accumulated chunks')
 })
 
 // scan-20261205-0010 #9: failIfDown must run right before the COMMIT is issued, including

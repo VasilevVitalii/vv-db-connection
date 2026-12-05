@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import sql from 'mssql'
 import { MssqlAdapter } from '../src/db/adapters/mssql'
 import type { TConnMssql } from '../src/db/connection'
@@ -356,7 +357,9 @@ test('execTxDynamic exec returns rowsAffected for a DML statement', async (t) =>
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
 		return new Promise((resolve) => {
 			setImmediate(() => {
-				this.emit('rowsaffected', 5)
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('done', 5)
 				this.emit('done', { rowsAffected: [5] })
 				resolve({ recordset: undefined, rowsAffected: [5] })
 			})
@@ -389,12 +392,14 @@ test('execTxDynamic tx rowsAffected stays unset for a SELECT-only batch', async 
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
 				this.emit('recordset', col)
 				this.emit('row', { v: 1 })
-				this.emit('rowsaffected', 1)
+				tedious.emit('done', 1)
 				this.emit('recordset', col)
 				this.emit('row', { v: 2 })
-				this.emit('rowsaffected', 1)
+				tedious.emit('done', 1)
 				this.emit('done', { rowsAffected: [1, 1] })
 				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }], [{ v: 2 }]], rowsAffected: [1, 1] })
 			})
@@ -426,11 +431,13 @@ test('execTxDynamic tx rowsAffected reports 0 for a DML that touched no rows', a
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
-				this.emit('rowsaffected', 0)
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('done', 0)
 				this.emit('recordset', col)
 				this.emit('row', { v: 1 })
 				this.emit('row', { v: 2 })
-				this.emit('rowsaffected', 2)
+				tedious.emit('done', 2)
 				this.emit('done', { rowsAffected: [0, 2] })
 				resolve({ recordset: [{ v: 1 }, { v: 2 }], recordsets: [[{ v: 1 }, { v: 2 }]], rowsAffected: [0, 2] })
 			})
@@ -463,11 +470,13 @@ test('execTxDynamic tx rowsAffected survives a NOCOUNT-suppressed SELECT', async
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
 				this.emit('recordset', col)
 				this.emit('row', { v: 1 })
-				// The SELECT's rowsaffected is suppressed by SET NOCOUNT ON — only the
+				// The SELECT's count is suppressed by SET NOCOUNT ON — only the
 				// UPDATE emits one.
-				this.emit('rowsaffected', 3)
+				tedious.emit('done', 3)
 				this.emit('done', { rowsAffected: [3] })
 				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }]], rowsAffected: [3] })
 			})
@@ -499,13 +508,15 @@ test('execTxDynamic tx rowsAffected reports the DML count when it coincides with
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
 				this.emit('recordset', col)
 				this.emit('row', { v: 1 })
-				// The SELECT's own rowsaffected (equal to its row count) is dropped, then
+				// The SELECT's own count (equal to its row count) is dropped, then
 				// the UPDATE's count — coincidentally the same value — must still be
 				// reported as a DML.
-				this.emit('rowsaffected', 1)
-				this.emit('rowsaffected', 1)
+				tedious.emit('done', 1)
+				tedious.emit('done', 1)
 				this.emit('done', { rowsAffected: [1, 1] })
 				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }]], rowsAffected: [1, 1] })
 			})
@@ -542,12 +553,14 @@ test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppres
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
 				this.emit('recordset', col)
 				this.emit('row', { v: 1 })
 				// The SELECT's own counter is suppressed by SET NOCOUNT ON; the only
-				// rowsaffected is the UPDATE's, whose value (1) coincides with the SELECT's
+				// count is the UPDATE's, whose value (1) coincides with the SELECT's
 				// row count — the exact ambiguous stream the tracker resolves to the SELECT.
-				this.emit('rowsaffected', 1)
+				tedious.emit('done', 1)
 				this.emit('done', { rowsAffected: [1] })
 				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }]], rowsAffected: [1] })
 			})
@@ -560,6 +573,42 @@ test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppres
 	}), 'the ambiguous NOCOUNT-suppressed transaction to settle')
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	if (r.ok) assert.equal(r.result, undefined)
+})
+
+// #12 (scan-0013): a trigger's DML counter (DONEINPROC) must not be summed into
+// rowsAffected. The adapter submits via query() (sp_executesql): the trigger's INSERT and
+// the UPDATE itself BOTH arrive as doneInProc (no top-level `done`), and the trigger's
+// counter precedes the UPDATE's. Only the LAST doneInProc, flushed on doneProc, is the
+// statement's own count; tx exec() must report 1, not 2.
+test('execTxDynamic tx rowsAffected ignores a trigger DML counter', async (t) => {
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() {} } }
+		return Promise.resolve()
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('doneInProc', 1) // trigger: logged 1 row (nested, precedes the statement)
+				tedious.emit('doneInProc', 1) // UPDATE: affected 1 row (top-level, the last DONEINPROC)
+				tedious.emit('doneProc')      // end of sp_executesql — flush the last count only
+				this.emit('done', { rowsAffected: [1, 1] })
+				resolve({ recordset: undefined, rowsAffected: [1, 1] })
+			})
+		})
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		return (await exec('UPDATE t SET x = 1', [])).rowsAffected
+	}), 'the trigger-laden transaction to settle')
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, 1, 'the trigger counter must not be added to the UPDATE count')
 })
 
 // review4 §3.2: execTxDynamic<T> returns the callback's resolved value as the result, so
@@ -1534,6 +1583,72 @@ test('forceReleaseTx retries a refused teardown on the begin() settle re-release
 		assert.equal(destroyed, 3, 'the re-release must retry destroy after the first two attempts refused')
 		assert.equal(closed, 2, 'close() must be retried once when it refuses')
 		assert.equal(released, 1, 'the borrow must be released exactly once once the teardown succeeds')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		beginResolve()
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})
+
+// scan-20261205-0013 #13: forceReleaseTx marked the borrow "handled" (releasedConn) after
+// the socket teardown succeeded but BEFORE pool.release(conn). If release() throws, the mark
+// is already set, so the next forceReleaseTx skips the borrow and a background pool.close()
+// waits forever. Closing and returning must be tracked separately: after a release() error
+// the next call retries the release on the already-closed connection, without closing it a
+// second time.
+test('forceReleaseTx retries the release without re-closing when release() throws', async (t) => {
+	let destroyed = 0
+	let released = 0
+	// destroy() always succeeds (the socket is torn down on the FIRST force-release); the
+	// FIRST pool.release() throws, and the retry succeeds.
+	const connObj = {
+		socket: { destroy: () => { destroyed += 1 } },
+	}
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.ConnectionPool.prototype as unknown as { release(c: unknown): void }, 'release', () => {
+		released += 1
+		if (released === 1) throw new Error('release refused')
+	})
+	// begin() acquires its connection and then hangs (BEGIN sent, no answer): the fallback
+	// BEGIN watchdog fires and tears the connection down; when begin() later settles, its
+	// re-release is the SECOND forceReleaseTx on the same connection.
+	let beginResolve!: () => void
+	const beginGate = new Promise<void>((resolve) => { beginResolve = resolve })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = connObj
+		return beginGate.then(() => this)
+	})
+
+	// Bare execTxDynamic (no deadline): the only timer is the fallback BEGIN watchdog.
+	let watchdog!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { watchdog = fn; return { fn } })
+	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async () => {})
+	p.catch(() => {})
+
+	let caught: unknown
+	let failed = false
+	try {
+		await waitFor(() => watchdog !== undefined, 'the BEGIN fallback watchdog to be armed')
+		watchdog() // fire it while begin() is still pending
+		const r = await bounded(p, 'the hung BEGIN to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'tx')
+
+		// The first force-release (teardown) already destroyed the socket once and then
+		// failed release(). The begin() settle re-release must retry release() on the
+		// ALREADY-closed connection — without destroying the socket a second time.
+		beginResolve()
+		await waitFor(() => released >= 2, 'the re-release to hand the borrow back after the refused release')
+		assert.equal(destroyed, 1, 'the socket must not be torn down twice')
+		assert.equal(released, 2, 'release() must be retried exactly once after the first attempt refused')
 	} catch (err) {
 		failed = true
 		caught = err

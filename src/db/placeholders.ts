@@ -225,32 +225,6 @@ function isIdentCont(code: number): boolean {
 		(code >= 0x61 && code <= 0x7a) || code === 0x5f || code === 0x24 || code >= 0x80
 }
 
-// End index (exclusive) of a masked-comment token at s[i], or -1. A token is
-// `<sep><idx><sep>` with sep a control character (maskBlockComments picks one from the
-// control range; the private-use fallback only covers a degenerate all-control input). A
-// control character is not legal SQL, so a `<sep>digits<sep>` run in the code between matches
-// can only be a mask token. The trailing space the masker appends is included, so the run is
-// swallowed as whitespace whole. This is the FALLBACK for callers that do not thread the
-// masker's own `skip` closure into mapPlaceholders: its private-use branch can misfire on a
-// pg identifier that happens to read as `<private-use><digits><private-use>`, which is exactly
-// why the caller-side `skip` (closed over the real separator AND the recorded comments) is
-// preferred.
-function maskTokenEnd(s: string, i: number): number {
-	const sep = s.charCodeAt(i)
-	const isControl = sep < 0x20 && sep !== 0x09 && sep !== 0x0a && sep !== 0x0d
-	const isPrivateUse = sep >= 0xe000 && sep <= 0xf8ff
-	if (!isControl && !isPrivateUse) return -1
-	let j = i + 1
-	while (j < s.length) {
-		const d = s.charCodeAt(j)
-		if (d >= 0x30 && d <= 0x39) { j++; continue }
-		break
-	}
-	if (j === i + 1) return -1 // no digits: not a token
-	if (s.charCodeAt(j) !== sep) return -1 // the closer must repeat the opener
-	return j + 2 // past the token and the ASCII space the masker appends
-}
-
 export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false, standardConformingStrings = true, skip?: (s: string, i: number) => number): string {
 	// A plain '...' literal is scanned with standard_conforming_strings = on rules (a
 	// backslash is an ordinary character). The off mode would need a different string atom, so
@@ -270,6 +244,10 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	// and an operand after an operator or `(` (ARRAY[1 + :delta], arr[(:idx)]) all bind. `last`
 	// is the offset just past the previous match.
 	let depth = 0
+	// Parenthesis depth inside the current [ ... ], tracked so a colon inside a nested call
+	// (EXTRACT(YEAR FROM :d), a subquery, a parenthesised expression) is never read as the
+	// slice separator: the separator exists only at the subscript's own level.
+	let paren = 0
 	let last = 0
 	let operandExpected = true
 	return query.replace(scan, (...args: unknown[]): string => {
@@ -283,17 +261,21 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		// (`<sep><idx><sep> `) is skipped as whitespace, so a comment inside brackets does not
 		// move the bind position. `skip` is the masker's own closure: it jumps only the tokens
 		// this maskBlockComments call recorded (with its exact separator), never an identifier
-		// that merely resembles one; the maskTokenEnd fallback serves callers that mask
-		// without threading the closure through.
+		// that merely resembles one. There is no heuristic fallback: without `skip`, a
+		// `<sep><digits><sep>` run is ordinary code (a private-use char is a legal pg
+		// identifier byte), so callers that mask MUST thread the closure through.
 		const between = query.slice(last, offset)
-		const skipMask = skip ?? maskTokenEnd
 		for (let k = 0; k < between.length; ) {
-			const tokenEnd = skipMask(between, k)
-			if (tokenEnd !== -1) { k = tokenEnd; continue }
+			if (skip) {
+				const tokenEnd = skip(between, k)
+				if (tokenEnd !== -1) { k = tokenEnd; continue }
+			}
 			const ch = between.charAt(k)
 			if (ch === ' ' || ch === '	' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') { k++; continue }
 			if (ch === '[') { depth++; operandExpected = true; k++; continue }
 			if (ch === ']') { if (depth > 0) depth--; operandExpected = false; k++; continue }
+			if (ch === '(') { paren++; operandExpected = true; k++; continue }
+			if (ch === ')') { if (paren > 0) paren--; operandExpected = false; k++; continue }
 			const code = between.charCodeAt(k)
 			if (isIdentCont(code)) {
 				let end = k
@@ -314,8 +296,10 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		}
 		if (to !== undefined && offset >= to) return match
 		// A colon after a completed value inside [ ... ] is the slice separator, not a bind;
-		// in operand position (after `[`, `,`, an operator or `(`) it is a bind.
-		if (depth > 0 && !operandExpected) return match
+		// in operand position (after `[`, `,`, an operator or `(`) it is a bind. The separator
+		// exists only at the subscript's own level: inside a nested call (paren > 0) a colon
+		// is never a slice separator, so EXTRACT(YEAR FROM :d) still binds :d.
+		if (depth > 0 && paren === 0 && !operandExpected) return match
 		// A bind parameter is a significant token (a value): after :lo the next colon in
 		// arr[:lo:hi] is a slice separator (hi names a column), not another bind.
 		operandExpected = false

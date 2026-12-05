@@ -201,7 +201,17 @@ export async function materializeLob(value: unknown, signal?: AbortSignal): Prom
 		// session is not returned to the pool with an open Lob. The remaining Lobs in the
 		// row/batch are each destroyed the same way, but never read (finding #14).
 		if (signal?.aborted) {
-			try { await closeLob(lob) } catch { /* best-effort release; the abort wins */ }
+			// The abort wins over the read, but the descriptor must still be released
+			// (destroy) before the session is handed back, or it leaks into the pool. A
+			// FAILED teardown leaves the descriptor open and the session unpoolable: mark
+			// the abort error (never swallow the close failure as a clean release), so the
+			// caller drops the session instead of pooling it (finding #14). The marker
+			// travels on the abort error, separate from the abort itself.
+			try {
+				await closeLob(lob)
+			} catch {
+				throw markLobCleanupFailed(abortError(signal.reason))
+			}
 			throw abortError(signal.reason)
 		}
 		let readErr: unknown
@@ -378,7 +388,8 @@ async function streamResultSet(
 			setInFlight(false)
 		}
 		if (rows.length === 0) return
-		for (const row of rows) {
+		for (let i = 0; i < rows.length; i++) {
+			const row = rows[i] as Record<string, unknown>
 			// Materialize any LOB column before the row leaves this connection: a CLOB/BLOB
 			// column arrives as a driver Lob whose data is fetched lazily over the session, so
 			// it must be read into a string/Buffer while the connection is still held (see
@@ -386,15 +397,32 @@ async function streamResultSet(
 			// flight (an abort landing during getData() must break() the read), and the abort
 			// state is re-checked before starting the read: a getRows() that settled after an
 			// abort must not launch a fresh network read on a dead call.
-			if (shouldStop()) return
+			// An abort that already published finish() (shouldStop) or fired from a previous
+			// row's handler (emitRow false) still leaves live Lob descriptors on this and the
+			// remaining fetched rows: materializeRows with an aborted signal destroys every Lob
+			// WITHOUT reading it (then rethrows the abort, marked if a teardown failed), so no
+			// descriptor leaks into the released session (finding #14).
+			if (shouldStop()) {
+				if (signal?.aborted) await materializeRows(rows.slice(i), signal)
+				return
+			}
 			setInFlight(true)
 			let materialized: Record<string, unknown>
 			try {
 				materialized = await materializeRow(row, signal)
+			} catch (err) {
+				// An abort that landed during this row's Lob read leaves the remaining fetched
+				// rows' descriptors live: destroy them without reading (materializeRows rethrows
+				// the abort, marked if a teardown failed) before unwinding (finding #14).
+				if (signal?.aborted && i + 1 < rows.length) await materializeRows(rows.slice(i + 1), signal)
+				throw err
 			} finally {
 				setInFlight(false)
 			}
-			if (!emitRow(materialized)) return
+			if (!emitRow(materialized)) {
+				if (signal?.aborted) await materializeRows(rows.slice(i + 1), signal)
+				return
+			}
 		}
 	}
 }
@@ -758,10 +786,21 @@ export function txTerminatingKeyword(sql: string): string | undefined {
 		return 'ROLLBACK'
 	}
 	if (firstUpper === 'ALTER') {
-		// ALTER SESSION/SYSTEM are session or system commands, not DDL: they do not
-		// implicitly commit and stay allowed.
+		// ALTER SESSION/SYSTEM are session or system commands, not DDL, and stay
+		// allowed - except ALTER SESSION ENABLE|DISABLE RESUMABLE, which implicitly
+		// commits the transaction and must be rejected like any other terminating
+		// statement (finding #15). The token after ENABLE/DISABLE must be RESUMABLE:
+		// ENABLE COMMIT IN PROCEDURE / ENABLE PARALLEL DML etc. do not commit and
+		// stay allowed.
 		const second = nextWord().toUpperCase()
-		if (second === 'SESSION' || second === 'SYSTEM') return undefined
+		if (second === 'SESSION') {
+			const third = nextWord().toUpperCase()
+			if (third === 'ENABLE' || third === 'DISABLE') {
+				if (nextWord().toUpperCase() === 'RESUMABLE') return 'ALTER SESSION'
+			}
+			return undefined
+		}
+		if (second === 'SYSTEM') return undefined
 		return 'ALTER'
 	}
 	// ASSOCIATE STATISTICS / DISASSOCIATE STATISTICS are two-word DDL that implicitly
@@ -804,7 +843,6 @@ export class OraAdapter implements IDbAdapterInternal {
 		user: string
 		password: string
 		privilege?: number
-		connectTimeout?: number
 	} {
 		const privilegeMap: Record<string, number> = {
 			SYSDBA:    oracledb.SYSDBA,
@@ -815,12 +853,18 @@ export class OraAdapter implements IDbAdapterInternal {
 			SYSKM:     oracledb.SYSKM,
 			SYSRAC:    oracledb.SYSRAC,
 		}
+		// connectTimeout bounds the PHYSICAL connection establishment, not the pool
+		// slot wait, so it belongs on the Oracle Net connect string (Easy Connect Plus
+		// `?connect_timeout=<seconds>`), not as a top-level createPool property: oracledb
+		// ignores an unknown top-level connectTimeout, which left a stuck physical
+		// connect unbounded (finding #16). 0 means "omit" (driver default).
+		const connectString = `${easyConnectHost(this.p.host)}:${this.p.port ?? 1521}/${this.p.service}`
+		const connectTimeoutSec = this.p.connectTimeout ? Math.ceil(this.p.connectTimeout / 1000) : undefined
 		return {
-			connectString: `${easyConnectHost(this.p.host)}:${this.p.port ?? 1521}/${this.p.service}`,
+			connectString: connectTimeoutSec !== undefined ? `${connectString}?connect_timeout=${connectTimeoutSec}` : connectString,
 			user:      this.p.user,
 			password:  this.p.password,
 			...(this.p.privilege && { privilege: privilegeMap[this.p.privilege] }),
-			...(this.p.connectTimeout ? { connectTimeout: Math.ceil(this.p.connectTimeout / 1000) } : {}),
 		}
 	}
 
@@ -1019,9 +1063,13 @@ export class OraAdapter implements IDbAdapterInternal {
 								// it per chunk), so an abort between chunks lands on an idle
 								// connection and does not poison the pooled session.
 								// If the abort finished the stream while execute() was still in
-								// flight, nothing may be emitted after the terminal finish - but
-								// the finally below must still close whatever cursors came back.
-								if (done) return
+								// flight, nothing may be emitted after the terminal finish - but the
+								// finally below must still close whatever cursors came back, AND the
+								// OUT/INOUT Lobs execute() already returned must still be released
+								// (destroy, no read) or their descriptors leak into the pool
+								// (finding #14). materializeLobs with an aborted signal destroys
+								// every Lob without getData() and throws the abort (marked if a
+								// teardown failed, so the catch below drops the session).
 								// Materialize any OUT/INOUT LOB while the connection is still marked in
 								// flight (a Lob read is its own round-trip, so an abort landing during it
 								// must break() the read): the driver returns CLOB/BLOB out-binds as Lob
@@ -1279,13 +1327,41 @@ export class OraAdapter implements IDbAdapterInternal {
 			// The wait is bounded: a break() that never lands means the statement may still
 			// be running server-side, so the connection is dropped below rather than pooled
 			// (repeated cancels of a stuck statement would otherwise exhaust poolMax).
+			// Drops the connection with a retry keyed off the ACTUAL rejection of the close
+			// promise (not a boundedWait timeout): the driver can refuse close({drop:true})
+			// while a blocking operation (a break, the stream close, the DML handler, a Lob
+			// read, a cursor close) is still running, and the refusal may land before or
+			// after any bounded wait. Keep the blocking promises and, when the drop rejects
+			// (busy), retry it in the BACKGROUND after they settle - never a second close
+			// while the first is still pending, and never delaying execStream()'s release
+			// (finding #17/#18). A drop that resolves needs no retry; one that never settles
+			// leaves the slot (unavoidably) as before.
+			const dropConnection = (blocking: Array<Promise<unknown>>): void => {
+				const dropP = conn.close({ drop: true })
+				dropP.catch(() => {
+					void (async () => {
+						await Promise.allSettled(blocking)
+						conn.close({ drop: true }).catch(() => {})
+					})()
+				})
+			}
+			// The statement-level operations still potentially in flight when a bounded wait
+			// times out: these are what keep the connection busy and block a drop, so the
+			// retry waits for them (the break promise itself is NOT a blocker - the statement
+			// it interrupts is).
+			const pendingOps = (): Array<Promise<unknown>> => {
+				const ops: Array<Promise<unknown>> = []
+				if (streamClosed !== undefined) ops.push(streamClosed)
+				if (dmlDone !== undefined) ops.push(dmlDone)
+				if (activeRead !== undefined) ops.push(activeRead)
+				return ops
+			}
 			let interruptTimedOut = false
 			if (interrupt) interruptTimedOut = !(await boundedWait(interrupt))
 			if (interruptTimedOut) {
 				// break() never landed: the statement may still run server-side, so drop
-				// the session rather than return a busy connection to the pool. Bounded so
-				// a stuck close() cannot hang execStream()'s release.
-				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				// the session rather than return a busy connection to the pool.
+				dropConnection(pendingOps())
 				return
 			}
 			// On abort/error the stream's 'close' fires after destroy/error; wait for it (bounded
@@ -1295,7 +1371,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			// the connection at once instead of waiting for a graceful close() that would race it
 			// into NJS-032.
 			if (streamClosed && !(await boundedWait(streamClosed))) {
-				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				dropConnection(pendingOps())
 				return
 			}
 			// The DML/PL-SQL path keeps fetching implicit rows (streamResultSet) after
@@ -1306,7 +1382,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			// like streamClosed so a truly stuck fetch cannot hang release; a timeout means
 			// the fetch is still running, so drop instead of a graceful close.
 			if (dmlDone && !(await boundedWait(dmlDone))) {
-				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				dropConnection(pendingOps())
 				return
 			}
 			// A Lob read (getData) is its own round-trip on the connection, separate from the
@@ -1315,7 +1391,7 @@ export class OraAdapter implements IDbAdapterInternal {
 			// into NJS-032. Bounded like streamClosed; a timeout means the read never settled,
 			// so drop the session.
 			if (activeRead !== undefined && !(await boundedWait(activeRead.catch(() => {})))) {
-				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				dropConnection(pendingOps())
 				return
 			}
 			// Close any cursor the abort/error path left open, bounded so a stuck close() cannot
@@ -1359,17 +1435,13 @@ export class OraAdapter implements IDbAdapterInternal {
 				if (!closeOk) closeFailed = true
 			}
 			if (closeFailed) {
-				// The drop must not race a cursor close still in flight: wait for any that
-				// timed out, then drop. If the first drop is refused (the connection was still
-				// busy with one of those closes), the retry below runs only AFTER they settle.
-				try {
-					await boundedWait(conn.close({ drop: true }))
-					return
-				} catch { /* refused (still busy): retry after the pending closes settle */ }
-				if (pendingCloses.length > 0) {
-					await Promise.allSettled(pendingCloses)
-					try { await boundedWait(conn.close({ drop: true })) } catch { /* best-effort */ }
-				}
+				// The drop must not race a cursor close still in flight. dropConnection
+				// issues one close({drop:true}) and, only if the driver refuses it (busy
+				// with one of those closes), retries in the background AFTER the pending
+				// closes settle - keyed off the actual rejection of the close promise, not
+				// a boundedWait timeout, so a late refusal still gets its retry and the pool
+				// slot is never leaked (finding #18). The retry does not delay release.
+				dropConnection([...pendingCloses])
 				return
 			}
 			// An ambiguous COMMIT outcome poisons the session (its transaction state is unknown):
@@ -1627,11 +1699,16 @@ export class OraAdapter implements IDbAdapterInternal {
 							if (signal.aborted) {
 								// Close the already-obtained cursors WITHOUT reading; a close that
 								// fails leaves the cursor open server-side, so the session cannot be
-								// pooled cleanly and must be marked dropped (finding #14).
+								// pooled cleanly and must be marked dropped (finding #14). Close the
+								// OUT/INOUT Lobs too: materializeLobs with an aborted signal destroys
+								// every Lob without getData() and throws the abort, marked with the
+								// cleanup-failed flag if a teardown failed, so the catch below drops
+								// the session (finding #14).
 								try { await res.resultSet?.close() } catch { dropped = true }
 								for (const item of (res.implicitResults ?? [])) {
 									if (item !== undefined && !Array.isArray(item)) { try { await item.close() } catch { dropped = true } }
 								}
+								await materializeLobs(res.outBinds, signal)
 								throw abortError(signal.reason)
 							}
 							let rows: Record<string, unknown>[] = []

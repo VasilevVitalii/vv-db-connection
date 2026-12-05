@@ -93,6 +93,17 @@ export interface IndexInfo {
 	unique: boolean
 	primary: boolean
 	columns: IndexColumn[]
+	/**
+	 * Признак фильтрованного индекса (sys.indexes.has_filter, SQL Server): индексирует
+	 * только строки, удовлетворяющие WHERE-предикату. Присутствует только у mssql.
+	 */
+	filtered?: boolean
+	/**
+	 * WHERE-предикат фильтрованного индекса (sys.indexes.filter_definition, SQL Server).
+	 * Может быть null даже при filtered=true — определение недоступно без прав
+	 * VIEW DEFINITION на таблицу. Присутствует только у mssql.
+	 */
+	filterDefinition?: string | null
 }
 
 export interface ConstraintInfo {
@@ -145,8 +156,10 @@ export interface SequenceRef {
  *
  * `schema: string | null` в describeTable/listIndexes/listConstraints: mssql/pg при
  * `null` подставляют дефолтную схему ('dbo'/'public'); Oracle под `null` читает всех
- * владельцев (дефолтной схемы нет) и возвращает владельца, найденного в каталоге;
- * Firebird под `null` читает все объекты (схем нет) и возвращает `null`.
+ * владельцев (дефолтной схемы нет) и возвращает владельца, найденного в каталоге —
+ * если имя совпадает у нескольких владельцев, возвращается ошибка AMBIGUOUS_OBJECT
+ * с предложением указать схему; Firebird под `null` читает все объекты (схем нет) и
+ * возвращает `null`.
  *
  * Каждый метод возвращает TResult — ошибка выполнения не бросается, а приходит как
  * `{ ok: false, error: TDbError }`, консистентно с exec/version/ping. TResult покрывает

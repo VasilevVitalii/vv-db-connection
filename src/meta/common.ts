@@ -36,17 +36,18 @@ export function baseTypeName(raw: string, isSystem = true): string {
 
 /** Единая классификация типов. */
 export function typeCategory(kind: TDbKind, dataType: string, scale?: number | null): TypeCategory {
-	const t = dataType.trim().toLowerCase()
-
 	switch (kind) {
 		case 'mssql':
-			return mssqlCategory(t)
+			return mssqlCategory(dataType.trim().toLowerCase())
 		case 'pg':
-			return pgCategory(t)
+			// pg не приводит имя к нижнему регистру целиком: quoted identifier ("CHAR")
+			// сохраняет регистр и может быть пользовательским типом, а не встроенным
+			// "char" (OID 18); регистр учитывается внутри pgCategory.
+			return pgCategory(dataType)
 		case 'ora':
-			return oraCategory(t, scale)
+			return oraCategory(dataType.trim().toLowerCase(), scale)
 		case 'fb':
-			return fbCategory(t)
+			return fbCategory(dataType.trim().toLowerCase())
 		// Неизвестный kind возможен только на рантайме (DbConnection принимает такой
 		// объект), и каталог для него отвечает ошибкой раньше, чем сюда попадут колонки.
 		// Всё равно возвращаем типобезопасный 'other' вместо undefined.
@@ -75,23 +76,26 @@ function pgCategory(t: string): TypeCategory {
 	// Collapsing whitespace afterwards turns `timestamp (3) with time zone` into
 	// `timestamp with time zone`, which the classifier below does recognise.
 	const base = t.replace(/\[\]$/, '').replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '').replace(/\s+/g, ' ').trim()
-	if (['smallint', 'integer', 'bigint'].includes(base)) return 'integer'
-	if (['numeric', 'money'].includes(base)) return 'decimal'
-	if (['real', 'double precision'].includes(base)) return 'float'
+	// Регистр внутри двойных кавычек значим: «"char"» — точное написание внутреннего
+	// однобайтового типа (OID 18), а «"CHAR"» / «"Char"» — пользовательские quoted-типы,
+	// категорию которых по имени определить нельзя (нужен OID). Поэтому quoted-имя не
+	// приводится к нижнему регистру; любой иной quoted identifier → 'other'.
+	if (base === '"char"') return 'string'
+	if (base.startsWith('"')) return 'other'
+	const lower = base.toLowerCase()
+	if (['smallint', 'integer', 'bigint'].includes(lower)) return 'integer'
+	if (['numeric', 'money'].includes(lower)) return 'decimal'
+	if (['real', 'double precision'].includes(lower)) return 'float'
 	// bpchar — внутреннее имя типа «character» (OID 1042): format_type() может вернуть его
 	// без модификатора длины (bpchar) вместо character(n). Суффикс массива срезается выше,
 	// поэтому bpchar[] тоже попадает сюда; классификация по имени должна совпадать с
 	// классификацией по OID (1042 → string).
-	// «"char"» — точное написание внутреннего однобайтового типа (OID 18): format_type()
-	// возвращает его в кавычках, и имя (после среза суффикса массива — «"char"[]» → «"char"»)
-	// должно классифицироваться как string, согласованно с OID 18/1002. Кавычки с
-	// произвольных имён при этом не снимаются — это точный литерал, а не правило.
-	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text', '"char"'].includes(base)) return 'string'
-	if (base === 'bytea') return 'binary'
-	if (base === 'boolean') return 'boolean'
-	if (base === 'date') return 'date'
-	if (base === 'time' || base === 'time without time zone' || base === 'time with time zone') return 'time'
-	if (base === 'timestamp' || base === 'timestamp without time zone' || base === 'timestamp with time zone')
+	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text'].includes(lower)) return 'string'
+	if (lower === 'bytea') return 'binary'
+	if (lower === 'boolean') return 'boolean'
+	if (lower === 'date') return 'date'
+	if (lower === 'time' || lower === 'time without time zone' || lower === 'time with time zone') return 'time'
+	if (lower === 'timestamp' || lower === 'timestamp without time zone' || lower === 'timestamp with time zone')
 		return 'timestamp'
 	return 'other'
 }
