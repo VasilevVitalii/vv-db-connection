@@ -243,8 +243,18 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// deadline knob, so each is bounded independently - a driver that never closes would
 	// otherwise hang the whole run instead of failing it.
 	after(async () => {
-		await withWatchdog(db.close(), IO_WATCHDOG_MS, `${name} pool close did not settle in time`)
-		await withWatchdog(verifyDb.close(), IO_WATCHDOG_MS, `${name} verify pool close did not settle in time`)
+		// Close both pools concurrently, each under its own independent watchdog, and
+		// observe both outcomes via allSettled: a db.close() that fails or times out must
+		// not skip verifyDb.close() (which would leave its pool alive and hang the process).
+		// When both fail, both reasons are preserved in one AggregateError instead of the
+		// first failure masking the second.
+		const results = await Promise.allSettled([
+			withWatchdog(db.close(), IO_WATCHDOG_MS, `${name} pool close did not settle in time`),
+			withWatchdog(verifyDb.close(), IO_WATCHDOG_MS, `${name} verify pool close did not settle in time`),
+		])
+		const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected').map((r) => r.reason)
+		if (failures.length === 1) throw failures[0]
+		if (failures.length > 1) throw new AggregateError(failures, `${name} pool close failed on both connections`)
 	})
 
 	// Each test owns its own scratch table: a stale leftover from one test's failed DROP must

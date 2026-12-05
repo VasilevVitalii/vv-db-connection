@@ -26,6 +26,7 @@ const flushMicrotasks = async (): Promise<void> => {
 // hanging the run.
 async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | undefined, result: number): Promise<void> {
 	const realSetTimeout = globalThis.setTimeout.bind(globalThis)
+	const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
 	const setTimeoutMock = t.mock.method(globalThis, 'setTimeout', () => ({} as unknown as ReturnType<typeof setTimeout>))
 	try {
 		let releaseBody!: () => void
@@ -44,15 +45,25 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 			// leave the body blocked while its mock is restored underneath it.
 			releaseBody()
 		}
-		const r = await Promise.race([
-			rPromise,
-			new Promise<never>((_, reject) => realSetTimeout(() => reject(new Error('withTxTimeout did not settle after the body was released')), 5_000)),
-		])
-		assert.deepEqual(r, { ok: true, result })
-		assert.equal(bodyRan, true, 'the body must run and deliver its result')
-		// Re-check after the call settled: a timer armed only after the body left the barrier
-		// would be invisible to the pre-release check above.
-		assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer after the call settles')
+		// The real watchdog below bounds the await of the released body; keep its handle so a
+		// successful race still clears it in the finally (a stray 5s timer would delay the
+		// process exit), using the real clearTimeout saved before the mock replaced setTimeout.
+		let watchdogTimer: ReturnType<typeof setTimeout> | undefined
+		try {
+			const r = await Promise.race([
+				rPromise,
+				new Promise<never>((_, reject) => {
+					watchdogTimer = realSetTimeout(() => reject(new Error('withTxTimeout did not settle after the body was released')), 5_000)
+				}),
+			])
+			assert.deepEqual(r, { ok: true, result })
+			assert.equal(bodyRan, true, 'the body must run and deliver its result')
+			// Re-check after the call settled: a timer armed only after the body left the barrier
+			// would be invisible to the pre-release check above.
+			assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer after the call settles')
+		} finally {
+			if (watchdogTimer !== undefined) realClearTimeout(watchdogTimer)
+		}
 	} finally {
 		setTimeoutMock.mock.restore()
 	}

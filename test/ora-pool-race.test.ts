@@ -45,11 +45,17 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	let getConnectionCalls = 0
 	let bothAcquiring!: () => void
 	const bothAcquiringP = new Promise<void>((resolve) => { bothAcquiring = resolve })
+	// The readiness signal (bothAcquiringP) is separate from the barrier that holds the
+	// two acquires open: a single promise used for both would let the second call's own
+	// signal open the barrier the first call is still blocked on, so the test could never
+	// observe both acquires parked at the barrier (which is the regression it guards).
+	let releaseAcquire!: () => void
+	const acquireBarrier = new Promise<void>((resolve) => { releaseAcquire = resolve })
 	const fakePool = {
 		getConnection: async () => {
 			getConnectionCalls += 1
 			if (getConnectionCalls === 2) bothAcquiring()
-			await bothAcquiringP
+			await acquireBarrier
 			return fakeConn
 		},
 		close: async () => {},
@@ -123,7 +129,7 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 		// reject at the first failure and leave the second operation in flight. A cleanup
 		// timeout is secondary to the primary failure.
 		releasePool()
-		bothAcquiring()
+		releaseAcquire()
 		await withTimeout(Promise.allSettled([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
 	}
 	if (caught) throw caughtErr
@@ -197,18 +203,20 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 		// hang forever on an unopened gate.
 		release()
 	}
+	// Wait for ALL launched operations under a single bound on BOTH paths: waiting for p
+	// then closing sequentially would let a rejection/timeout of p abort the test before
+	// close() was awaited, leaving it in flight while node:test restores the mocks. On the
+	// primary-failure path the same single allSettled is used (closing stays undefined only
+	// when close() threw synchronously), and a cleanup timeout never replaces the original
+	// error: it is swallowed so caughtErr is still rethrown. allSettled waits for both; each
+	// outcome is asserted separately below.
+	const ops: Promise<unknown>[] = [p]
+	if (closing !== undefined) ops.push(closing)
 	if (caught) {
-		// Bounded-wait the launched operations before rethrowing the original error, so
-		// they settle before node:test restores the mocks. A cleanup timeout is secondary.
-		await withTimeout(p, 5000, 'execStream during pool creation').catch(() => {})
-		if (closing !== undefined) await withTimeout(closing, 5000, 'close() during pool creation').catch(() => {})
+		await withTimeout(Promise.allSettled(ops), 5000, 'execStream and close() during pool creation').catch(() => {})
 		throw caughtErr
 	}
-	// reviewN #94: wait for BOTH launched operations under a single bound. Waiting for p
-	// then closing sequentially would let a rejection/timeout of p abort the test before
-	// close() was awaited, leaving it in flight while node:test restores the mocks.
-	// allSettled waits for both; each outcome is asserted separately below.
-	await withTimeout(Promise.allSettled([p, closing!]), 5000, 'execStream and close() during pool creation')
+	await withTimeout(Promise.allSettled(ops), 5000, 'execStream and close() during pool creation')
 
 	assert.equal(createPoolCalls, 1, 'a single pool must be created')
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')

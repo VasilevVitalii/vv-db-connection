@@ -921,14 +921,17 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	// never-emitted event, and the immediate .catch keeps that rejection "handled" until an
 	// await reaches it.
 	let generator!: Promise<void>
-	// generatorFailure is a DERIVED promise that rejects as soon as generator does. It is
-	// raced against the event waits below AND against the first waitFor() — but query() runs
-	// on the adapter's microtask, AFTER the first race is built, so a bare `!`-declared slot
-	// would be undefined there and Promise.race([waitFor, undefined]) would resolve instantly.
-	// Initialise it to a never-settling promise: it keeps the first race honest (the wait
-	// still settles on the watchdog arm) and is replaced by the real derived promise in
-	// query(), whose rejection is handled immediately below.
-	let generatorFailure: Promise<never> = new Promise<never>(() => {})
+	// generatorFailure is ONE error promise created BEFORE the transaction starts. The event
+	// waits below (including the first waitFor race) are built before query() runs, so they
+	// capture the value of this binding at build time — reassigning a derived promise inside
+	// query() would not update a race that already holds the old (never-settling) promise.
+	// Reject this single deferred from the generator's error handler instead, so every race
+	// rejects with the generator's own error as soon as it fails.
+	let rejectGeneratorFailure!: (err: unknown) => void
+	const generatorFailure = new Promise<never>((_, reject) => { rejectGeneratorFailure = reject })
+	// Mark it handled, or an early generator failure (before the first race below) surfaces
+	// as an unhandledRejection while only a barrier timeout is reported.
+	generatorFailure.catch(() => {})
 	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
 		const req = this
 		const events: Array<() => void> = [
@@ -947,15 +950,11 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 			}
 			resolveQuery({})
 		})()
-		generatorFailure = generator.then(
-			() => new Promise<never>(() => {}),
-			(err: unknown) => Promise.reject(err),
-		)
-		generator.catch(() => {})
-		// generatorFailure is a DERIVED promise that rejects whenever generator does; mark it
-		// handled too, or an early generator failure (before the first race below) surfaces as
-		// an unhandledRejection while only a barrier timeout is reported.
-		generatorFailure.catch(() => {})
+		// Surface a generator failure through the pre-created deferred, never a reassignment:
+		// the races below already hold a reference to generatorFailure and must reject with
+		// the generator's own error instead of timing out on a never-emitted event. The catch
+		// also keeps the generator's rejection handled (it returns undefined).
+		generator.catch(rejectGeneratorFailure)
 		return new Promise((resolve) => { resolveQuery = resolve })
 	})
 
@@ -1002,6 +1001,17 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 		// rollback bound, not the watchdog, and must not be counted as a liveness re-arm.
 		assert.equal(armedAll.length, 5, `send + error + recordset + row + rowsaffected must each arm; got ${armedAll.length}`)
 		assert.deepEqual(clearedAll, armedAll, 'each re-arm must clear the previous timer and done must clear the last')
+
+		// Await the transaction result in the SAME protected block as the event checks: if
+		// the events all passed but this wait times out, the failure must still cancel the
+		// stuck transaction and wait for its cleanup below — not fall through to the finally
+		// that would restore the mocks under a still-running transaction.
+		const r = await bounded(p, 'the transaction to settle after done')
+		// The statement error is still reported, but the connection must not be torn down:
+		// 'done' arrived naturally and rollback ran on a healthy connection.
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'query')
+		assert.equal(destroyed, 0, 'the watchdog must not fire while the batch keeps emitting liveness events')
 	} catch (err) {
 		failed = true
 		caught = err
@@ -1012,31 +1022,25 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 		for (const a of advance) a()
 	}
 
+	// On ANY failure (event checks OR the result wait) cancel the stuck transaction and
+	// bounded-wait for its cleanup, keeping the primary assertion error; on success 'done'
+	// settled the transaction with the recorded statement error (kind 'query'), so there is
+	// no abort and the waits below are no-ops.
 	try {
-		if (failed) {
-			// Cancel the transaction only on failure: on success 'done' must settle it with
-			// the recorded statement error (kind 'query'), not an abort.
-			controller.abort(new Error('cancel'))
-			await bounded(p, 'the aborted transaction to settle').catch(() => {})
-			// The generator was unblocked by the finally above but still finishes on later
-			// setImmediates; wait for it (bounded) so the mocks are not restored under a
-			// still-running stream, keeping the original assertion error as the primary.
-			await bounded(generator, 'the query generator to finish after unblocking').catch(() => {})
-			throw caught
-		}
-
-		const r = await bounded(p, 'the transaction to settle after done')
-		// The statement error is still reported, but the connection must not be torn down:
-		// 'done' arrived naturally and rollback ran on a healthy connection.
-		assert.equal(r.ok, false)
-		if (!r.ok) assert.equal(r.error.kind, 'query')
-		assert.equal(destroyed, 0, 'the watchdog must not fire while the batch keeps emitting liveness events')
+		if (failed) controller.abort(new Error('cancel'))
+		// The generator was unblocked by the finally above but still finishes on later
+		// setImmediates; bound both waits so the mocks are never restored under a
+		// still-running stream or transaction, keeping the primary error as primary.
+		await bounded(p, 'the transaction to settle').catch(() => {})
+		await bounded(generator, 'the query generator to finish').catch(() => {})
 	} finally {
 		// Restore the mocks on every path; the transaction waits above are bounded so the
 		// mocks are never restored under a still-running background task.
 		setT.mock.restore()
 		clearT.mock.restore()
 	}
+
+	if (failed) throw caught
 })
 
 // review16 2.2: after the watchdog tears the socket down, the rollback in the catch must
@@ -1084,6 +1088,15 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 	p.catch(() => {}) // handled at launch: the result await comes only after the barrier waits
 
 	let watchdogFired = false
+	// Fire the currently-armed watchdog: remove the handle from the active list BEFORE
+	// invoking its callback, so a throw from the callback cannot leave the handle in the
+	// list for the cleanup below to fire a second time.
+	const fireWatchdog = (): void => {
+		const handle = armed.shift()
+		if (!handle) return
+		watchdogFired = true
+		handle.fn()
+	}
 	let caught: unknown
 	let failed = false
 	try {
@@ -1092,8 +1105,7 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 		savedReq.emit('error', new Error('boom'))
 		assert.equal(armed.length, 1, 'the error must re-arm, leaving exactly one active handle')
 		assert.ok(!armed.includes(sendHandle), 'the send-time handle must be cleared by the re-arm')
-		armed[0].fn() // fire the currently-armed watchdog
-		watchdogFired = true
+		fireWatchdog() // fire the currently-armed watchdog (removed from the active list first)
 
 		const r = await bounded(p, 'the watchdog to settle the exec')
 		assert.equal(r.ok, false)
@@ -1113,7 +1125,7 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 	let cleanupErr: unknown
 	let cleanupFailed = false
 	try {
-		if (!watchdogFired && armed.length > 0) armed[0].fn()
+		if (!watchdogFired) fireWatchdog()
 		await bounded(p, 'the watchdog to settle the exec').catch(() => {})
 	} catch (err) {
 		cleanupFailed = true
@@ -1364,15 +1376,20 @@ test('execTxDynamic cuts a statement silent from the start (watchdog armed at se
 
 	let caught: unknown
 	let failed = false
+	// Fire the currently-armed watchdog: remove the handle from the active list BEFORE
+	// invoking its callback, so a throw from the callback cannot leave the handle in the
+	// list for the cleanup below to fire a second time.
+	const fireWatchdog = (): void => {
+		const handle = armed.shift()
+		if (handle) handle.fn()
+	}
 	try {
 		// waitFor() bounds the wait with an independent wall-clock deadline: the counted
 		// loop before could give up early under a loaded event loop (before the timer was
 		// registered) and, on a regression, never waited with a diagnosable deadline.
 		await waitFor(() => armed.length >= 1, 'the watchdog to be armed at statement send')
 		assert.equal(armed.length, 1, 'the watchdog must be armed at statement send, not only after the first event')
-		const active = armed[0]
-		armed.splice(0, 1) // a fired watchdog is no longer active
-		active.fn()
+		fireWatchdog() // remove the active handle from the list before firing its callback
 
 		const r = await bounded(p, 'the watchdog to settle the silent statement')
 		assert.equal(r.ok, false)
@@ -1392,7 +1409,7 @@ test('execTxDynamic cuts a statement silent from the start (watchdog armed at se
 	let cleanupErr: unknown
 	let cleanupFailed = false
 	try {
-		if (armed.length > 0) armed[0].fn()
+		if (armed.length > 0) fireWatchdog()
 		await bounded(p, 'the watchdog to settle the silent statement').catch(() => {})
 	} catch (err) {
 		cleanupFailed = true

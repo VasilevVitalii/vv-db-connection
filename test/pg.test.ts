@@ -25,9 +25,9 @@ runDbSuite('pg', conn, 'SELECT :v AS v', (table) => ({
 // Races a promise against a hard wall-clock deadline and clears the timer once settled, so
 // a stream (or any awaited step) that never finishes fails the test instead of hanging the
 // suite, and leaves no timer behind after a successful race. The timer comes from
-// node:timers, saved at import time, so it is unaffected by t.mock.timers: it works both in
-// tests that mock setTimeout to drive a deadline and in tests that do not. It returns the
-// awaited value, so a call that must yield a result (a transaction outcome, a client
+// node:timers, saved at import time, so it is unaffected by the mocked global setTimeout:
+// it works both in tests that capture setTimeout to drive a deadline and in tests that do
+// not. It returns the awaited value, so a call that must yield a result (a transaction outcome, a client
 // release) is bounded by the same helper instead of a second one.
 async function boundedReal<T>(p: Promise<T>, what: string, ms = 5_000): Promise<T> {
 	let timer: ReturnType<typeof realSetTimeout> | undefined
@@ -63,22 +63,21 @@ async function ready<T>(op: Promise<unknown>, barrier: Promise<T>, what: string,
 	return outcome.v
 }
 
-// @types/node here is pinned to the 18.19 shape, whose MockTimers.enable takes the
-// deprecated array form; Node 20.11+ switched to an options object ({ apis }). Node
-// 20.0-20.3 shipped no MockTimers at all, and 20.4-20.10 only understand the array form,
-// so the form is chosen by minor version too - and when MockTimers is absent the caller
-// must skip (t.skip) the timer-driven scenario instead of throwing. Returns the skip
-// reason, or null once the timers were enabled.
-function enableMockTimers(t: TestContext): string | null {
-	const [major = 0, minor = 0] = process.versions.node.split('.').map((n) => Number(n))
-	const timers = (t.mock as unknown as { timers?: { enable: unknown } }).timers
-	if (timers === undefined) return 'node: MockTimers is unavailable on this Node version'
-	if (major >= 21 || (major === 20 && minor >= 11)) {
-		;(timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis: ['setTimeout'] })
-	} else {
-		;(timers as unknown as { enable: (apis: string[]) => void }).enable(['setTimeout'])
-	}
-	return null
+// Captures setTimeout callbacks directly instead of MockTimers: MockTimers.enable()'s
+// argument form flip-flopped between the deprecated array and the { apis } object across
+// Node 20.x, and the object form only landed in 21.2 (breaking 21.0/21.1, which the old
+// major >= 21 check misrouted into the object form); the API is also absent before 20.4.
+// Driving the deadline manually works on every Node the package supports (engines >=18.19):
+// each arm records the callback and its delay, calling fn() fires it, and clearTimeout is a
+// no-op so a fired timer's own cleanup never touches a real handle.
+function captureTimers(t: TestContext): Array<{ fn: () => void; ms: number }> {
+	const arms: Array<{ fn: () => void; ms: number }> = []
+	t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms?: number) => {
+		arms.push({ fn, ms: ms ?? 0 })
+		return { fn } as unknown as ReturnType<typeof setTimeout>
+	})
+	t.mock.method(globalThis, 'clearTimeout', () => {})
+	return arms
 }
 
 // A colon inside a string literal is text, not a parameter: the query must come back
@@ -149,8 +148,7 @@ test('pg: param not found fails before connecting', async (t) => {
 // and the call ends at once. The connect() promise keeps running; once it resolves, the
 // late client is healthy (BEGIN never ran), so it is returned to the pool, not destroyed.
 test('pg: execTxDynamic returns a healthy client to the pool when the deadline fires during connect', { timeout: 20_000 }, async (t) => {
-	const skipMockTimers = enableMockTimers(t)
-	if (skipMockTimers) { t.skip(skipMockTimers); return }
+	const timers = captureTimers(t)
 	let releaseGate!: () => void
 	const gate = new Promise<void>((resolve) => { releaseGate = resolve })
 	let released = 0
@@ -186,7 +184,9 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 	let failure: unknown
 	try {
 		await ready(rPromise, connectP, 'connect() to be entered before the transaction settles')
-		await t.mock.timers.tick(50) // the deadline fires while connect() hangs
+		const deadline = timers.find((arm) => arm.ms === 50)
+		assert.ok(deadline, 'the 50ms deadline timer must be armed before the deadline fires')
+		deadline.fn() // the deadline fires while connect() hangs
 		// The deadline alone — not a completed connect() — must settle the transaction, so
 		// await it while the barrier is still closed: a regression that defers the timeout
 		// result until teardown would hang this bounded wait instead of silently passing.
@@ -231,8 +231,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 // is the deterministic backstop (mssql's teardown is best-effort, so it cannot be the only
 // line of defence).
 test('pg: a cb that resolves after the deadline does not commit', { timeout: 5000 }, async (t) => {
-	const skipMockTimers = enableMockTimers(t)
-	if (skipMockTimers) { t.skip(skipMockTimers); return }
+	const timers = captureTimers(t)
 	let commits = 0
 	let rollbacks = 0
 	let releasedSig!: () => void
@@ -264,10 +263,13 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 	}, 30)
 
 	// Wait for the cb to enter, then fire the deadline deterministically: the timer is
-	// mocked, so only tick() advances it - no real 30 ms race. `ready` also watches
-	// rPromise from the start, so an early settle surfaces here instead of hanging.
+	// captured, so only calling its callback advances it - no real 30 ms race. `ready`
+	// also watches rPromise from the start, so an early settle surfaces here instead of
+	// hanging.
 	await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
-	await t.mock.timers.tick(30)
+	const deadline = timers.find((arm) => arm.ms === 30)
+	assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
+	deadline.fn()
 	const r = await rPromise
 
 	// The outer call settles at the deadline; the cb's continuation and the adapter's
@@ -288,8 +290,7 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 // socket teardown. A cb that ignores the abort and calls exec again after the deadline must
 // see a rejection (kind 'timeout'), not a statement run on the torn-down transaction.
 test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000 }, async (t) => {
-	const skipMockTimers = enableMockTimers(t)
-	if (skipMockTimers) { t.skip(skipMockTimers); return }
+	const timers = captureTimers(t)
 	const queries: string[] = []
 	let releasedSig!: () => void
 	const releasedP = new Promise<void>((resolve) => {
@@ -333,7 +334,9 @@ test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000
 
 	// Gate the cb entry, then fire the deadline deterministically - no real 30 ms race.
 	await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
-	await t.mock.timers.tick(30)
+	const deadline = timers.find((arm) => arm.ms === 30)
+	assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
+	deadline.fn()
 	const r = await rPromise
 
 	assert.equal(await execOutcome, true, 'exec after the deadline must reject with kind timeout')

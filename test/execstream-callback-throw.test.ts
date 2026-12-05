@@ -19,25 +19,32 @@ const conn: TConnMssql = {
 
 class FakeRequest {
 	stream = false
-	private handlers = new Map<string, (...args: any[]) => void>()
+	private handlers = new Map<string, Array<(...args: any[]) => void>>()
 	private thrown: Error[] = []
 	constructor(private readonly onCancel?: () => void) {}
 	input(_name: string, _value: unknown): void {}
-	on(event: string, cb: (...args: any[]) => void): void { this.handlers.set(event, cb) }
+	on(event: string, cb: (...args: any[]) => void): void {
+		// The driver's request is an EventEmitter: a repeated on() ADDS a handler rather than
+		// replacing the previous one. Store an array per event so every subscription runs and
+		// a second on('row') cannot silently drop the first handler's outcome.
+		const list = this.handlers.get(event) ?? []
+		list.push(cb)
+		this.handlers.set(event, list)
+	}
 	cancel(): void { this.onCancel?.() }
 	query(_q: string): void {
 		// Emit a row and then finish synchronously, exactly as tedious does inside its
-		// own event handlers.
-		const rowHandler = this.handlers.get('row')
-		if (rowHandler) {
+		// own event handlers. Every handler registered for an event runs (the driver calls
+		// all of them, not just the last), and each handler's throw is captured separately
+		// so one throwing handler cannot stop the others from running.
+		for (const rowHandler of this.handlers.get('row') ?? []) {
 			try {
 				rowHandler({ id: 1 })
 			} catch (err) {
 				this.thrown.push(err as Error)
 			}
 		}
-		const doneHandler = this.handlers.get('done')
-		if (doneHandler) {
+		for (const doneHandler of this.handlers.get('done') ?? []) {
 			try {
 				doneHandler()
 			} catch (err) {
