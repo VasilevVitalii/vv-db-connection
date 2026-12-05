@@ -11,7 +11,10 @@ const optsOf = (cfg: ReturnType<typeof buildPoolConfig>): Opts => (cfg.options ?
 test('mssql: buildPoolConfig disables the driver timeout and keeps TLS off by default', () => {
 	const cfg = buildPoolConfig({ kind: 'mssql', server: 'srv', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	assert.equal(cfg.server, 'srv')
-	assert.equal(cfg.port, 1433)
+	// port is left to tedious's own default (1433) and omitted so a named instance in
+	// server (host/instance) is not broken: tedious throws when both port and
+	// instanceName are set.
+	assert.equal(cfg.port, undefined)
 	assert.equal(cfg.database, undefined)
 	assert.equal(cfg.user, 'u')
 	assert.equal(cfg.password, 'p')

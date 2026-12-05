@@ -70,6 +70,17 @@ function toText(v: unknown): string | null {
 	return String(v)
 }
 
+// RDB$DEFAULT_SOURCE — не CHAR с заполнением: читаем как сохранено, НЕ срезая хвост
+// (FS().trim() потерял бы завершающий перевод строки после однострочного комментария, и
+// при подстановке в DDL следующий токен попал бы в комментарий). stripDefault снимает
+// только префикс `DEFAULT ` и пробелы перед выражением.
+const DS = (r: Record<string, unknown>, k: string): string | null => {
+	const v = ci(r, k)
+	if (v == null) return null
+	const t = toText(v)
+	return t == null ? null : stripDefault(t)
+}
+
 // Длина строки по code point'ам, а не UTF-16 code unit'ам: суррогатная пара (символ вне
 // BMP) — один code point. Firebird считает длину CHAR-имён по символам, поэтому `.length`
 // разошёлся бы с каталогом и дал бы ложное «другой объект» для имён с такими символами.
@@ -493,9 +504,14 @@ export const fbCatalog: CatalogAdapter = {
 			// откатываемся к суффиксу «[]» без границ.
 			const bounds = dimMap.get(name) ?? []
 			const dimsCount = N(r, 'dimensions') ?? 0
+			// Границы отдаём только когда каталог дал строку для КАЖДОГО из RDB$DIMENSIONS
+			// измерений; частичный список не выдаём за полное описание (тогда откат к «[]»).
+			// Границы нескольких измерений — через запятую внутри ОДНОЙ пары скобок (Firebird
+			// integer[1:3,0:9]), а не цепочкой отдельных пар integer[1:3][0:9].
+			const fullBounds = bounds.length > 0 && bounds.length === dimsCount
 			const dataType =
-				bounds.length > 0
-					? elemType + bounds.map((b) => `[${b.lower}:${b.upper}]`).join('')
+				fullBounds
+					? `${elemType}[${bounds.map((b) => `${b.lower}:${b.upper}`).join(',')}]`
 					: elemType + (dimsCount > 0 ? '[]'.repeat(dimsCount) : '')
 			const cat = typeCategory('fb', elemType)
 			const fieldScale = N(r, 'scale')
@@ -510,7 +526,7 @@ export const fbCatalog: CatalogAdapter = {
 				precision: cat === 'decimal' ? N(r, 'field_precision') : null,
 				scale: cat === 'decimal' && fieldScale != null ? -fieldScale : null,
 				nullable: nullFlag === null || nullFlag === 0,
-				defaultValue: stripDefault(FS(r, 'default_source')),
+				defaultValue: DS(r, 'default_source'),
 				isPrimaryKey: pkNames.includes(name),
 				comment: FBComment(r, 'comment'),
 			})

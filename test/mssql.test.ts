@@ -191,6 +191,165 @@ test('mssql: an out param is rejected', () => {
 	)
 })
 
+// review29 #11: buildPoolConfig sets `port` only when the caller gave one. mssql parses
+// server='host\instance' into options.instanceName and tedious throws 'Port and instanceName
+// are mutually exclusive' when a port is present, so a defaulted 1433 would break named
+// instances. Leaving the key off lets the driver apply its own 1433 default. No live DB.
+test('mssql: buildPoolConfig omits port unless it is given (named instance)', () => {
+	const auth = { kind: 'mssql', user: 'u', password: 'p' } as const
+	const named = buildPoolConfig({ kind: 'mssql', server: 'host\\inst', auth } as TConnMssql)
+	assert.equal(named.server, 'host\\inst')
+	assert.ok(!('port' in named), 'no port key when p.port is undefined')
+	const withPort = buildPoolConfig({ kind: 'mssql', server: 'host', port: 18201, auth } as TConnMssql)
+	assert.equal(withPort.port, 18201)
+})
+
+// review29 #12: force-release must exclude the connection from re-issuance BEFORE handing
+// the borrow back. Tearing the socket only after release() would let a waiting borrower
+// receive the live session still carrying the unfinished transaction. Without a socket the
+// connection itself is closed instead of the borrow being released unconditionally.
+test('mssql: force-release tears the socket down before releasing the borrow', async () => {
+	const origPool = sql.ConnectionPool
+	const origTx = sql.Transaction
+	const order: string[] = []
+	const conn = { socket: { destroy: () => { order.push('destroy') } } }
+	class FakePool {
+		constructor(_c: unknown) { /* type the mock from the real constructor */ }
+		on() { /* swallow the pool-level error re-emit */ }
+		connect() { return Promise.resolve(this) }
+		acquire(_r: unknown, cb: (err: unknown, c?: unknown) => void) { cb(null, conn) }
+		release(c: unknown) { assert.equal(c, conn); order.push('release') }
+		close() { return Promise.resolve() }
+		request() { return new EventEmitter() as never }
+	}
+	class FakeTx {
+		_acquiredConnection = conn
+		begin() { return Promise.resolve(this) }
+		rollback() { return Promise.resolve() }
+		commit() { return Promise.resolve() }
+		request() { return new EventEmitter() as never }
+	}
+	try {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = FakePool as unknown as typeof sql.ConnectionPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = FakeTx as unknown as typeof sql.Transaction
+		const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+		const ac = new AbortController()
+		let started!: () => void
+		const startedP = new Promise<void>((r) => { started = r })
+		const run = adapter.execTxDynamic(async () => { started(); await new Promise<never>(() => {}) }, undefined, ac.signal)
+		await startedP
+		ac.abort()
+		await within(run, 5_000, 'execTxDynamic to settle after the abort')
+		assert.deepEqual(order, ['destroy', 'release'], 'destroy the socket before releasing the borrow')
+	} finally {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = origPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = origTx
+	}
+})
+
+test('mssql: force-release closes the connection itself when there is no socket', async () => {
+	const origPool = sql.ConnectionPool
+	const origTx = sql.Transaction
+	const order: string[] = []
+	const conn = { close: () => { order.push('close') } }
+	class FakePool {
+		constructor(_c: unknown) {}
+		on() {}
+		connect() { return Promise.resolve(this) }
+		acquire(_r: unknown, cb: (err: unknown, c?: unknown) => void) { cb(null, conn) }
+		release(c: unknown) { assert.equal(c, conn); order.push('release') }
+		close() { return Promise.resolve() }
+		request() { return new EventEmitter() as never }
+	}
+	class FakeTx {
+		_acquiredConnection = conn
+		begin() { return Promise.resolve(this) }
+		rollback() { return Promise.resolve() }
+		commit() { return Promise.resolve() }
+		request() { return new EventEmitter() as never }
+	}
+	try {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = FakePool as unknown as typeof sql.ConnectionPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = FakeTx as unknown as typeof sql.Transaction
+		const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+		const ac = new AbortController()
+		let started!: () => void
+		const startedP = new Promise<void>((r) => { started = r })
+		const run = adapter.execTxDynamic(async () => { started(); await new Promise<never>(() => {}) }, undefined, ac.signal)
+		await startedP
+		ac.abort()
+		await within(run, 5_000, 'execTxDynamic to settle after the abort')
+		assert.deepEqual(order, ['close', 'release'], 'close the connection before releasing the borrow')
+	} finally {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = origPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = origTx
+	}
+})
+
+// review29 #13: when a callback throws while an exec() is still streaming, the catch waits
+// for the in-flight requests to settle before rolling back. If the watchdog forces the
+// teardown during that wait, the torn-down error must surface (not the callback's own) - the
+// same re-check the fire-and-forget branch already does.
+test('mssql: a watchdog teardown during the settle wait wins over the callback error', async (t) => {
+	const origPool = sql.ConnectionPool
+	const origTx = sql.Transaction
+	const origReq = sql.Request
+	let watchdog: (() => void) | undefined
+	t.mock.method(globalThis, 'setTimeout', (fn: () => void, _delay = 0) => {
+		watchdog = fn
+		return { unref() {} } as unknown as ReturnType<typeof setTimeout>
+	})
+	t.mock.method(globalThis, 'clearTimeout', () => {})
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		input(): void {}
+		query(): Promise<void> { return Promise.resolve() } // never emits done: the statement hangs
+	}
+	class FakePool {
+		constructor(_c: unknown) {}
+		on() {}
+		connect() { return Promise.resolve(this) }
+		acquire(_r: unknown, cb: (err: unknown, c?: unknown) => void) { cb(null, undefined) }
+		release() {}
+		close() { return Promise.resolve() }
+		request() { return new FakeRequest() }
+	}
+	class FakeTx {
+		begin() { return Promise.resolve(this) }
+		rollback() { return Promise.resolve() }
+		commit() { return Promise.resolve() }
+		request() { return new FakeRequest() }
+	}
+	try {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = FakePool as unknown as typeof sql.ConnectionPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = FakeTx as unknown as typeof sql.Transaction
+		;(sql as unknown as { Request: typeof sql.Request }).Request = FakeRequest as unknown as typeof sql.Request
+		const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+		const run = adapter.execTxDynamic(async (exec) => {
+			void exec('SELECT 1 AS x', []) // fire-and-forget: hangs until the watchdog fires
+			throw new Error('callback boom')
+		})
+		// Let the callback throw reach the catch and suspend it in the allSettled wait.
+		for (let i = 0; i < 10 && watchdog === undefined; i++) await new Promise<void>((r) => setImmediate(r))
+		assert.ok(watchdog, 'the exec watchdog must be armed')
+		// Flush the microtasks that carry the throw into the catch's allSettled.
+		await new Promise<void>((r) => setImmediate(r))
+		await new Promise<void>((r) => setImmediate(r))
+		watchdog!() // fire while the catch is suspended in allSettled
+		const res = await run
+		assert.equal(res.ok, false)
+		if (res.ok) return
+		assert.equal(res.error.kind, 'query')
+		assert.match(res.error.message ?? '', /no activity from the driver/)
+		assert.doesNotMatch(res.error.message ?? '', /callback boom/)
+	} finally {
+		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = origPool
+		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = origTx
+		;(sql as unknown as { Request: typeof sql.Request }).Request = origReq
+	}
+})
+
 // review2 4.4: pool() must keep one ConnectionPool across calls, and a failed connect()
 // must not strand it - the next call reconnects on the same pool. mssql's ConnectionPool
 // serializes concurrent connect() calls on an internal stack, so there is no create race

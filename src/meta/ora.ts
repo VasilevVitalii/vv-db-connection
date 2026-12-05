@@ -269,7 +269,7 @@ export const oraCatalog: CatalogAdapter = {
 				`SELECT c.column_id AS position, c.column_name AS name,
 				        c.data_type AS data_type, c.data_type_owner AS data_type_owner, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
-				        c.nullable AS nullable, c.data_default AS default_value,
+				        c.nullable AS nullable, c.data_default AS default_value, c.virtual_column AS virtual_column,
 				        cc.comments AS obj_comment
 				 FROM all_tab_cols c
 				 LEFT JOIN all_col_comments cc
@@ -328,7 +328,9 @@ export const oraCatalog: CatalogAdapter = {
 				precision: cat === 'decimal' ? N(r, 'num_precision') : null,
 				scale: cat === 'decimal' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
-				defaultValue: S(r, 'default_value')?.trimEnd() ?? null,
+				// DATA_DEFAULT хранит и выражение виртуальной колонки — его нельзя выдавать за
+				// DEFAULT; для виртуальных колонок defaultValue = null.
+				defaultValue: S(r, 'virtual_column')?.toUpperCase() === 'YES' ? null : S(r, 'default_value')?.trimEnd() ?? null,
 				isPrimaryKey: pkNames.includes(S(r, 'name')!),
 				comment: S(r, 'obj_comment'),
 			}
@@ -546,13 +548,14 @@ export const oraCatalog: CatalogAdapter = {
 			let idx = map.get(key)
 			if (!idx) {
 				idx = {
-					// Индекс в Oracle живёт в схеме своей таблицы (i.owner = i.table_owner), но
-					// отдельного поля схемы в IndexInfo нет, а голое имя сделало бы одноимённые
-					// индексы из разных схем неразличимыми; конкатенация owner.name вдобавок
-					// теряет границы quoted identifiers ("A.B"."C" и "A"."B.C" слились бы в
-					// A.B.C и могли совпасть с голым именем, содержащим точку). Поэтому имя
-					// возвращаем единообразно квалифицированным, экранируя каждый компонент
-					// отдельно (qid): "A.B"."C" и "A"."B.C" различимы.
+					// Индекс в Oracle может жить в схеме, отличной от схемы своей таблицы
+					// (i.owner может отличаться от i.table_owner), а отдельного поля схемы в
+					// IndexInfo нет; голое имя сделало бы одноимённые индексы из разных схем
+					// неразличимыми, конкатенация owner.name вдобавок теряет границы quoted
+					// identifiers ("A.B"."C" и "A"."B.C" слились бы в A.B.C и могли совпасть с
+					// голым именем, содержащим точку). Поэтому имя возвращаем единообразно
+					// квалифицированным, экранируя каждый компонент отдельно (qid): "A.B"."C"
+					// и "A"."B.C" различимы.
 					name: indexOwner != null ? `${qid(indexOwner)}.${qid(name)}` : qid(name),
 					unique: S(r, 'uniqueness')!.toUpperCase() === 'UNIQUE',
 					primary: pkIndexes.has(key),

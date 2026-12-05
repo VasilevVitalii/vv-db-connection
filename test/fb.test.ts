@@ -7,6 +7,7 @@ import { loadConnections, reachable, runDbSuite, connHost, connPort, scratchName
 import { DbConnection } from '../src/index'
 import type { TDbStreamEvent } from '../src/index'
 import { FbAdapter, buildQuery, execBlockBodyAt } from '../src/db/adapters/fb'
+import { withTxTimeout } from '../src/db/helpers'
 import type { TConnFb } from '../src/db/connection'
 
 // Bounds a wait on a RESULT promise with an independent wall-clock timer from node:timers
@@ -198,6 +199,9 @@ const fbLive = createRequire(import.meta.url)('node-firebird') as {
 	connection?: { _isDetach?: boolean; _retry_connection_id?: unknown; _socket?: { destroy(): void } | null }
 	attach: (options: unknown, callback: (err: unknown, db: unknown) => void) => void
 }
+
+// node-firebird wire constants used to build BLOB column metadata in the mocks below.
+const Const = createRequire(import.meta.url)('node-firebird/lib/wire/const') as { SQL_BLOB: number; isc_blob_text: number }
 
 // Tests that mock attach() also assign to fbLive.connection, and node:test only restores
 // the mocked attach method — the connection property would otherwise leak into the next
@@ -718,4 +722,126 @@ test('fb: buildQuery leaves a :name inside a nested block comment untouched', ()
 		buildQuery('SELECT :a /* outer /* inner */ :ghost */ FROM t', [{ name: 'a', value: 1 }]),
 		{ sql: 'SELECT ? /* outer /* inner */ :ghost */ FROM t', values: [1] },
 	)
+})
+
+// scan-20261205-0010 #4: the deadline timer must be armed AFTER the abort subscription is
+// registered. A hostile external signal (addAbortListener throws on a non-AbortSignal) used
+// to leave the timer running with nothing to clear it; now the subscription is set up first,
+// so a throwing subscription arms no timer at all.
+test('fb: a throwing abort subscription does not arm the deadline timer', async (t) => {
+	const timers = captureTimers(t)
+	const fakeSignal = { aborted: false } as unknown as AbortSignal
+	const p = withTxTimeout<void>(500, async () => ({ ok: true, result: undefined }), fakeSignal)
+	await p.catch(() => {})
+	assert.equal(timers.length, 0, 'no deadline timer may be armed when the abort subscription throws')
+})
+
+// scan-20261205-0010 #8: a BLOB reader that hands back an emitter whose .on() throws must
+// fail the read (kind 'query') instead of escaping the callback and never settling the
+// promise. The emitter registration is now guarded inside the callback.
+test('fb: a BLOB reader whose emitter.on() throws fails as query', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [{ type: Const.SQL_BLOB, subType: 0, alias: 'b' }], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => ({ rows: [{ b: (_tx: unknown, cb: (e: unknown, n: unknown, em: unknown) => void): void => { cb(null, 'b', { on(): void { throw new Error('emitter.on threw') } }) } }], recordCounts: undefined }),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT b FROM t', [])
+		return undefined
+	}), 'the transaction to reject the throwing BLOB emitter')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query')
+		assert.match(String(r.error.message), /emitter\.on threw/)
+	}
+})
+
+// scan-20261205-0010 #9: failIfDown must run right before the COMMIT is issued, including
+// after onCommitting(). A committing handler that drops the connection (connDown becomes
+// true) without aborting the signal used to fall through the old `if (signal.aborted)`
+// check and still send COMMIT on a dead socket. Now it fails with FB_CONN_LOST first.
+test('fb: a connection dropped by onCommitting stops the COMMIT from being sent', async (t) => {
+	guardFbConnection(t)
+	let commitCalls = 0
+	let committingRan = false
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], type: 0, releaseAsync: async (): Promise<void> => {}, executeAsync: async (): Promise<unknown> => ({ data: [], fetched: true }) }),
+		commitAsync: async (): Promise<void> => { commitCalls += 1 },
+	}
+	const fakeConn = {
+		_isDetach: false,
+		_retry_connection_id: undefined,
+		_socket: { destroyed: false, destroy(): void { this.destroyed = true } },
+		startTransaction: (_iso: unknown, cb: (err: unknown, tx: unknown) => void): void => { cb(null, fakeTx) },
+	}
+	const fakeDb = { connection: fakeConn }
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const priv = adapter as unknown as { _execStream: (db: unknown, sql: string, values: unknown[], signal: AbortSignal | undefined, cb: (e: unknown) => void, onCommitting?: () => void, markCommitting?: () => void) => Promise<void> }
+
+	await assert.rejects(
+		bounded(
+			priv._execStream(fakeDb, 'UPDATE t SET x = 1', [], undefined, () => {}, () => { committingRan = true; fakeConn._isDetach = true }, undefined),
+			'the stream to fail after the commit-phase loss',
+		),
+		(err: unknown) => (err as { kind?: string }).kind === 'query' && (err as { code?: string }).code === 'FB_CONN_LOST',
+	)
+	assert.equal(committingRan, true, 'onCommitting must run before the COMMIT guard')
+	assert.equal(commitCalls, 0, 'COMMIT must not be sent on a connection onCommitting just dropped')
+})
+
+// scan-20261205-0010 #10: a connection loss that lands while queryAsync is in flight must
+// stop the transaction path before it reads BLOBs or returns rows the caller would take as
+// valid. The loss is re-checked after queryAsync, before each BLOB read and before the return.
+test('fb: a loss during queryAsync skips the BLOB read and fails as query', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	let readerCalled = false
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [{ type: Const.SQL_BLOB, subType: 0, alias: 'b' }], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => {
+			// Lose the connection while queryAsync is "in flight", before it resolves.
+			fakeDb.emit('error', new Error('socket hang up'))
+			return { rows: [{ b: (): never => { readerCalled = true; throw new Error('blob must not be read') } }], recordCounts: undefined }
+		},
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT b FROM t', [])
+		return undefined
+	}), 'the transaction to fail after the in-flight loss')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query')
+		assert.equal(r.error.code, 'FB_CONN_LOST')
+	}
+	assert.equal(readerCalled, false, 'the BLOB must not be read after the loss')
 })

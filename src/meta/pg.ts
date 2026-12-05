@@ -40,13 +40,12 @@ function refAction(code: string | null): ReferentialAction {
 	}
 }
 
-/** Имя типа: ARRAY/USER-DEFINED → читаемое имя из format_type (иначе `_int4` вместо `integer[]`). */
-function pgDataType(dataType: string, udtName: string | null, fmtType: string | null): string {
-	const t = dataType.toLowerCase()
-	// Сохраняем написание из каталога: quoted identifier "Status"[] не должен терять
-	// регистр — нормализацию для классификации typeCategory делает отдельно.
-	if (t === 'array' || t === 'user-defined') return fmtType ?? udtName ?? dataType
-	return t
+/** Имя типа формируется в SQL: пользовательские типы и массивы квалифицируются по OID с
+ * quote_ident (явная схема, не зависит от search_path), встроенные имена — через
+ * format_type()/CASE. JS ничего не нормализует: quoted identifier "Status"[] не должен
+ * терять регистр, поэтому нижний регистр здесь не приводится. */
+function pgDataType(dataType: string): string {
+	return dataType
 }
 
 export const pgCatalog: CatalogAdapter = {
@@ -115,9 +114,14 @@ export const pgCatalog: CatalogAdapter = {
 				db,
 				`SELECT a.attnum AS position, a.attname AS name,
 				        CASE
-				          WHEN t.typcategory = 'A' THEN 'ARRAY'
-				          WHEN t.typnamespace <> 'pg_catalog'::regnamespace THEN 'USER-DEFINED'
-				          WHEN t.typtype IN ('d', 'e') OR t.typcategory = 'C' THEN 'USER-DEFINED'
+				          WHEN t.typcategory = 'A' THEN
+				            CASE WHEN et.typnamespace <> 'pg_catalog'::regnamespace
+				                 THEN quote_ident(en.nspname) || '.' || quote_ident(et.typname) || '[]'
+				                 ELSE format_type(a.atttypid, a.atttypmod)
+				            END
+				          WHEN t.typnamespace <> 'pg_catalog'::regnamespace
+				            OR t.typtype IN ('d', 'e') OR t.typcategory = 'C' THEN
+				            quote_ident(tn.nspname) || '.' || quote_ident(t.typname)
 				          ELSE CASE t.typname
 				                 WHEN 'varchar' THEN 'character varying'
 				                 WHEN 'bpchar' THEN CASE WHEN a.atttypmod = -1 THEN 'bpchar' ELSE 'character' END
@@ -141,8 +145,6 @@ export const pgCatalog: CatalogAdapter = {
 				                 ELSE t.typname
 				               END
 				        END AS data_type,
-				        t.typname AS udt_name,
-				        format_type(a.atttypid, a.atttypmod) AS fmt_type,
 				        bt.oid AS base_oid,
 				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
 				        information_schema._pg_numeric_precision(bt.oid, bt.eff_typmod) AS num_precision,
@@ -166,6 +168,9 @@ export const pgCatalog: CatalogAdapter = {
 				 JOIN pg_class c ON c.oid = a.attrelid
 				 JOIN pg_namespace n ON n.oid = c.relnamespace
 				 JOIN pg_type t ON t.oid = a.atttypid
+				 JOIN pg_namespace tn ON tn.oid = t.typnamespace
+				 LEFT JOIN pg_type et ON et.oid = t.typelem
+				 LEFT JOIN pg_namespace en ON en.oid = et.typnamespace
 				 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 				 LEFT JOIN LATERAL (
 				   WITH RECURSIVE bt AS (
@@ -219,7 +224,7 @@ export const pgCatalog: CatalogAdapter = {
 		const pkNames = pk.result.map((r) => String(r.name))
 
 		const columns: ColumnInfo[] = cols.result.map((r) => {
-			const dataType = pgDataType(String(r.data_type), S(r, 'udt_name'), S(r, 'fmt_type'))
+			const dataType = pgDataType(String(r.data_type))
 			// Категория и размеры — от базового типа (у домена и его имени своих нет);
 			// dataType при этом сохраняет объявленное имя (домен, quoted identifier).
 			const cat = pgCategoryByOid(N(r, 'base_oid'))
@@ -467,8 +472,23 @@ export const pgCatalog: CatalogAdapter = {
 			 FROM pg_proc p
 			 JOIN pg_namespace n ON n.oid = p.pronamespace
 			 LEFT JOIN LATERAL (
-			     SELECT COALESCE(array_agg(format_type(t.oid, NULL) ORDER BY t.ord), '{}') AS arg_types
+			     SELECT COALESCE(array_agg(
+			         CASE
+			           WHEN ty.typcategory = 'A' THEN
+			             CASE WHEN et.typnamespace <> 'pg_catalog'::regnamespace
+			                  THEN quote_ident(en.nspname) || '.' || quote_ident(et.typname) || '[]'
+			                  ELSE format_type(ty.oid, NULL)
+			             END
+			           WHEN ty.typnamespace <> 'pg_catalog'::regnamespace
+			             THEN quote_ident(ns.nspname) || '.' || quote_ident(ty.typname)
+			           ELSE format_type(ty.oid, NULL)
+			         END
+			         ORDER BY t.ord), '{}') AS arg_types
 			     FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS t(oid, ord)
+			     JOIN pg_type ty ON ty.oid = t.oid
+			     JOIN pg_namespace ns ON ns.oid = ty.typnamespace
+			     LEFT JOIN pg_type et ON et.oid = ty.typelem
+			     LEFT JOIN pg_namespace en ON en.oid = et.typnamespace
 			 ) a ON true
 			 WHERE 1=1 ${kindClause} ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],

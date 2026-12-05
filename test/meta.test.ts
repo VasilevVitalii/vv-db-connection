@@ -1,7 +1,12 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/index'
-import { fbTrigger } from '../src/meta/fb'
+import { fbTrigger, fbCatalog } from '../src/meta/fb'
+import { pgCatalog } from '../src/meta/pg'
+import { mssqlCatalog } from '../src/meta/mssql'
+import { oraCatalog } from '../src/meta/ora'
+import { DbMeta } from '../src/meta/index'
+import { pgCategoryByOid } from '../src/meta/common'
 import { loadConnections, reachable, connHost, connPort, withScratchDrop, scratchName } from './helpers'
 import type { TConnectionParam } from '../src/db/connection'
 
@@ -27,6 +32,155 @@ test('fbTrigger: BEFORE INSERT OR DELETE (type 25)', () => {
 
 test('fbTrigger: BEFORE UPDATE OR INSERT (type 11, порядок событий сохранён)', () => {
 	assert.deepEqual(fbTrigger(11), { timing: 'before', events: ['update', 'insert'] })
+})
+
+// ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #27–#35 (моки DbConnection, без живой БД).
+// ---------------------------------------------------------------------------
+
+type RowSet = Array<Record<string, unknown>>
+
+// Мок DbConnection: каждый вызов exec() отдаёт очередной набор строк (FIFO). Каталоги
+// вызывают queryRows синхронно в фиксированном порядке, поэтому порядок rowsets совпадает
+// с порядком SQL-запросов; текст запросов накапливается в sqlLog.
+function metaDb(kind: string, rowsets: RowSet[], sqlLog: string[] = []): DbConnection {
+	let i = 0
+	return {
+		kind: () => kind,
+		exec: async (sql: string) => {
+			sqlLog.push(sql)
+			const rows = rowsets[i] ?? []
+			i++
+			return { ok: true, result: [{ schema: [], rows }] }
+		},
+	} as unknown as DbConnection
+}
+
+// #27: DATA_DEFAULT виртуальной колонки нельзя выдавать за DEFAULT.
+test('meta ora: виртуальная колонка не выдаёт DATA_DEFAULT за defaultValue', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ position: 1, name: 'ID', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: null, num_scale: null, nullable: 'N', default_value: '1', virtual_column: 'NO', obj_comment: null },
+			{ position: 2, name: 'V', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: null, num_scale: null, nullable: 'Y', default_value: 'ID + 1', virtual_column: 'YES', obj_comment: null },
+		],
+		[{ name: 'ID' }],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '1')
+	assert.equal(r.result.columns[1]!.defaultValue, null)
+	assert.ok(sqlLog[2]!.includes('virtual_column AS virtual_column'))
+})
+
+// #29: имя типа формируется в SQL — пользовательский тип квалифицируется схемой
+// (quote_ident, не зависит от search_path), массив — по элементу, а dataType в JS больше
+// не приводится к нижнему регистру; встроенные имена сохраняют format_type().
+test('meta pg: пользовательский тип квалифицируется схемой, встроенный массив сохраняет имя', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ relkind: 'r', comment: null }],
+		[
+			{ position: 1, name: 'status', data_type: '"app"."Status"', base_oid: 1043, char_len: 20, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null },
+			{ position: 2, name: 'nums', data_type: 'integer[]', base_oid: 1007, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null },
+		],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, '"app"."Status"')
+	assert.equal(r.result.columns[0]!.typeCategory, 'string')
+	assert.equal(r.result.columns[1]!.dataType, 'integer[]')
+	assert.equal(r.result.columns[1]!.typeCategory, 'integer')
+	const colsSql = sqlLog[1]!
+	assert.ok(colsSql.includes('quote_ident(tn.nspname)'))
+	assert.ok(colsSql.includes('LEFT JOIN pg_type et ON et.oid = t.typelem'))
+	assert.ok(!colsSql.includes('format_type(a.atttypid, a.atttypmod) AS fmt_type'))
+	assert.ok(!colsSql.includes("'ARRAY'"))
+})
+
+// #30: границы многомерного массива — через запятую внутри одной пары скобок.
+test('meta fb: многомерный массив — integer[1:3,0:9], не integer[1:3][0:9]', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'ARR_T', is_view: 0, comment: null }],
+		[{ field_position: 1, name: 'GRID', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 2, null_flag: 1, default_source: null, comment: null }],
+		[],
+		[
+			{ name: 'GRID', dimension: 0, lower_bound: 1, upper_bound: 3 },
+			{ name: 'GRID', dimension: 1, lower_bound: 0, upper_bound: 9 },
+		],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'ARR_T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, 'integer[1:3,0:9]')
+})
+
+// #31: RDB$DEFAULT_SOURCE читается без обрезки хвоста — завершающий перевод строки после
+// однострочного комментария сохраняется (срезается только префикс DEFAULT).
+test('meta fb: defaultValue сохраняет хвостовой перевод строки DEFAULT-выражения', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'DEF_T', is_view: 0, comment: null }],
+		[{ field_position: 1, name: 'C1', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: 'DEFAULT 42 -- active default\n', comment: null }],
+		[],
+		[],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'DEF_T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '42 -- active default\n')
+})
+
+// #32: LEFT JOIN сохраняет видимый FK без прав на родителя и возвращает явную ошибку
+// неполных метаданных вместо молчаливой потери ключа (INNER JOIN) или null-имени.
+test('meta mssql: FK без прав на родительскую таблицу — явная ошибка, а не потеря', async () => {
+	const db = metaDb('mssql', [
+		[{ name: 'FK_CHILD', schema_name: 'dbo', table_name: 'child', referenced_schema: null, referenced_table: null, on_delete: 'CASCADE', on_update: 'NO ACTION' }],
+		[{ name: 'FK_CHILD', schema_name: 'dbo', table_name: 'child', column_name: 'pid', referenced_column: null }],
+	])
+	const r = await mssqlCatalog.listForeignKeys(db, { schema: 'dbo', table: 'child' })
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query')
+		assert.match(r.error.message, /incomplete foreign-key metadata/)
+	}
+})
+
+// #33: columnstore (type 6) хранит key_ordinal = 0 для всех колонок — порядок ORDER(...)
+// задаёт column_store_order_ordinal; колонка вне ключа (order 0) идёт последней.
+test('meta mssql: columnstore — порядок из column_store_order_ordinal', async () => {
+	const db = metaDb('mssql', [[
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c1', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 1, cs_order_ordinal: 2 },
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c2', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 2, cs_order_ordinal: 1 },
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c3', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 3, cs_order_ordinal: 0 },
+		{ schema_name: 'dbo', name: 'IX_B', is_unique: false, is_primary: false, column_name: 'col_b', is_descending: true, index_type: 2, key_ordinal: 2, index_column_id: 2, cs_order_ordinal: 0 },
+		{ schema_name: 'dbo', name: 'IX_B', is_unique: false, is_primary: false, column_name: 'col_a', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 },
+	]])
+	const r = await mssqlCatalog.listIndexes(db, { schema: 'dbo', table: 't' })
+	assert.ok(r.ok)
+	const cci = r.result.find((x) => x.name === 'CCI')!
+	const ix = r.result.find((x) => x.name === 'IX_B')!
+	assert.deepEqual(cci.columns.map((c) => c.name), ['c2', 'c1', 'c3'])
+	assert.deepEqual(ix.columns.map((c) => c.name), ['col_a', 'col_b'])
+})
+
+// #34: DbMeta.listIndexes сортирует по имени (регрессия сортировки; schema сохраняется).
+test('meta DbMeta: listIndexes сортирует индексы по имени', async () => {
+	const db = metaDb('mssql', [[
+		{ schema_name: 'dbo', name: 'idx_b', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 },
+		{ schema_name: 'dbo', name: 'idx_a', is_unique: false, is_primary: false, column_name: 'c', is_descending: false, index_type: 2, key_ordinal: 1, index_column_id: 1, cs_order_ordinal: 0 },
+	]])
+	const m = new DbMeta(db)
+	const r = await m.listIndexes({ schema: 'dbo', table: 't' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((x) => x.name), ['idx_a', 'idx_b'])
+	assert.deepEqual(r.result.map((x) => x.schema), ['dbo', 'dbo'])
+})
+
+// #35: OID 18 ('char') и 1002 ('char'[]) — строковая категория, а не 'other'.
+test('meta pg: OID 18 и 1002 классифицируются как string', () => {
+	assert.equal(pgCategoryByOid(18), 'string')
+	assert.equal(pgCategoryByOid(1002), 'string')
 })
 
 // ---------------------------------------------------------------------------

@@ -396,20 +396,26 @@ function readBinaryBlob(read: unknown, transaction: unknown): Promise<Buffer> {
 				if (err) { fail(err); return }
 				const chunks: Buffer[] = []
 				let total = 0
-				emitter.on('data', (chunk): void => {
-					try {
-						total += chunk.length
-						if (total > bufferConstants.MAX_LENGTH) {
-							fail(new Error(`fb: binary BLOB exceeds the maximum buffer size (${bufferConstants.MAX_LENGTH} bytes)`))
-							return
-						}
-						chunks.push(chunk)
-					} catch (e) { fail(e) }
-				})
-				emitter.on('error', (e): void => { fail(e) })
-				emitter.on('end', (): void => {
-					try { succeed(Buffer.concat(chunks)) } catch (e) { fail(e) }
-				})
+				// A hostile reader may return an emitter whose .on() throws: guard the
+				// registration too, or the throw escapes the callback (the outer try/catch
+				// only sees a synchronous throw from the reader invocation itself) and the
+				// promise never settles.
+				try {
+					emitter.on('data', (chunk): void => {
+						try {
+							total += chunk.length
+							if (total > bufferConstants.MAX_LENGTH) {
+								fail(new Error(`fb: binary BLOB exceeds the maximum buffer size (${bufferConstants.MAX_LENGTH} bytes)`))
+								return
+							}
+							chunks.push(chunk)
+						} catch (e) { fail(e) }
+					})
+					emitter.on('error', (e): void => { fail(e) })
+					emitter.on('end', (): void => {
+						try { succeed(Buffer.concat(chunks)) } catch (e) { fail(e) }
+					})
+				} catch (e) { fail(e) }
 			})
 		} catch (err) { fail(err) }
 	})
@@ -663,6 +669,9 @@ export class FbAdapter implements IDbAdapterInternal {
 				conn.startTransaction(Const.ISOLATION_READ_COMMITTED, (err: unknown, t: Transaction) => (err ? reject(err) : resolve(t)))
 			})
 			tx = transaction
+			// The start-transaction await may have raced with a loss: fail before preparing
+			// a statement on a dead connection.
+			failIfDown()
 			const statement = await transaction.newStatementAsync(sql)
 			let released = false
 			// Local-only release: marks the statement released without sending a network
@@ -690,7 +699,7 @@ export class FbAdapter implements IDbAdapterInternal {
 				callback({ kind: 'schema', schema: hasOutput ? fbSchema(output) : [] })
 				// An abort from the schema handler already dropped the socket; do not issue
 				// the execute on a dead connection (see onAbort).
-				if (signal?.aborted) throw abortError(signal.reason)
+				failIfDown()
 				const ret = (await statement.executeAsync(transaction, values, { asObject: true })) as { data?: unknown[]; fetched?: boolean } | undefined
 				if (hasOutput) {
 					// A statement with output columns delivers rows either directly in the
@@ -742,7 +751,7 @@ export class FbAdapter implements IDbAdapterInternal {
 					while (fetched === false || (fetched === undefined && isCursor)) {
 						// An abort from a row handler must stop the cursor before the next
 						// fetch, not rely on the dropped socket alone.
-						if (signal?.aborted) throw abortError(signal.reason)
+						failIfDown()
 						const fret = (await statement.fetchAsync(transaction, Const.DEFAULT_FETCHSIZE)) as { data?: unknown[]; fetched?: boolean }
 						await emit(fret)
 						// fetched === true means the cursor is exhausted (fetch status 100).
@@ -791,7 +800,7 @@ export class FbAdapter implements IDbAdapterInternal {
 			onCommitting?.()
 			// The committing handler may itself abort synchronously (dropping the socket via
 			// onAbort); re-check before issuing COMMIT on a connection that is already gone.
-			if (signal?.aborted) throw abortError(signal.reason)
+			failIfDown()
 			// COMMIT is now truly about to be sent, so an abort from here on has an ambiguous
 			// outcome. The facade flips its committing flag here (not inside the external hook
 			// above), so a handler that aborts synchronously is still reported as a plain abort
@@ -962,15 +971,26 @@ export class FbAdapter implements IDbAdapterInternal {
 						// explicit `rowsAffected: undefined` when affectedRows was missing, and
 						// gating on affectedRows alone reported a count for a SELECT too.
 						const res = await transaction.queryAsync<Record<string, unknown>>(q.sql, q.values, { withMeta: true })
+						// queryAsync may have awaited past a loss or an abort: do not read
+						// BLOBs on a dead connection, and do not hand the caller rows it would
+						// take as valid after the connection is gone.
+						if (signal.aborted) throw abortError(signal.reason)
+						if (connLost) throw connLost
 						const rows = res.rows == null ? [] : (Array.isArray(res.rows) ? res.rows : [res.rows])
 						for (const row of rows) {
 							const obj = row
 							for (const key of binaryBlobCols) {
 								const cell = obj[key]
 								if (cell == null) continue
+								// A previous BLOB read may have awaited past a loss; re-check
+								// before each read and before returning the result.
+								if (signal.aborted) throw abortError(signal.reason)
+								if (connLost) throw connLost
 								obj[key] = await readBinaryBlob(cell, transaction)
 							}
 						}
+						if (signal.aborted) throw abortError(signal.reason)
+						if (connLost) throw connLost
 						return {
 							rows,
 							...(res.recordCounts && res.affectedRows != null ? { rowsAffected: res.affectedRows } : {}),

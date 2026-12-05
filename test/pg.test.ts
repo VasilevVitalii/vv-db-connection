@@ -1010,3 +1010,193 @@ test('pg: a swallowed duplicate-alias error from exec() still blocks COMMIT', as
 	assert.equal(commitCount, 0, 'a swallowed validation error must still block COMMIT')
 	assert.equal(rollbackCount, 1, 'the transaction rolls back instead of committing')
 })
+
+// #21: three built-in OIDs were missing from the type table and came back as numeric strings
+// (2287 record[], 4072 jsonpath, 5069 xid8). They must map to readable names like every other
+// built-in type, so `kind` never falls back to a raw OID.
+test('pg: toSchema maps record[]/jsonpath/xid8 to readable names', async () => {
+	const schema = toSchema([
+		{ name: 'r', tableID: 0, columnID: 0, dataTypeID: 2287, dataTypeSize: -1, dataTypeModifier: -1, format: 'text' },
+		{ name: 'j', tableID: 0, columnID: 0, dataTypeID: 4072, dataTypeSize: -1, dataTypeModifier: -1, format: 'text' },
+		{ name: 'x', tableID: 0, columnID: 0, dataTypeID: 5069, dataTypeSize: -1, dataTypeModifier: -1, format: 'text' },
+	])
+	assert.equal(schema[0]!.kind, 'record[]')
+	assert.equal(schema[1]!.kind, 'jsonpath')
+	assert.equal(schema[2]!.kind, 'xid8')
+})
+
+// #22: the standard_conforming_strings guard recognised only the bare name; a SET/RESET
+// written with the name quoted (a case-sensitive identifier) slipped through and would flip
+// the session mode away from on. The quoted spelling must be rejected before connect(), like
+// the bare one.
+test('pg: SET/RESET with the name quoted is still rejected', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'SET "standard_conforming_strings" = off',
+		'SET "standard_conforming_strings" TO off',
+		'RESET "standard_conforming_strings"',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
+})
+
+// #23: the duplicate check compared parameter entries by reference identity, so the same
+// object listed twice passed. A name is ambiguous if it appears more than once in the array,
+// regardless of identity - but only a name a placeholder actually uses must be rejected.
+test('pg: the same param object twice is a duplicate, rejected only when used', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	const p = { name: 'x', value: 1 }
+	// Referenced by a placeholder: must be rejected before connect().
+	{
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream('SELECT :x', [p, p], (e) => events.push(e))
+		assert.equal(events.length, 1)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query')
+		assert.match(events[0]!.error?.message ?? '', /duplicate parameter name: x/)
+	}
+	// The same duplicated name left unused: buildQuery must tolerate it and reach connect().
+	{
+		const events: { kind: string; error?: { message?: string } }[] = []
+		await adapter.execStream('SELECT 1', [p, p], (e) => events.push(e))
+		assert.equal(events.length, 1)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /duplicate/, 'an unused duplicate name must not block the query')
+	}
+	assert.equal(connected, 1, 'only the unused-duplicate call reached connect(); the referenced duplicate was rejected first')
+})
+
+// #24: a cancelled connect used to stay in pg-pool's uncancellable wait queue, so aborted
+// calls piled up and each stole a slot ahead of live ones. The adapter now gates admission in
+// front of pool.connect(); a cancelled queued request must be removed before it ever reaches
+// the pool, so pool.connect() is only ever called for a live request.
+test('pg: a cancelled queued connect never takes a pool slot', { timeout: 20_000 }, async (t) => {
+	const connectCalls: Array<{ resolve: (c: PoolClient) => void }> = []
+	t.mock.method(Pool.prototype, 'connect', () => new Promise<PoolClient>((resolve) => { connectCalls.push({ resolve }) }))
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	// Hold the only slot.
+	const holdEvents: { kind: string }[] = []
+	const hold = adapter.execStream('SELECT 1', [], (e) => { holdEvents.push(e) })
+
+	// Shrink the (now-existing) pool's max to 1 so the held connect saturates it and the next
+	// connect() queues in the adapter's admission gate instead of reaching the pool.
+	const pool = (adapter as unknown as { _pool?: Pool })._pool
+	assert.ok(pool, 'the pool must exist after the first connect()')
+	;(pool as unknown as { options: { max?: number } }).options.max = 1
+
+	// A second call queues behind the held slot.
+	const abort = new AbortController()
+	const cancelEvents: { kind: string; error?: { kind?: string } }[] = []
+	const cancel = adapter.execStream('SELECT 1', [], (e) => { cancelEvents.push(e) }, abort.signal)
+
+	// The admission decision runs synchronously inside connect() (before execStream's first
+	// await); one turn lets any stray async settle.
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(connectCalls.length, 1, 'only the held call reaches pool.connect(); the second waits in admission')
+
+	abort.abort(new Error('timeout'))
+	await boundedReal(cancel, 'the cancelled queued call to settle', 5_000)
+	assert.equal(connectCalls.length, 1, 'the cancelled queued call never reached pool.connect()')
+	assert.deepEqual(cancelEvents.map((e) => e.kind), ['finish'], 'the cancelled call ends in exactly one finish')
+	assert.equal(cancelEvents[0]!.error?.kind, 'aborted')
+
+	// Free the held slot: the held call completes on its own client, and the cancelled call
+	// (already removed) must not consume a slot in its place.
+	const fakeClient = Object.assign(new EventEmitter(), {
+		release: (): void => {},
+		getTransactionStatus: (): 'I' => 'I',
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) {
+				queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))
+				return arg
+			}
+			return Promise.resolve({ fields: [], rows: [], rowCount: null })
+		},
+	})
+	connectCalls[0]!.resolve(fakeClient as unknown as PoolClient)
+	await boundedReal(hold, 'the held call to finish after its client arrives', 5_000)
+	assert.equal(connectCalls.length, 1, 'the held call is the only pool.connect() ever made')
+	assert.equal(holdEvents.filter((e) => e.kind === 'finish').length, 1)
+})
+
+// #25: after a client was acquired, an abort tore the socket down but the call still waited
+// for the driver to settle the query - which may never happen. The query await must be raced
+// against the signal, so the call settles on the abort alone and drops the client regardless
+// of the driver's (late or absent) outcome.
+test('pg: execStream settles and drops the client on abort even if the driver never answers', { timeout: 20_000 }, async (t) => {
+	let releasedArg: unknown
+	let released = 0
+	let releasedSig!: () => void
+	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
+	let destroyed = 0
+	let queryStarted!: () => void
+	const queryP = new Promise<void>((resolve) => { queryStarted = resolve })
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(arg?: unknown): void { releasedArg = arg; released += 1; releasedSig() },
+		// The driver NEVER settles: no resolve, no reject, no stream end/error. The abort must
+		// finish the call by itself.
+		query: (): unknown => { queryStarted(); return new Promise<never>(() => {}) },
+		connection: { stream: { destroy(): void { destroyed += 1 } } },
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const events: { kind: string; error?: { kind?: string } }[] = []
+	const abort = new AbortController()
+	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
+
+	await ready(run, queryP, 'the buffered client.query(text) to be entered')
+	abort.abort(new Error('timeout'))
+	await boundedReal(run, 'execStream to settle on the abort alone (driver never answers)', 5_000)
+	await boundedReal(releasedP, 'the client to be dropped on abort', 5_000)
+
+	assert.equal(destroyed, 1, 'the socket is torn down on abort')
+	assert.equal(released, 1, 'the client is released exactly once')
+	assert.equal(releasedArg, true, 'the client is dropped (release(true)), not returned healthy')
+	assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the journal is exactly one aborted finish')
+	assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a driver error')
+})
+
+// #26: the first-recordset detection keyed on command === 'SELECT', missing FETCH over a
+// zero-column cursor (fields: [], command: 'FETCH') and dropping its rows. A row-returning
+// command with zero columns is still a recordset.
+test('pg: a FETCH with zero columns is still the first recordset', async (t) => {
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			// `UPDATE ...; FETCH ALL FROM cur` over a zero-column cursor: the FETCH result is a
+			// recordset whose RowDescription has zero fields, which pg surfaces as fields: []
+			// exactly like the leading DML's. The rows must still be kept.
+			return [
+				{ rows: [], rowCount: 1, command: 'UPDATE' },
+				{ rows: [{}, {}], fields: [], command: 'FETCH', rowCount: 2 },
+			]
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		const res = await exec('UPDATE t SET x = 1; FETCH ALL FROM cur', [])
+		assert.equal(res.rows.length, 2, 'the zero-column FETCH rows are kept')
+		return undefined
+	})
+	assert.equal(r.ok, true)
+})

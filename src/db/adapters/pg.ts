@@ -20,7 +20,7 @@ const PG_TYPE_NAME: Record<number, string> = {
 	2205: 'regclass', 2206: 'regtype', 2950: 'uuid', 3220: 'pg_lsn', 3614: 'tsvector',
 	3615: 'tsquery', 3642: 'gtsvector', 3734: 'regconfig', 3769: 'regdictionary', 3802: 'jsonb',
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
-	3926: 'int8range', 4089: 'regnamespace', 4096: 'regrole',
+	3926: 'int8range', 4072: 'jsonpath', 4089: 'regnamespace', 4096: 'regrole', 5069: 'xid8',
 	// built-in array types (fixed OIDs). Complete for every built-in array so `kind` never
 	// falls back to a numeric string for a supported version (e.g. oid[] 1028, xml[] 143,
 	// int4range[] 3905).
@@ -33,7 +33,7 @@ const PG_TYPE_NAME: Record<number, string> = {
 	1115: 'timestamp[]', 1182: 'date[]', 1183: 'time[]', 1185: 'timestamptz[]', 1187: 'interval[]',
 	1231: 'numeric[]', 1270: 'timetz[]', 1561: 'bit[]', 1563: 'varbit[]', 2201: 'refcursor[]',
 	2207: 'regprocedure[]', 2208: 'regoper[]', 2209: 'regoperator[]', 2210: 'regclass[]', 2211: 'regtype[]',
-	2951: 'uuid[]', 3221: 'pg_lsn[]', 3643: 'tsvector[]', 3644: 'gtsvector[]', 3645: 'tsquery[]',
+	2287: 'record[]', 2951: 'uuid[]', 3221: 'pg_lsn[]', 3643: 'tsvector[]', 3644: 'gtsvector[]', 3645: 'tsquery[]',
 	3735: 'regconfig[]', 3770: 'regdictionary[]', 3807: 'jsonb[]', 3905: 'int4range[]', 3907: 'numrange[]',
 	3909: 'tsrange[]', 3911: 'tstzrange[]', 3913: 'daterange[]', 3927: 'int8range[]', 4090: 'regnamespace[]', 4097: 'regrole[]',
 	// The rest of the built-in arrays, verified against pg_type.dat (array_type_oid) for
@@ -93,8 +93,11 @@ const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
 // single 'x' (they ARE content, so a ';' right before one still separates two statements, but
 // their own ';' is hidden). Code stays verbatim. Built on maskBlockComments so nested block
 // comments are balanced exactly as in buildQuery, and the mask token is flattened to a space
-// instead of a control-character token that would read as a non-whitespace boundary.
-function toBoundaryText(sql: string): string {
+// instead of a control-character token that would read as a non-whitespace boundary. An
+// optional keepQuotedName preserves one exact quoted identifier verbatim instead of flattening
+// it, so a direct command written with that name quoted stays recognizable (see
+// changesStandardConformingStrings).
+function toBoundaryText(sql: string, keepQuotedName?: string): string {
 	const { masked, skip } = maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
 	// Flatten every block-comment token `<sep><index><sep> ` to a single space. sep is chosen
 	// to be absent from the input, so `skip` only ever jumps a real mask token (it also
@@ -106,14 +109,15 @@ function toBoundaryText(sql: string): string {
 		else { noBlockComments += ' '; i = j }
 	}
 	// The remaining atoms are line comments, strings, quoted identifiers, dollar-quotes and
-	// E-strings: a line comment is not content (space), the rest are content (a single 'x').
+	// E-strings: a line comment is not content (space), the rest are content (a single 'x'),
+	// except a quoted identifier kept by keepQuotedName.
 	PG_ATOM_SCAN.lastIndex = 0
 	let out = ''
 	let pos = 0
 	let m: RegExpExecArray | null
 	while ((m = PG_ATOM_SCAN.exec(noBlockComments)) !== null) {
 		out += noBlockComments.slice(pos, m.index)
-		out += m[0].startsWith('--') ? ' ' : 'x'
+		out += m[0].startsWith('--') ? ' ' : keepQuotedName !== undefined && m[0] === `"${keepQuotedName}"` ? m[0] : 'x'
 		pos = m.index + m[0].length
 	}
 	out += noBlockComments.slice(pos)
@@ -164,14 +168,25 @@ function txControlStatement(sql: string): string | undefined {
 // RESET ALL is covered too: it reverts the parameter to the role/database default, which
 // may be off even though the session was started with on.
 function changesStandardConformingStrings(sql: string): boolean {
-	const boundary = toBoundaryText(sql)
+	// The parameter name may be written bare (standard_conforming_strings, case-insensitive)
+	// or quoted ("standard_conforming_strings" - a quoted identifier is case-sensitive, so only
+	// this exact spelling is the same parameter). toBoundaryText flattens quoted identifiers to
+	// 'x', so it is passed the exact quoted name to keep it visible; any other quoted
+	// identifier still flattens, so a SET of a different parameter whose value merely mentions
+	// the name never matches. set_config(...) / a server-side function that flips the mode is
+	// NOT detected: this is a direct-command guard, not a guarantee of session state (accepted
+	// limitation - _clientConfig still pins the mode at connect).
+	const boundary = toBoundaryText(sql, 'standard_conforming_strings')
 	for (const rawStmt of boundary.split(';')) {
 		const stmt = rawStmt.replace(/^\s+/, '')
-		// SET [ SESSION | LOCAL ] standard_conforming_strings [ = | TO ] ... (any value:
-		// the mode is pinned to on, so even a redundant = on is rejected as unsupported)
+		// SET [ SESSION | LOCAL ] <name> [ = | TO ] ... (any value: the mode is pinned to on,
+		// so even a redundant = on is rejected as unsupported)
 		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
-		// RESET [ SESSION | LOCAL ] (standard_conforming_strings | ALL)
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
+		// role/database default, which may be off even though the session started with on.
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
 	}
 	return false
 }
@@ -186,18 +201,26 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 	if (changesStandardConformingStrings(query)) throw new Error('pg: standard_conforming_strings is pinned to on for the adapter; SET/RESET of it is not supported')
 	const nameToIndex = new Map<string, number>()
 	const values: unknown[] = []
+	// Count each name once up front: a name that appears more than once is ambiguous wherever
+	// a placeholder references it, whether the entries are the same object listed twice or two
+	// distinct objects sharing the name (the previous `params.some((p) => p !== found && ...)`
+	// compared by reference identity, so one object twice slipped through). Reject a duplicate
+	// only for a name a placeholder actually uses - unused duplicates are left alone.
+	const counts = new Map<string, number>()
+	for (const p of params) counts.set(p.name, (counts.get(p.name) ?? 0) + 1)
 	// pg nests block comments; mask them (nesting included) before the placeholder scan
 	// so a :name inside an outer comment is not rewritten, then restore the tokens after.
 	const { masked, restore } = maskPgBlockComments(query)
 	const rewritten = mapPlaceholders(masked, (name) => {
 		if (!nameToIndex.has(name)) {
-			const found = params.find((p) => p.name === name)
-			if (!found) throw new Error(`pg: param not found: ${name}`)
+			const count = counts.get(name)
+			if (count === undefined) throw new Error(`pg: param not found: ${name}`)
 			// A placeholder may only bind an unambiguous name: two parameters sharing it
 			// would otherwise have the array order silently pick which value is sent and
 			// which direction is checked. Unused duplicate names are left alone - only a
 			// name a placeholder actually references is resolved here.
-			if (params.some((p) => p !== found && p.name === name)) throw new Error(`pg: duplicate parameter name: ${name}`)
+			if (count > 1) throw new Error(`pg: duplicate parameter name: ${name}`)
+			const found = params.find((p) => p.name === name)!
 			if (found.direction !== undefined && found.direction !== 'in') throw new Error(`pg: ${found.direction} parameters are not supported`)
 			values.push(found.value)
 			nameToIndex.set(name, values.length)
@@ -214,6 +237,22 @@ const DML_COMMANDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
 function isDmlCommand(command: string): boolean {
 	return DML_COMMANDS.has(command)
 }
+
+// Commands pg reports for statements that return a result set. Used to find the first
+// recordset of a multi-statement batch: a recordset is a result the server sent a
+// RowDescription for, which pg exposes only as `fields` - [] for both a zero-column
+// RowDescription (`SELECT FROM generate_series(1, 2)`, or FETCH over a zero-column cursor) and
+// a DML without RETURNING. The zero-column case therefore keys off the command tag: SELECT and
+// FETCH are row-returning even with zero columns; a DML without RETURNING never is. (A DML
+// with RETURNING carries columns, so `fields` already catches it, as do COPY TO / SHOW / CTAS.)
+const ROW_RETURNING_COMMANDS = new Set(['SELECT', 'FETCH'])
+
+// Marks a release wrapper installed by _track, linking it to the release it replaced. pg's
+// pool reassigns client.release on every acquire, but a mock returning the SAME object across
+// acquires would otherwise make the second _track wrap the first wrapper (chaining), so only
+// the first acquire's release would actually run. Unwrapping via this marker re-tracks against
+// the original release every time.
+const WRAPPED_RELEASE = Symbol('vvWrappedRelease')
 
 // pg's object mode silently loses a value in two shapes: same-named columns collapse into one
 // (for `SELECT 1 AS x, 2 AS x` the row carries only one `x`), and a column named `__proto__`
@@ -285,6 +324,14 @@ export class PgAdapter implements IDbAdapterInternal {
 	// borrowers hanging forever, so close() must reject the waiters bound to the pool it is
 	// ending - otherwise an exec()/execStream() that is queued when close() runs never settles.
 	private _pendingConnects = new Set<{ pool: Pool; reject: (err: Error) => void }>()
+	// Admission serialized in front of pool.connect(): pg-pool keeps its own FIFO of connect()
+	// waiters with no cancellation, so an aborted call left queued there would accumulate
+	// without bound (connectTimeout is off) and take a slot ahead of live ones. At most `max`
+	// requests reach the pool at once; the rest wait in _admission, where a cancel removes the
+	// entry before it ever enters the pool's queue. `max` is read from the pool so it stays in
+	// sync with the driver's default (10) and any poolMax the adapter grows later.
+	private _outstanding = 0
+	private _admission: Array<{ waiter: { pool: Pool; reject: (err: Error) => void }; start: () => void; dispose: (() => void) | undefined }> = []
 	private pool(): Pool {
 		if (!this._pool) {
 			this._pool = new Pool(this._clientConfig())
@@ -296,24 +343,95 @@ export class PgAdapter implements IDbAdapterInternal {
 	}
 
 	// Connects through the current pool, registering the waiter so a close() that lands while
-	// this connect() is still queued rejects it instead of leaving it pending forever.
-	private connect(): Promise<PoolClient> {
+	// this connect() is still queued rejects it instead of leaving it pending forever. Admission
+	// is serialized in front of pool.connect() (see _admission): a cancel removes a queued
+	// request before it ever reaches pg-pool's uncancellable wait queue, and each returned or
+	// dropped client frees one admission slot.
+	private connect(signal?: AbortSignal): Promise<PoolClient> {
 		const pool = this.pool()
+		const max = (pool as unknown as { options?: { max?: number } }).options?.max ?? 10
 		return new Promise<PoolClient>((resolve, reject) => {
 			const waiter = { pool, reject }
 			this._pendingConnects.add(waiter)
-			pool.connect().then(
-				(c) => {
-					// If the waiter is no longer registered, close() already rejected this
-					// connect and settled the promise: resolve(c) would be a no-op and the
-					// client would stay checked out, hanging pool.end(). Hand the healthy
-					// client back to the pool instead.
-					if (this._pendingConnects.delete(waiter)) resolve(c)
-					else c.release(false)
-				},
-				(err) => { this._pendingConnects.delete(waiter); reject(err) },
-			)
+			const entry = { waiter, start: (): void => {}, dispose: undefined as (() => void) | undefined }
+			entry.start = (): void => {
+				pool.connect().then(
+					(c) => {
+						// If the waiter is no longer registered, close() already rejected this
+						// connect and settled the promise: resolve(c) would be a no-op and the
+						// client would stay checked out, hanging pool.end(). Hand the healthy
+						// client back to the pool instead.
+						if (this._pendingConnects.delete(waiter)) resolve(this._track(c))
+						else { c.release(false); this._slotFreed() }
+					},
+					(err) => { this._pendingConnects.delete(waiter); this._slotFreed(); reject(err) },
+				)
+			}
+			if (this._outstanding < max) {
+				this._outstanding += 1
+				entry.start()
+			} else {
+				// A cancel while queued removes the request so it never takes a slot; once
+				// admitted, the caller's awaitWithSignal races pool.connect() and the healthy
+				// late client is returned by the caller. The listener only lives while queued.
+				entry.dispose = signal
+					? addAbortListener(signal, () => {
+						const i = this._admission.indexOf(entry)
+						if (i < 0) return
+						this._admission.splice(i, 1)
+						this._pendingConnects.delete(waiter)
+						reject(abortError(signal.reason))
+					})
+					: undefined
+				this._admission.push(entry)
+			}
 		})
+	}
+
+	// Wraps the just-acquired client so its release frees one admission slot. pg's pool
+	// reassigns client.release on every acquire, so a fresh client's release is the pool's own
+	// _releaseOnce for this checkout. A mock that returns the same object across acquires would
+	// have its release already wrapped by a previous _track; unwrap through the WRAPPED_RELEASE
+	// marker so the original release runs (and the count is not lost to a chained, already-freed
+	// wrapper). The `freed` guard prevents a double release from both decrementing _outstanding
+	// twice and tripping pg's own throwOnDoubleRelease.
+	private _track(raw: PoolClient): PoolClient {
+		type ReleaseFn = (err?: boolean | Error) => void
+		type Wrapped = ReleaseFn & { [WRAPPED_RELEASE]?: ReleaseFn }
+		const asAny = raw as unknown as { release: Wrapped }
+		const current = asAny.release
+		const release: ReleaseFn = current[WRAPPED_RELEASE] ?? current
+		let freed = false
+		const wrapper = ((err?: boolean | Error): void => {
+			if (freed) return
+			freed = true
+			release(err)      // return the client to the pool first
+			this._slotFreed() // then free the admission slot and pump the next waiter
+		}) as Wrapped
+		wrapper[WRAPPED_RELEASE] = release
+		asAny.release = wrapper
+		return raw
+	}
+
+	private _slotFreed(): void {
+		this._outstanding = Math.max(0, this._outstanding - 1)
+		this._pump()
+	}
+
+	// Admits queued requests while a slot is free. A slot frees when a client is returned (or
+	// a connect fails), and only then is pool.connect() called for the next waiter - never while
+	// the pool could be full, which is exactly what would queue the request in pg-pool's
+	// uncancellable FIFO.
+	private _pump(): void {
+		const pool = this._pool
+		if (!pool) return
+		const max = (pool as unknown as { options?: { max?: number } }).options?.max ?? 10
+		while (this._outstanding < max && this._admission.length > 0) {
+			const entry = this._admission.shift()!
+			entry.dispose?.()
+			this._outstanding += 1
+			entry.start()
+		}
 	}
 
 	private _closePromise?: Promise<void>
@@ -337,6 +455,15 @@ export class PgAdapter implements IDbAdapterInternal {
 					w.reject(new Error('pg: the connection pool was closed'))
 				}
 			}
+			// Drop admission entries bound to this pool whose waiter was just rejected: a later
+			// _pump would otherwise start them against a pool being torn down, and their abort
+			// subscription would linger. Entries for a fresh pool (created by a connect() during
+			// this close) are kept.
+			this._admission = this._admission.filter((e) => {
+				if (e.waiter.pool !== pool) return true
+				e.dispose?.()
+				return false
+			})
 			try { await pool.end() } catch {}
 		})()
 		this._closePromise = run
@@ -417,7 +544,7 @@ export class PgAdapter implements IDbAdapterInternal {
 		// Race the slot wait against the signal so an abort during connect() ends the call at
 		// once instead of waiting out the queue. The connect() promise keeps running; if it
 		// later resolves, that client is returned to the pool (it is healthy - no query ran).
-		const connectP = this.connect()
+		const connectP = this.connect(signal)
 		try {
 			client = signal ? await awaitWithSignal(connectP, signal) : await connectP
 		} catch (err) {
@@ -532,11 +659,14 @@ export class PgAdapter implements IDbAdapterInternal {
 				// Multi-statement works only on the simple query protocol (no parameters). A
 				// single statement streams rows like a parameterized one; a multi-statement
 				// batch has no dependable set boundary in the row stream, so it keeps the
-				// buffered array-of-results path.
+				// buffered array-of-results path. Each await is raced against the signal: an
+				// abort tears the socket down but the driver's terminal event may arrive late
+				// (or never), so the call settles on the signal alone - the stream/query
+				// handlers stay attached for that late outcome, and the `done` flag drops it.
 				if (isSingleStatement(text)) {
-					await streamRows(text, [])
+					await awaitWithSignal(streamRows(text, []), signal)
 				} else {
-					const result = await client.query(text)
+					const result = await awaitWithSignal(client.query(text), signal)
 					// Abort may have fired during the await: the result was already buffered
 					// before the socket was torn down, so the promise still resolved. Skip the
 					// emission; the guarded finish below reports the abort instead.
@@ -561,7 +691,7 @@ export class PgAdapter implements IDbAdapterInternal {
 					}
 				}
 			} else {
-				await streamRows(text, values)
+				await awaitWithSignal(streamRows(text, values), signal)
 			}
 			// Detach the abort handler BEFORE delivering the terminal finish: a consumer that
 			// calls abort() from inside its own finish handler must not tear down a connection
@@ -634,7 +764,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			// at once instead of waiting out the queue. The connect() promise keeps running; if
 			// it later resolves, that client is returned to the pool (it is healthy - no query
 			// ran on it).
-			const connectP = this.connect()
+			const connectP = this.connect(signal)
 			try {
 				client = await awaitWithSignal(connectP, signal)
 			} catch (err) {
@@ -788,15 +918,15 @@ export class PgAdapter implements IDbAdapterInternal {
 								// the first recordset, the rest dropped (same as mssql). A DML
 								// statement contributes no recordset, so "first recordset" = the
 								// first set the server sent a RowDescription for. pg exposes that
-								// only as `fields`, and a SELECT with an empty target list
-								// (`SELECT FROM generate_series(1, 2)`) has a RowDescription with
-								// zero columns — `fields` is [] exactly like a DML command's. Key
-								// off the command tag, not the column count: a row-returning
-								// command (SELECT) is a recordset even with zero columns, while a
-								// DML without RETURNING never reports SELECT and stays a
+								// only as `fields`, and a zero-column RowDescription
+								// (`SELECT FROM generate_series(1, 2)`, or FETCH over a zero-column
+								// cursor) has `fields` [] exactly like a DML command's. Key off
+								// the command tag, not the column count: a row-returning command
+								// (SELECT/FETCH) is a recordset even with zero columns, while a
+								// DML without RETURNING never reports one and stays a
 								// no-recordset command. (A DML with RETURNING carries columns, so
 								// `fields` already catches it.)
-								const first = res.find((r) => (r.fields?.length ?? 0) > 0 || r.command === 'SELECT')
+								const first = res.find((r) => (r.fields?.length ?? 0) > 0 || ROW_RETURNING_COMMANDS.has(r.command))
 								const colErr = first ? columnError(first.fields ?? []) : undefined
 								if (colErr !== undefined) throw colErr
 								const dml = res.filter((r) => isDmlCommand(r.command))

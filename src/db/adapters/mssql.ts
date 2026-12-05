@@ -138,7 +138,11 @@ export function duplicateColumnName(columns: Record<string, unknown> | unknown[]
 export function buildPoolConfig(p: TConnMssql): sql.config {
 	const base: sql.config = {
 		server:   p.server,
-		port:     p.port ?? 1433,
+		// Set the port only when it is given explicitly. mssql parses server='host\instance'
+		// into options.instanceName and tedious throws 'Port and instanceName are mutually
+		// exclusive' when a port is present, so a defaulted 1433 would break named instances.
+		// Leaving the key off lets the driver apply its own 1433 default.
+		...(p.port !== undefined ? { port: p.port } : {}),
 		...(p.database ? { database: p.database } : {}),
 		...(p.connectTimeout !== undefined ? { connectionTimeout: p.connectTimeout } : {}),
 		...(p.connectTimeout !== undefined ? { pool: { acquireTimeoutMillis: p.connectTimeout, createTimeoutMillis: p.connectTimeout } } : {}),
@@ -513,11 +517,18 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
 				if (conn === undefined || conn === releasedConn) return
 				releasedConn = conn
+				// Exclude the connection from re-issuance FIRST: rip the socket, or close the
+				// connection itself when there is no socket. Only then hand the borrow back, so
+				// a waiting borrower never receives a live session still carrying the unfinished
+				// transaction. release() is attempted separately so a throwing close never skips it.
 				try {
-					const c = conn as { socket?: { destroy(): void } }
-					c.socket?.destroy()
+					const c = conn as { socket?: { destroy(): void }; close?: () => void }
+					if (c.socket) c.socket.destroy()
+					else if (c.close) c.close()
+				} catch { /* best effort */ }
+				try {
 					;(pool as unknown as { release(c: unknown): void }).release(conn)
-				} catch {}
+				} catch { /* best effort */ }
 			}
 			const teardown = (): void => {
 				forceReleaseTx()
@@ -845,6 +856,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// the connection still cannot be released, tear it down so the finally
 						// skips pool.close().
 						if (inFlightExecs.size > 0) await Promise.allSettled([...inFlightExecs])
+						// The watchdog may have forced the teardown while the requests were settling:
+						// surface that, not the callback's own error (same re-check as the
+						// fire-and-forget branch below).
+						if (tornDown) return { ok: false, error: tornDown }
 						await rollbackSafe()
 					}
 					return { ok: false, error: isDbError(err) ? err : toDbError(err, 'user') }

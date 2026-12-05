@@ -63,7 +63,10 @@ export type TConnFb = {
 	// How BIGINT/INT128 and fixed-point NUMERIC/DECIMAL results are exposed:
 	// 'lossy' (default) decodes through JS Number and may lose precision beyond
 	// 2^53; 'safe' returns a number when exact and a string otherwise; 'string'
-	// always returns an exact scaled string. JS bigint inputs are sent as INT128.
+	// always returns an exact scaled string. JS bigint inputs are encoded by
+	// node-firebird as INT128, a type that exists only since Firebird 4.0; on
+	// Firebird 3.x there is no INT128 to bind to, so bigint inputs are not
+	// portable to that version.
 	numericMode?: 'lossy' | 'safe' | 'string'
 	// ms; rips the socket of a TCP connect / handshake / attach that is still stuck.
 	// node-firebird has no attach timeout of its own, so a firewalled host (SYN dropped

@@ -55,8 +55,11 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // literal like date'...' or time'...' ends in 'e' too, so without the lookbehind its
 // leading token would be mistaken for an E-string. The lookbehind excludes identifier
 // characters (PG_IDENT_CONT), so an E after any non-ASCII identifier character is not
-// mistaken for a string start.
-const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'`, 'u')
+// mistaken for a string start. pg concatenates adjacent string constants separated only by
+// whitespace that includes a newline, and each continuation part keeps the E-rules without
+// a repeated E prefix - so the tail `(?:\s*[\r\n]\s*'...')*` consumes those parts under
+// the same escape mode (a \' inside a continuation is still an escaped quote, not the end).
+const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'(?:\s*[\r\n]\s*'(?:[^'\\]|\\[\s\S]|'')*')*`, 'u')
 // pg's dollar-quoted strings ($tag$...$tag$, or the empty tag $$...$$): the tag is
 // back-referenced so the closer must match the opener, and - like an unquoted identifier -
 // may contain any non-ASCII character. This is pg-only - in mssql, oracle and firebird
@@ -241,7 +244,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			const ch = between.charAt(k)
 			if (ch === '[') depth++
 			else if (ch === ']' && depth > 0) depth--
-			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r') lastSignificant = ch
+			if (ch !== ' ' && ch !== '	' && ch !== '\n' && ch !== '\r' && ch !== '\f' && ch !== '\v') lastSignificant = ch
 		}
 		last = offset + match.length
 		if (groups.ph === undefined) {
@@ -252,6 +255,9 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		}
 		if (to !== undefined && offset >= to) return match
 		if (depth > 0 && lastSignificant !== '[' && lastSignificant !== ',') return match
+		// A bind parameter is a significant token: after :lo the next colon in arr[:lo:hi]
+		// is a slice separator (hi names a column), not another bind.
+		lastSignificant = ATOM
 		return fn(groups.ph)
 	})
 }
@@ -323,7 +329,17 @@ export function maskBlockComments(
 				if (sql[i] === '\\') { out += sql[i + 1] ?? ''; i += 2; continue }
 				if (sql[i] === "'") {
 					if (sql[i + 1] === "'") { out += "'"; i += 2; continue }
-					i++; break
+					i++
+					// pg concatenates adjacent constants separated only by whitespace that
+					// includes a newline; each continuation part keeps the E-rules.
+					let k = i
+					let nl = false
+					while (k < sql.length && (sql[k] === ' ' || sql[k] === '	' || sql[k] === '\n' || sql[k] === '\r' || sql[k] === '\f' || sql[k] === '\v')) {
+						if (sql[k] === '\n' || sql[k] === '\r') nl = true
+						k++
+					}
+					if (nl && sql[k] === "'") { out += sql.slice(i, k + 1); i = k + 1; continue }
+					break
 				}
 				i++
 			}

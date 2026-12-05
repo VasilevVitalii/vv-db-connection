@@ -94,6 +94,14 @@ function getCatalog(kind: TDbKind): CatalogAdapter {
 // остальных). SQL адаптеров местами не сортирует списки, а Firebird строит их из Map
 // в порядке вставки — без сортировки фасада порядок зависел бы от драйвера.
 const byName = <T extends { name: string }>(a: T, b: T): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+// Одноимённые индексы по голому имени неразличимы — tie-break по schema (null/undefined
+// трактуются одинаково), как у bySchemaName.
+const byNameSchema = <T extends { name: string; schema?: string | null }>(a: T, b: T): number => {
+	if (a.name !== b.name) return a.name < b.name ? -1 : 1
+	const sa = a.schema ?? ''
+	const sb = b.schema ?? ''
+	return sa === sb ? 0 : sa < sb ? -1 : 1
+}
 const bySchemaName = <T extends { schema: string | null; name: string }>(a: T, b: T): number => {
 	const sa = a.schema ?? ''
 	const sb = b.schema ?? ''
@@ -189,7 +197,7 @@ export class DbMeta {
 	async listIndexes(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<IndexInfo[], TDbError>> {
 		const table = requireTable(o)
 		const r = await this.#catalog.listIndexes(this._db, { signal: o.signal, schema: o.schema ?? null, table })
-		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(byNameSchema) } : r
 	}
 
 	async listConstraints(

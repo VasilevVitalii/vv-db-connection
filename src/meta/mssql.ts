@@ -297,8 +297,8 @@ export const mssqlCatalog: CatalogAdapter = {
 				 FROM sys.foreign_keys fk
 				 JOIN sys.tables t1 ON t1.object_id = fk.parent_object_id
 				 JOIN sys.schemas s1 ON s1.schema_id = t1.schema_id
-				 JOIN sys.tables t2 ON t2.object_id = fk.referenced_object_id
-				 JOIN sys.schemas s2 ON s2.schema_id = t2.schema_id
+				 LEFT JOIN sys.tables t2 ON t2.object_id = fk.referenced_object_id
+				 LEFT JOIN sys.schemas s2 ON s2.schema_id = t2.schema_id
 				 ${where}`,
 				params,
 				o,
@@ -311,10 +311,10 @@ export const mssqlCatalog: CatalogAdapter = {
 				 JOIN sys.foreign_keys fk ON fk.object_id = fkc.constraint_object_id
 				 JOIN sys.tables t1 ON t1.object_id = fkc.parent_object_id
 				 JOIN sys.schemas s1 ON s1.schema_id = t1.schema_id
-				 JOIN sys.tables t2 ON t2.object_id = fkc.referenced_object_id
-				 JOIN sys.schemas s2 ON s2.schema_id = t2.schema_id
+				 LEFT JOIN sys.tables t2 ON t2.object_id = fkc.referenced_object_id
+				 LEFT JOIN sys.schemas s2 ON s2.schema_id = t2.schema_id
 				 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
-				 JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+				 LEFT JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
 				 ${where}
 				 ORDER BY fkc.constraint_column_id`,
 				params,
@@ -324,7 +324,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (!meta.ok) return meta
 		if (!cols.ok) return cols
 
-		const colMap = new Map<string, { columns: string[]; referencedColumns: string[] }>()
+		const colMap = new Map<string, { columns: string[]; referencedColumns: Array<string | null> }>()
 		for (const r of cols.result) {
 			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), S(r, 'name'))
 			let e = colMap.get(key)
@@ -333,22 +333,56 @@ export const mssqlCatalog: CatalogAdapter = {
 				colMap.set(key, e)
 			}
 			e.columns.push(String(r.column_name))
-			e.referencedColumns.push(String(r.referenced_column))
+			e.referencedColumns.push(S(r, 'referenced_column'))
 		}
 
+		// LEFT JOIN на родителя (sys.tables/sys.columns t2, rc) сохраняет видимый FK даже без
+		// прав на родительскую таблицу; тогда referenced_table/referenced_column = NULL. Такой
+		// FK нельзя описать полностью — возвращаем явную ошибку неполных метаданных, а не
+		// молча теряем ключ (INNER JOIN) и не выдаём «null» за имя таблицы/колонки.
 		const out: ForeignKey[] = []
 		for (const r of meta.result) {
 			const name = String(r.name)
 			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
-			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
+			const fkSchema = S(r, 'schema_name')
+			const referencedSchema = S(r, 'referenced_schema')
+			const referencedTable = S(r, 'referenced_table')
+			const c = colMap.get(key)
+			if (referencedSchema == null || referencedTable == null) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${fkSchema}.${name} references a parent table that is not fully visible (missing privileges on the referenced table)`,
+						kind: 'query',
+					},
+				}
+			}
+			if (!c || c.columns.length === 0) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${fkSchema}.${name} has no visible column mapping`,
+						kind: 'query',
+					},
+				}
+			}
+			if (c.referencedColumns.some((rc) => rc == null)) {
+				return {
+					ok: false,
+					error: {
+						message: `incomplete foreign-key metadata: ${fkSchema}.${name} references parent columns that are not fully visible (missing privileges on the referenced table)`,
+						kind: 'query',
+					},
+				}
+			}
 			out.push({
 				name,
-				schema: S(r, 'schema_name'),
+				schema: fkSchema,
 				table: String(r.table_name),
 				columns: c.columns,
-				referencedSchema: S(r, 'referenced_schema'),
-				referencedTable: String(r.referenced_table),
-				referencedColumns: c.referencedColumns,
+				referencedSchema,
+				referencedTable,
+				referencedColumns: c.referencedColumns as string[],
 				onDelete: refAction(S(r, 'on_delete')),
 				onUpdate: refAction(S(r, 'on_update')),
 			})
@@ -361,7 +395,9 @@ export const mssqlCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT s.name AS schema_name, i.name AS name, i.is_unique AS is_unique, i.is_primary_key AS is_primary,
-			        c.name AS column_name, ic.is_descending_key AS is_descending
+			        c.name AS column_name, ic.is_descending_key AS is_descending,
+			        i.type AS index_type, ic.key_ordinal AS key_ordinal, ic.index_column_id AS index_column_id,
+			        ic.column_store_order_ordinal AS cs_order_ordinal
 			 FROM sys.indexes i
 			 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
@@ -374,17 +410,47 @@ export const mssqlCatalog: CatalogAdapter = {
 		)
 		if (!rows.ok) return rows
 
-		const map = new Map<string, IndexInfo>()
+		const map = new Map<string, { info: IndexInfo; indexType: number; rows: Array<{ name: string | null; descending: boolean; keyOrdinal: number; columnId: number; csOrder: number }> }>()
 		for (const r of rows.result) {
 			const name = String(r.name)
-			let idx = map.get(name)
-			if (!idx) {
-				idx = { name, schema: S(r, 'schema_name'), unique: B(r, 'is_unique'), primary: B(r, 'is_primary'), columns: [] }
-				map.set(name, idx)
+			let e = map.get(name)
+			if (!e) {
+				e = {
+					info: { name, schema: S(r, 'schema_name'), unique: B(r, 'is_unique'), primary: B(r, 'is_primary'), columns: [] },
+					indexType: N(r, 'index_type') ?? 0,
+					rows: [],
+				}
+				map.set(name, e)
 			}
-			idx.columns.push({ name: S(r, 'column_name'), descending: B(r, 'is_descending') })
+			e.rows.push({
+				name: S(r, 'column_name'),
+				descending: B(r, 'is_descending'),
+				keyOrdinal: N(r, 'key_ordinal') ?? 0,
+				columnId: N(r, 'index_column_id') ?? 0,
+				csOrder: N(r, 'cs_order_ordinal') ?? 0,
+			})
 		}
-		return { ok: true, result: [...map.values()] }
+		const out: IndexInfo[] = []
+		for (const e of map.values()) {
+			// Упорядоченный columnstore (type 5/6) хранит key_ordinal = 0 для всех колонок —
+			// порядок ORDER(...) задаёт column_store_order_ordinal (0 — колонка вне ключа
+			// сортировки). Ключевые колонки сортируем по column_store_order_ordinal, остальные
+			// (и обычные индексы) — по key_ordinal / index_column_id.
+			const isColumnstore = e.indexType === 5 || e.indexType === 6
+			e.rows.sort((a, b) => {
+				if (isColumnstore) {
+					const ao = a.csOrder === 0 ? Number.MAX_SAFE_INTEGER : a.csOrder
+					const bo = b.csOrder === 0 ? Number.MAX_SAFE_INTEGER : b.csOrder
+					if (ao !== bo) return ao - bo
+				} else if (a.keyOrdinal !== b.keyOrdinal) {
+					return a.keyOrdinal - b.keyOrdinal
+				}
+				return a.columnId - b.columnId
+			})
+			e.info.columns = e.rows.map((r) => ({ name: r.name, descending: r.descending }))
+			out.push(e.info)
+		}
+		return { ok: true, result: out }
 	},
 
 	async listConstraints(db, o) {

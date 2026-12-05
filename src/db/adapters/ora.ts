@@ -153,26 +153,35 @@ async function materializeLob(value: unknown): Promise<unknown> {
 	const lob = value as { getData?: unknown; destroy?: unknown; on?: unknown } | null
 	if (value !== null && typeof value === 'object' && typeof lob?.getData === 'function') {
 		try {
-			return await (lob.getData as () => Promise<string | Buffer>)()
+			// getData()/on()/destroy() must be invoked on the Lob itself: a detached method
+			// has no receiver and a real Lob (a Duplex keyed on `this`) throws, so the read
+			// never happens and the descriptor leaks.
+			return await (lob.getData as () => Promise<string | Buffer>).call(lob)
 		} finally {
-			// getData() reads the value but leaves the Lob descriptor open; destroy()
-			// releases the descriptor and its server-side resources, so they do not
-			// accumulate over a large result set until the connection is released. It is
-			// idempotent and its asynchronous teardown must not mask the read result (a
-			// getData() error still propagates). A no-op 'error' listener keeps a failed
-			// asynchronous close from surfacing as an unhandled 'error' event on the Lob
-			// (a Duplex), which would crash the process.
-			const destroy = lob.destroy
-			if (typeof destroy === 'function') {
-				try {
-					const on = lob.on
-					if (typeof on === 'function') { try { (on as (event: string, listener: () => void) => unknown)('error', () => {}) } catch { /* no listener possible */ } }
-					(destroy as () => unknown)()
-				} catch { /* best-effort close must not mask the read */ }
-			}
+			await closeLob(lob)
 		}
 	}
 	return value
+}
+
+// getData() reads a Lob but leaves its descriptor open; destroy() releases it and its
+// server-side resources, and the teardown is asynchronous (the Lob is a Duplex). Methods are
+// invoked on the Lob itself, and the 'close' event is awaited before the connection is handed
+// back to the pool, so the descriptor is actually released rather than fire-and-forgotten. A
+// failed teardown is swallowed so it never masks the read result; a no-op 'error' listener
+// keeps a failed close from surfacing as an unhandled 'error' (which would crash the process).
+async function closeLob(lob: { destroy?: unknown; on?: unknown } | null): Promise<void> {
+	const destroy = lob?.destroy
+	const on = lob?.on
+	if (typeof destroy !== 'function' || typeof on !== 'function') return
+	try {
+		let resolveClose!: () => void
+		const closed = new Promise<void>((resolve) => { resolveClose = resolve })
+		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'error', () => {}) } catch { /* no listener possible */ }
+		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'close', resolveClose) } catch { resolveClose() }
+		try { (destroy as () => unknown).call(lob) } catch { resolveClose() }
+		await closed
+	} catch { /* a failed teardown must not mask the read result */ }
 }
 
 // Materializes every Lob column in a result row into a string/Buffer. With OUT_FORMAT_OBJECT
@@ -410,44 +419,46 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		}
 		return `:${raw}`
 	}, undefined, SQL_ATOM_ORA, true)
-	// Resolve each kind against params by that kind's own rule. The same spelling can appear
-	// both quoted and unquoted (:foo and :"foo" are distinct Oracle variables), so forcing the
-	// exact rule onto a name merely because it is also used quoted would wrongly reject a FOO
-	// that satisfies the unquoted :foo.
+	// One identity per placeholder: a quoted :"name" is the exact decoded name, an unquoted
+	// :name folds to upper (Oracle folds unquoted names). So :foo and :"FOO" are the SAME
+	// variable and must resolve to one param/bind, while :"foo" stays a distinct variable.
+	// A param serves an unquoted name folded to `upper` when its own name folds to `upper`,
+	// UNLESS it exactly matches a DIFFERENT quoted variable (then that quoted placeholder owns
+	// it and it does not double as the unquoted binding).
+	const servesUnquoted = (p: TDbParam, upper: string): boolean => {
+		if (p.name.toUpperCase() !== upper) return false
+		return !usedQuoted.has(p.name) || p.name === upper
+	}
 	for (const name of usedQuoted) {
-		if (!params.some((p) => p.name === name)) throw new Error(`ora: param not found: ${name}`)
+		// A quoted name that is also an unquoted upper form (:\"FOO\" + :foo) is the SAME variable:
+		// it is served by any param whose name folds to it, not only an exact match (oracledb sends
+		// the folded name and :\"FOO\" matches it). Exact match stays the only path when the quoted
+		// name is not an unquoted variable (:\"foo\"), which the folded name never reaches.
+		const served = params.some((p) => p.name === name || (usedUnquotedUpper.has(name) && servesUnquoted(p, name)))
+		if (!served) throw new Error(`ora: param not found: ${name}`)
 	}
 	for (const name of usedUnquoted) {
-		// An unquoted :foo is a distinct variable from a quoted :"foo": a param that exactly
-		// matches the quoted name is spoken for by that placeholder and must NOT also satisfy
-		// the unquoted one (the binding loop below skips it), so validation must skip it here
-		// too - otherwise :foo passes the check but is never bound and the server answers
-		// ORA-01008 at execution time.
-		if (!params.some((p) => !usedQuoted.has(p.name) && p.name.toUpperCase() === name.toUpperCase())) throw new Error(`ora: param not found: ${name}`)
+		if (!params.some((p) => servesUnquoted(p, name.toUpperCase()))) throw new Error(`ora: param not found: ${name}`)
 	}
-	// Oracle folds unquoted bind names, so two params differing only by case (:v vs :V)
-	// would silently overwrite each other's bind - reject the conflict up front. Only
-	// unquoted names collide: a quoted :"Foo" is exact and never collides with :"foo" or
-	// any other spelling. A param that exactly matches a quoted name is spoken for by that
-	// quoted placeholder, so it is not a duplicate of an unquoted param that merely folds the
-	// same way (:foo + :"foo" with FOO + foo bind FOO to :foo and foo to :"foo"). Only params
-	// the SQL actually uses can collide: unused params are ignored (README:215).
+	// Oracle folds unquoted bind names, so two params serving the same used variable (:v vs
+	// :V, or :foo + :"FOO") would silently overwrite each other's bind - reject the conflict
+	// up front. A quoted :"foo" is a distinct variable, so a param exactly matching it is
+	// spoken for by that placeholder and is not a duplicate of an unquoted param that merely
+	// folds the same way (:foo + :"foo" with FOO + foo: FOO binds :foo, foo binds :"foo").
+	// Only params the SQL actually uses can collide: unused params are ignored (README:215).
 	const seen = new Set<string>()
 	for (const p of params) {
 		const upper = p.name.toUpperCase()
 		if (!usedUnquotedUpper.has(upper)) continue
-		if (usedQuoted.has(p.name)) continue
+		if (!servesUnquoted(p, upper)) continue
 		if (seen.has(upper)) throw new Error(`ora: duplicate param (case-insensitive): ${p.name}`)
 		seen.add(upper)
 	}
-	// A quoted :"Name" placeholder resolves by exact spelling, so two params with the SAME
-	// exact name would overwrite each other's bind (the binding loop writes the same key twice
-	// and the last one wins) - reject the collision up front instead of silently dropping the
-	// first value. This is separate from the unquoted check above: quoted names are
-	// case-sensitive (:\"Name\" vs :\"name\" are distinct Oracle variables), and a param that
-	// exactly matches a quoted name is spoken for by that placeholder, so it never reaches the
-	// unquoted check. Only names the SQL actually uses can collide: extra params (README:215)
-	// are ignored here, exactly as for the unquoted check.
+	// A quoted :"Name" resolves by exact spelling, so two params with the SAME exact name
+	// would overwrite each other's bind (the loop writes one key and the last value wins) -
+	// reject it up front. Separate from the unquoted check above (quoted names are
+	// case-sensitive, :\"Name\" vs :\"name\") except when the quoted name itself is a folded
+	// unquoted name (:foo + :\"FOO\"), where the unquoted check above already covers it.
 	const seenQuoted = new Set<string>()
 	for (const p of params) {
 		if (!usedQuoted.has(p.name)) continue
@@ -460,21 +471,23 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	// object makes every name an own property.
 	const binds: Record<string, OraBindValue> = Object.create(null) as Record<string, OraBindValue>
 	for (const p of params) {
-		// Bind the value under every spelling the query actually uses: unquoted :V and :v
-		// (the same folded name) both resolve the param case-insensitively, while a quoted
-		// :"Name" resolves only the exact spelling and must keep its quotes - oracledb needs
-		// the quoted key to reach the case-preserved variable (a stripped key folds to upper
-		// and raises NJS-097). The two kinds are resolved independently so a param never
-		// binds the wrong placeholder kind, and a param that exactly matches a quoted name is
-		// spoken for by that quoted placeholder (it does not also bind the case-insensitive
-		// unquoted spelling).
-		const spokenFor = usedQuoted.has(p.name)
+		// Bind every spelling the query uses. A quoted :"Q" that folds to the same name as an
+		// unquoted placeholder is already reached by that unquoted key (the driver folds both
+		// to one name), so the quoted key is skipped - sending both would let the driver
+		// collapse them and one value silently win. A quoted :"Name" otherwise needs its
+		// quoted key (a stripped key folds to upper and raises NJS-097). A param that exactly
+		// matches a quoted name is spoken for by that placeholder and must not also bind the
+		// case-insensitive unquoted spelling - unless the quoted name IS the same variable
+		// (:\"FOO\" and :foo share FOO), in which case the unquoted key is the single bind.
 		for (const usedName of usedQuoted) {
-			if (p.name === usedName) binds[`"${usedName.replace(/"/g, '""')}"`] = oraBind(p)
+			if (p.name !== usedName) continue
+			if (usedUnquotedUpper.has(usedName)) continue
+			binds[`"${usedName.replace(/"/g, '""')}"`] = oraBind(p)
 		}
-		if (spokenFor) continue
 		for (const usedName of usedUnquoted) {
-			if (p.name.toUpperCase() === usedName.toUpperCase()) binds[usedName] = oraBind(p)
+			if (p.name.toUpperCase() !== usedName.toUpperCase()) continue
+			if (usedQuoted.has(p.name) && p.name !== usedName.toUpperCase()) continue
+			binds[usedName] = oraBind(p)
 		}
 	}
 	return { sql, binds }
@@ -744,6 +757,10 @@ export class OraAdapter implements IDbAdapterInternal {
 		let stream: oracledb.QueryStream<Record<string, unknown>> | undefined
 		let streamClosed: Promise<void> | undefined
 		let dmlDone: Promise<void> | undefined
+		// The Lob read currently in flight (getData is its own round-trip on the connection,
+		// separate from the stream's fetch). Tracked apart from the stream so an abort can
+		// break() it and the finally can wait for it before close() (finding #16).
+		let activeRead: Promise<unknown> | undefined
 		// Cursors the DML handler could not close before it finished (an abort or error stopped
 		// the stream mid-cursor). Collected by the inner finally WITHOUT awaiting: a stuck
 		// close() must not delay finish() (which publishes the original error) nor the release.
@@ -785,21 +802,29 @@ export class OraAdapter implements IDbAdapterInternal {
 				// to skip this, so a slow UPDATE/PL-SQL block kept its connection past the
 				// abort until it finished on its own.
 				const onAbort = (): void => {
-				// A row-query stream is cancelled with destroy(), which interrupts the statement's
-				// fetch without breaking the pooled session. break() is only for the DML/PL-SQL path
-				// (no stream to destroy) and only while a statement is actually running: an abort from
-				// a schema/row/rowsAffected handler lands after the rows are read and before COMMIT is
-				// sent, when the connection is idle, and a break() then would leave the pooled session
-				// cancelled for its next statement. The flag spans the whole stream lifetime (including
-				// between chunks), so the stream path must never break() - a handler aborting synchronously
-				// between chunks would poison the idle session (ORA-01013 on its next statement).
-				if (stream) stream.destroy()
-				else if (operationInFlight) interrupt = conn.break().catch(() => {})
-				// After COMMIT is sent the outcome is ambiguous (the server may already have applied
-				// the block), so an abort from here on reports COMMIT_ABORTED, not a plain ABORTED a
-				// caller might retry.
-				finish(committing ? commitAbortedError(signal?.reason) : abortError(signal?.reason))
-				}
+					// A row-query stream is cancelled with destroy(), which interrupts the statement's
+					// fetch without breaking the pooled session. break() is only for the DML/PL-SQL path
+					// (no stream to destroy) and only while a statement is actually running: an abort from
+					// a schema/row/rowsAffected handler lands after the rows are read and before COMMIT is
+					// sent, when the connection is idle, and a break() then would leave the pooled session
+					// cancelled for its next statement. The flag spans the whole stream lifetime (including
+					// between chunks), so the stream path must never break() - a handler aborting synchronously
+					// between chunks would poison the idle session (ORA-01013 on its next statement).
+					if (stream) {
+						stream.destroy()
+						// destroy() interrupts the fetch but NOT a Lob read (getData is its own
+						// round-trip on the connection): break() the active read too, and drop the
+						// session - break() cancels it, so it can never return to the pool cleanly.
+						if (activeRead !== undefined) {
+							if (interrupt === undefined) interrupt = conn.break().catch(() => {})
+							dropped = true
+						}
+					} else if (operationInFlight) interrupt = conn.break().catch(() => {})
+					// After COMMIT is sent the outcome is ambiguous (the server may already have applied
+					// the block), so an abort from here on reports COMMIT_ABORTED, not a plain ABORTED a
+					// caller might retry.
+					finish(committing ? commitAbortedError(signal?.reason) : abortError(signal?.reason))
+					}
 				// getConnection() may have resolved after the deadline already fired (the
 				// listener above was never registered in time). Nothing is executing on this
 				// connection yet, so there is nothing to break - finish without break(); the
@@ -1034,8 +1059,13 @@ export class OraAdapter implements IDbAdapterInternal {
 					if (typeof pause === 'function') (pause as () => void).call(active)
 					rowChain = rowChain.then(async () => {
 						if (done) return
+						// Track the Lob read in flight so an abort can break() it and the finally can
+						// wait for it before close(): a Lob read (getData) is its own round-trip on the
+						// connection, independent of the stream's fetch.
+						const read = materializeRow(row as Record<string, unknown>)
+						activeRead = read
 						try {
-							const materialized = await materializeRow(row as Record<string, unknown>)
+							const materialized = await read
 							// Re-check after the await: an abort or error during getData()
 							// already published finish(); the row must not be delivered after
 							// the terminal event.
@@ -1049,6 +1079,8 @@ export class OraAdapter implements IDbAdapterInternal {
 							const destroy = (active as { destroy?: unknown }).destroy
 							if (typeof destroy === 'function') { try { (destroy as () => void).call(active) } catch { /* best-effort */ } }
 							finish(toDbError(err, 'query'))
+						} finally {
+							if (activeRead === read) activeRead = undefined
 						}
 					}).finally(() => {
 						// Resume only while the call is live: after finish() the stream is
@@ -1105,6 +1137,15 @@ export class OraAdapter implements IDbAdapterInternal {
 			// like streamClosed so a truly stuck fetch cannot hang release; a timeout means
 			// the fetch is still running, so drop instead of a graceful close.
 			if (dmlDone && !(await boundedWait(dmlDone))) {
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				return
+			}
+			// A Lob read (getData) is its own round-trip on the connection, separate from the
+			// stream's fetch: an abort breaks it, but close() must still wait for the read to
+			// settle (it rejects once the break lands) or the close races the in-flight getData
+			// into NJS-032. Bounded like streamClosed; a timeout means the read never settled,
+			// so drop the session.
+			if (activeRead !== undefined && !(await boundedWait(activeRead.catch(() => {})))) {
 				try { await boundedWait(conn.close({ drop: true })) } catch {}
 				return
 			}
@@ -1297,43 +1338,50 @@ export class OraAdapter implements IDbAdapterInternal {
 				}
 				return releasePromise
 			}
-			const teardown = (): void => {
-				// Only interrupt a statement that is actually running; break() on an idle
-				// connection would leave the session cancelled and its next statement
-				// answering ORA-01013. break() is issued at most once per transaction: if
-				// abandonBusyExec() already broke the connection (a stuck exec), a second
-				// break() would race the in-progress release.
-				if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
-				void release()
-			}
 			// A bounded in-flight wait timed out: at least one exec() is still running on the
 			// server. Dropping the session over a still-running statement is not safe -
 			// close({drop:true}) on a busy connection can be refused by the driver and leave the
 			// pool slot unavailable forever - so interrupt it with break() (valid only while a
 			// statement is in flight, which is exactly this case), wait for the break AND the
-			// interrupted statement to settle under ONE shared deadline (the old code gave each
-			// wait its own second, and release() then waited for the same break() a third time),
-			// and only then mark the session dropped and release it. release() sees `dropped`
-			// first and drops directly, without re-waiting for the same break() or the execs.
+			// interrupted statement to settle under ONE shared deadline, and then mark the session
+			// dropped and release it. release() sees `dropped` first and drops directly, without
+			// re-waiting for the same break() or the execs.
 			//
-			// The interrupt+settle+drop+release is ONE idempotent operation (a stored
-			// promise): if the abort teardown already issued break() and started release(), a
-			// later timeout-driven call joins that cleanup instead of issuing a second break()
-			// and a separate wait. The `interrupt === undefined` guard keeps break() from ever
-			// being issued twice on the same connection.
+			// The interrupt+settle+drop+release is ONE idempotent operation (a stored promise)
+			// that BOTH the abort teardown and this timeout path join: if the teardown already
+			// issued break() and started release(), a later timeout-driven call must not run its
+			// own wait and set `dropped` only afterwards - release() may already have begun a
+			// graceful close, so the late flag would not change the decision and a broken session
+			// would be pooled. The drop decision is therefore made UP FRONT (synchronously), and
+			// the teardown joins this promise when it already exists. The `interrupt === undefined`
+			// guard keeps break() from ever being issued twice on the same connection.
 			let abandonPromise: Promise<void> | undefined
 			const abandonBusyExec = (): Promise<void> => {
 				if (abandonPromise === undefined) {
 					abandonPromise = (async () => {
 						if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
+						// A stuck exec's outcome is ambiguous (break() interrupted it mid-flight), so
+						// the session must be dropped: mark it BEFORE the bounded wait so a teardown's
+						// release() (already running, or about to run) drops instead of pooling.
+						dropped = true
 						const waits: Promise<unknown>[] = [...inFlightExecs]
 						if (interrupt) waits.push(interrupt)
 						await boundedWait(Promise.allSettled(waits).then(() => {}))
-						dropped = true
 						await release()
 					})()
 				}
 				return abandonPromise
+			}
+			const teardown = (): void => {
+				// Only interrupt a statement that is actually running; break() on an idle
+				// connection would leave the session cancelled and its next statement
+				// answering ORA-01013. break() is issued at most once per transaction (the
+				// `interrupt === undefined` guard). If a stuck exec already started the shared
+				// interrupt+release operation, join it (its dropped flag is already set) instead of
+				// racing a second release() that could pool the session before the drop lands.
+				if (operationsInFlight > 0 && interrupt === undefined) interrupt = conn.break().catch(() => {})
+				if (abandonPromise !== undefined) { void abandonPromise; return }
+				void release()
 			}
 			// A caller that aborted while getConnection() was in flight fired the event
 			// before this listener could be registered; adding it now would pin it to an
@@ -1396,6 +1444,19 @@ export class OraAdapter implements IDbAdapterInternal {
 							// resultSet:true moves a SELECT's rows to res.resultSet (res.rows
 							// stays undefined); read and close that ResultSet so the connection
 							// stays clean. DML and PL/SQL blocks leave res.resultSet undefined.
+							// An abort landing while execute() was in flight already handed the connection
+							// to the teardown (break + close in flight): reading rows/Lobs now would race
+							// that release and fail spuriously. On the aborted path just close the
+							// already-obtained cursors (resultSet and implicit results) and reject with the
+							// abort, so the exec settles cleanly for release(); the outer transaction path
+							// reports the abort itself (finding #18).
+							if (signal.aborted) {
+								try { await res.resultSet?.close() } catch { /* teardown is closing; ignore */ }
+								for (const item of (res.implicitResults ?? [])) {
+									if (item !== undefined && !Array.isArray(item)) { try { await item.close() } catch { /* ignore */ } }
+								}
+								throw abortError(signal.reason)
+							}
 							let rows: Record<string, unknown>[] = []
 							if (res.resultSet) {
 								let readOk = false
@@ -1475,7 +1536,16 @@ export class OraAdapter implements IDbAdapterInternal {
 						// A rollback with no deadline can hang, and a rejected rollback leaves the session
 						// in an unknown state: bound the wait and drop the connection from the pool on
 						// either timeout or failure, never close() it.
-						if (!(await boundedWait(rollbackP))) dropped = true
+						if (!(await boundedWait(rollbackP))) {
+							// Rollback is still running past the deadline: its outcome is unknown and the
+							// session cannot be closed or reused while it is in flight. Route it through the
+							// shared interrupt+drop path (break() + settle + drop + release): abandonBusyExec
+							// marks the session dropped up front and waits for every in-flight exec - including
+							// this rollback's mirror - to settle before closing. The mirror therefore stays in
+							// inFlightExecs until the rollback actually settles; deleting it here on timeout
+							// would let a concurrent release() close() over the still-running rollback (NJS-032).
+							await abandonBusyExec()
+						}
 					} catch {
 						dropped = true
 					} finally {
@@ -1485,7 +1555,12 @@ export class OraAdapter implements IDbAdapterInternal {
 				}
 				let result!: T
 				try {
-					result = await cb(exec, signal)
+					// The callback runs on the caller's schedule and may never settle (e.g. it awaits a
+					// fire-and-forgotten exec that hangs): await it through awaitWithSignal so an external
+					// abort rejects this wait and the cleanup below still runs instead of hanging the
+					// transaction forever. On any exit (resolve or reject) `closed` is set, so exec() can
+					// no longer be used after the callback returns.
+					result = await awaitWithSignal(Promise.resolve(cb(exec, signal)), signal)
 				} catch (err) {
 					closed = true
 					// A callback that threw while an exec() was still running must not ROLLBACK over

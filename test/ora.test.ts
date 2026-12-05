@@ -2628,3 +2628,258 @@ test('ora: execTxDynamic drops the session when the aborted COMMIT later rejects
 	assert.equal(dropped, 1, 'the session must be dropped exactly once')
 	assert.equal(closeAttempts, 1, 'exactly one close() call, and it must be the drop')
 })
+
+// review22 finding #14: materializeLob must call getData()/on()/destroy() on the Lob ITSELF
+// (a real Lob is keyed on `this`, so a detached call throws and the descriptor leaks) and
+// await the descriptor close before the connection returns to the pool. The mock Lob below
+// throws on a detached call, so a regression fails the read and never destroys the descriptor.
+test('ora: a Lob is read and its descriptor destroyed on the Lob itself (finding #14)', async (t) => {
+	let destroyCalls = 0
+	let closeListener: (() => void) | undefined
+	const lob = {
+		payload: 'payload',
+		getData(this: unknown): Promise<string> {
+			if (this !== lob) throw new Error('getData invoked without the Lob receiver')
+			return Promise.resolve((this as { payload: string }).payload)
+		},
+		on(this: unknown, event: string, listener: () => void): unknown {
+			if (this !== lob) throw new Error('on invoked without the Lob receiver')
+			if (event === 'close') closeListener = listener
+			return this
+		},
+		destroy(this: unknown): unknown {
+			if (this !== lob) throw new Error('destroy invoked without the Lob receiver')
+			destroyCalls += 1
+			closeListener?.()
+			return this
+		},
+	}
+	const stream = new EventEmitter()
+	Object.assign(stream, {
+		pause: () => {},
+		resume: () => {},
+		destroy: () => { stream.emit('close') },
+	})
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		queryStream: () => {
+			setImmediate(() => {
+				stream.emit('metadata', [])
+				stream.emit('data', { LOB: lob })
+				stream.emit('end')
+			})
+			return stream
+		},
+		execute: () => { throw new Error('must not be reached') },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const events: TDbStreamEvent[] = []
+	await withTimeout(adapter.execStream('SELECT lob FROM dual', [], (ev) => events.push(ev)), 5000, 'execStream')
+	assert.equal(destroyCalls, 1, 'Lob.destroy() must be called exactly once on the Lob itself')
+	const row = events.find((e): e is RowEvent => e.kind === 'row')
+	assert.ok(row, 'the row must be delivered')
+	assert.equal((row.row as Record<string, unknown>).LOB, 'payload', 'the Lob data must be materialized')
+	assert.ok(events.some((e): e is FinishEvent => e.kind === 'finish'), 'the finish event must be delivered')
+})
+
+// review22 finding #15: :foo and :"FOO" are the SAME Oracle bind (the driver folds an unquoted
+// name to upper case, and :"FOO" matches that folded name), while :"foo" stays a distinct bind.
+// A single param must therefore serve both, under one key.
+test('ora: :foo and :"FOO" resolve to one bind; :"foo" stays distinct (finding #15)', () => {
+	const same = buildQuery('SELECT :foo AS a, :"FOO" AS b FROM dual', [{ name: 'foo', value: 1 }])
+	assert.deepEqual({ ...same.binds }, { foo: 1 }, ':foo and :"FOO" must share a single bind')
+	const sameUpper = buildQuery('SELECT :foo AS a, :"FOO" AS b FROM dual', [{ name: 'FOO', value: 1 }])
+	assert.deepEqual({ ...sameUpper.binds }, { foo: 1 }, 'the folded name must also serve the pair')
+	const distinct = buildQuery('SELECT :foo AS a, :"foo" AS b FROM dual', [{ name: 'FOO', value: 1 }, { name: 'foo', value: 2 }])
+	assert.deepEqual({ ...distinct.binds }, { foo: 1, '"foo"': 2 }, ':foo and :"foo" must remain separate binds')
+	assert.throws(
+		() => buildQuery('SELECT :foo AS a, :"FOO" AS b FROM dual', [{ name: 'foo', value: 1 }, { name: 'FOO', value: 2 }]),
+		/duplicate param/,
+		'two params that fold to the same variable must be rejected, not silently overwritten',
+	)
+})
+
+// review22 finding #16: a Lob read (getData) is its own round-trip, so stream.destroy() does not
+// interrupt it; an abort must break() the active read. Without the activeRead tracking the abort
+// path never breaks on a row-query stream.
+test('ora: an abort during an active Lob read breaks the read (finding #16)', async (t) => {
+	let breakCalls = 0
+	let getDataStarted = false
+	const hangingLob = {
+		getData(this: unknown): Promise<string> {
+			if (this !== hangingLob) throw new Error('getData invoked without the Lob receiver')
+			getDataStarted = true
+			return new Promise<string>(() => {}) // never settles: the read stays in flight
+		},
+	}
+	const stream = new EventEmitter()
+	Object.assign(stream, {
+		pause: () => {},
+		resume: () => {},
+		destroy: () => { setImmediate(() => stream.emit('close')) },
+	})
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: () => Promise.resolve(),
+		queryStream: () => {
+			setImmediate(() => {
+				stream.emit('metadata', [])
+				stream.emit('data', { LOB: hangingLob })
+			})
+			return stream
+		},
+		execute: () => { throw new Error('must not be reached') },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const events: TDbStreamEvent[] = []
+	const run = adapter.execStream('SELECT lob FROM dual', [], (ev) => events.push(ev), controller.signal)
+	await waitUntil(() => getDataStarted, 5000, 'the Lob read to start')
+	controller.abort(new Error('cancel'))
+	await withTimeout(run, 10000, 'execStream')
+	assert.equal(breakCalls, 1, 'an abort during an active Lob read must break() the read')
+	const finish = events.find((e): e is FinishEvent => e.kind === 'finish')
+	assert.equal(finish?.error?.kind, 'aborted', 'the finish must report the abort')
+})
+
+// review22 finding #17: the abort teardown and the stuck-exec timeout path must join ONE shared
+// interrupt+release operation: break() is issued at most once, and the session is dropped (never
+// gracefully returned to the pool) exactly once, even when both paths fire on the same stuck exec.
+test('ora: a stuck exec abandoned by teardown and timeout breaks and drops exactly once (finding #17)', async (t) => {
+	let breakCalls = 0
+	let dropped = 0
+	let closed = 0
+	let executeStarted = false
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropped += 1; return Promise.resolve() }
+			closed += 1
+			return Promise.resolve()
+		},
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => { executeStarted = true; return new Promise(() => {}) },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => {
+		exec('SELECT 1 FROM dual', []).catch(() => {}) // fire-and-forget: hangs forever
+		throw new Error('boom') // triggers the in-flight wait -> timeout -> abandonBusyExec
+	}, undefined, controller.signal)
+	await waitUntil(() => executeStarted, 5000, 'the execute() to start')
+	controller.abort(new Error('cancel')) // also fires the teardown -> break + release
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	// withTxTimeout settles the call on the external abort; the body's shared
+	// interrupt+drop cleanup then runs in the background, so wait for it to land before
+	// asserting the drop counters.
+	await waitUntil(() => dropped === 1, 5000, 'the background drop to land')
+	assert.equal(breakCalls, 1, 'break() must be issued exactly once (shared interrupt)')
+	assert.equal(dropped, 1, 'the stuck session must be dropped exactly once')
+	assert.equal(closed, 0, 'a stuck session must never be returned to the pool')
+})
+
+// review22 finding #18: an abort that lands while execute() is in flight must NOT read rows/Lobs
+// (the connection is already handed to the teardown; reading would race the release). The late
+// resultSet is closed and the exec rejects with the abort, without ever calling getRows().
+test('ora: an abort landing during execute() closes the late resultSet without reading rows (finding #18)', async (t) => {
+	let getRowsCalls = 0
+	let resultSetClosed = 0
+	let executeStarted = false
+	let resolveExecute!: (res: unknown) => void
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => { executeStarted = true; return new Promise((resolve) => { resolveExecute = resolve }) },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1 FROM dual', [])
+	}, undefined, controller.signal)
+	await waitUntil(() => executeStarted, 5000, 'the execute() to start')
+	controller.abort(new Error('cancel'))
+	await new Promise((resolve) => setImmediate(resolve)) // let the teardown run
+	resolveExecute({
+		resultSet: {
+			metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+			getRows: async () => { getRowsCalls += 1; return [{ A: 1 }] },
+			close: async () => { resultSetClosed += 1 },
+		},
+		rowsAffected: undefined,
+		implicitResults: undefined,
+		outBinds: undefined,
+	})
+	const r = await withTimeout(p, 5000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	assert.equal(getRowsCalls, 0, 'no row read may start on the aborted path')
+	assert.equal(resultSetClosed, 1, 'the late-arriving resultSet must be closed')
+})
+
+// review22 finding #19: a rollback with no deadline can hang, and a rejected rollback leaves the
+// session in an unknown state. The rollback wait is bounded; on timeout the hung rollback is
+// interrupted with break() and the session dropped (never gracefully closed, which would race the
+// still-running rollback into NJS-032).
+test('ora: a rollback that hangs is abandoned with break() and dropped, not closed (finding #19)', async (t) => {
+	let breakCalls = 0
+	let dropped = 0
+	let closed = 0
+	let rollbackStarted = false
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) { dropped += 1; return Promise.resolve() }
+			closed += 1
+			return Promise.resolve()
+		},
+		rollback: () => { rollbackStarted = true; return new Promise<void>(() => {}) },
+		commit: () => Promise.resolve(),
+		execute: async () => ({ resultSet: undefined, rowsAffected: 0, implicitResults: undefined, outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1 FROM dual', [])
+		throw new Error('boom')
+	})
+	await waitUntil(() => rollbackStarted, 5000, 'the rollback to start')
+	const r = await withTimeout(p, 10000, 'execTxDynamic to abandon the hung rollback')
+	assert.equal(r.ok, false)
+	assert.equal(breakCalls, 1, 'the hung rollback must be interrupted with break() exactly once')
+	assert.equal(dropped, 1, 'the session must be dropped exactly once')
+	assert.equal(closed, 0, 'a session with a hung rollback must never be returned to the pool')
+})
+
+// review22 finding #20: the transaction callback runs on the caller's schedule and may never
+// settle. Awaiting it through awaitWithSignal lets an external abort reject the wait so the
+// cleanup still runs, instead of hanging the transaction forever.
+test('ora: a transaction callback that never settles is aborted via the signal (finding #20)', async (t) => {
+	let closed = 0
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => { closed += 1; return Promise.resolve() },
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => { throw new Error('must not be reached') },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async () => {
+		await new Promise<never>(() => {}) // never settles
+	}, undefined, controller.signal)
+	await new Promise((resolve) => setTimeout(resolve, 10)) // let the callback start
+	controller.abort(new Error('cancel'))
+	const r = await withTimeout(p, 5000, 'execTxDynamic to abort')
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'aborted', 'the hang must surface as an abort, not a timeout')
+	if (!r.ok) assert.equal(r.error.code, 'ABORTED')
+})

@@ -300,3 +300,36 @@ test('pg: an unterminated block comment is masked whole', () => {
 test('pg: an unterminated dollar-quote falls through', () => {
 	assert.equal(pgRewrite('SELECT $tag$ :x'), 'SELECT $tag$ @x')
 })
+
+// scan-20261205-0010 #5: pg concatenates adjacent string constants separated only by
+// whitespace that includes a newline; each continuation part keeps the E-rules without a
+// repeated E prefix. Both passes (the substitution scan and the comment masker) must treat
+// E'foo' <newline> 'bar\'baz :name' as ONE string, so the escaped quote does not end the
+// literal and the :name inside it stays text.
+test('pg: a newline-joined E string continuation keeps the escape mode', () => {
+	const q = "SELECT E'foo'\n'bar\\'baz :not_a_param' , :a"
+	assert.equal(mapPlaceholders(q, toAt, undefined, SQL_ATOM_PG), "SELECT E'foo'\n'bar\\'baz :not_a_param' , @a")
+	// The masking pass must not end the string at the escaped quote of the continuation
+	// part, or the /* inside it would be mistaken for a comment.
+	const withComment = "SELECT E'foo'\n'bar\\'baz /* not a comment */' , :a"
+	assert.equal(maskPgBlockComments(withComment).masked, withComment)
+	assert.equal(pgRewrite(withComment), "SELECT E'foo'\n'bar\\'baz /* not a comment */' , @a")
+})
+
+// scan-20261205-0010 #6: after a bind parameter is recognized, lastSignificant must mark it
+// as a significant token, so the second colon in the pg array slice arr[:lo:hi] is the
+// slice's upper-bound separator (hi names a column), not another bind. Without the mark,
+// :hi was wrongly rewritten too (arr[@lo@hi]). arr[:lo:hi] is valid pg slice syntax: the
+// lower bound is the :lo bind, the upper bound is the hi column reference.
+test('pg: a bind right after [ makes the next :name a slice bound, not a bind', () => {
+	assert.equal(mapPlaceholders('SELECT arr[:lo:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[@lo:hi]')
+	// A space after the lower bound leaves the rule unchanged.
+	assert.equal(mapPlaceholders('SELECT arr[:lo :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[@lo :hi]')
+})
+
+// scan-20261205-0010 #7: pg treats form feed (\f) and vertical tab (\v) as whitespace, so
+// the bind-position pass must too — a :name separated from '[' only by \f/\v still binds.
+test('pg: form feed and vertical tab are whitespace for the bind position', () => {
+	assert.equal(mapPlaceholders('SELECT arr[\f:i]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\f@i]')
+	assert.equal(mapPlaceholders('SELECT arr[\v:i]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\v@i]')
+})

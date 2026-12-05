@@ -217,7 +217,7 @@ export class DbConnection {
 	// Concurrent callers share one in-flight ping, so a burst after an idle does not fire
 	// one ping per call. The caller's signal only cuts short THIS caller's wait on the
 	// shared ping - the ping itself is not cancelled, other callers may still be waiting.
-	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal): Promise<void> {
+	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal, startProbe = true): Promise<void> {
 		// An already-aborted caller must not start the ping (it has already given up on the
 		// query) nor wait out a shared one - execStream re-checks the signal right after and
 		// ends the call as aborted. Checked first so a cancelled request does not even warm
@@ -229,7 +229,7 @@ export class DbConnection {
 		// "another query is in flight" check below only gates *starting* a new ping, never
 		// joining an existing one.
 		let p = this._livenessPromise
-		if (!p) {
+		if (!p && startProbe) {
 			// Never start a ping while another query is in flight: this call's own slot is
 			// already reserved (execStream bumped _active before calling), so "no other query
 			// running" is _active === 1. The ping probes the pool's *next* socket, not the
@@ -253,6 +253,9 @@ export class DbConnection {
 					this._livenessPromise = undefined
 				})
 		}
+		// An explicit ping (startProbe=false) must not start a fresh probe; without a
+		// shared one in flight there is nothing to await.
+		if (!p) return
 		if (!signal) { await p; return }
 		// The listener is removed on both exits so a long-lived signal reused across queries
 		// (e.g. an application shutdown signal) does not accumulate abort listeners. onAbort
@@ -468,7 +471,7 @@ export class DbConnection {
 	// the error is given from here and the call returns at once; the adapter is only
 	// asked to drop its connection, so a driver stuck in its own teardown cannot hold
 	// it either.
-	public async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions): Promise<void> {
+	public async execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions, startProbe = true): Promise<void> {
 		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
 		const idleTimeout  = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		// Validate the silence deadlines first, before any driver is loaded: a negative,
@@ -554,7 +557,7 @@ export class DbConnection {
 			// the client noticing (half-open), and the real query would otherwise hang until
 			// its silence deadline. The ping tears such a socket down so the query runs on a
 			// fresh one. Skipped when the caller already aborted.
-			await this._ensureLiveness(adapter, signal)
+			await this._ensureLiveness(adapter, signal, startProbe)
 			// The epoch the query's own outcome is compared against when deciding whether its
 			// success may clear the suspicion (a suspicion raised later must not be erased).
 			const startEpoch = this._suspectEpoch
@@ -775,8 +778,10 @@ export class DbConnection {
 				try { e = toDbError(err, 'query') } catch { e = { message: 'unknown error', kind: 'query' } }
 				// A rejection/sync throw after onCommitting() means the COMMIT may already have
 				// applied: remap to the ambiguous outcome. finishEarly() only remaps an 'aborted'
-				// error itself, so the 'query' kinds are remapped here.
-				if (committing) e = commitFailedError(e)
+				// error itself, so the 'query' kinds are remapped here - except a KNOWN commit
+				// code (e.g. COMMIT_ROLLED_BACK), which must survive a rejection exactly as it
+				// survives the finish event above.
+				if (committing && !KNOWN_COMMIT_CODES.has(e.code ?? '')) e = commitFailedError(e)
 				finishEarly(e)
 			} finally {
 				clearTimeout(timer)
@@ -1018,8 +1023,14 @@ export class DbConnection {
 		} catch (err) {
 			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
 		}
-		const res = await this.exec(adapter.pingQuery(), [], opts)
-		if (!res.ok) return { ok: false, error: res.error }
+		// Run the ping query through execStream, but never start a fresh auto-probe: an
+		// explicit ping is itself a probe, and the auto-probe would not be bounded by
+		// firstDataTimeoutMs. A shared probe already in flight is still awaited.
+		let error: TDbError | undefined
+		await this.execStream(adapter.pingQuery(), [], (event) => {
+			if (event.kind === 'finish') error = event.error
+		}, opts, false)
+		if (error) return { ok: false, error }
 		return { ok: true, result: null }
 	}
 

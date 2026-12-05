@@ -1869,3 +1869,47 @@ test('a throwing value from liveness still yields exactly one finish (H2 fallbac
 	assert.equal((events[0] as { error: TDbError }).error.kind, 'query')
 	assert.equal((events[0] as { error: TDbError }).error.message, 'unknown error')
 })
+
+// review29 #1: a COMMIT_ROLLED_BACK that reaches the facade as a promise rejection (the
+// adapter rejects its execStream instead of emitting a finish) must keep its code after
+// onCommitting() - the same code that already survives the finish path. Remapping it to
+// COMMIT_ABORTED would tell a retry loop the outcome is ambiguous when the server actually
+// rolled the transaction back.
+test('a rejected COMMIT_ROLLED_BACK stays COMMIT_ROLLED_BACK after onCommitting', async () => {
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (_q: string, _p: TDbParam[], _cb: (e: TDbStreamEvent) => void, _signal?: AbortSignal, onCommitting?: () => void) => {
+			onCommitting?.()
+			throw { message: 'rolled back', kind: 'tx', code: 'COMMIT_ROLLED_BACK' }
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	const events: TDbStreamEvent[] = []
+	await db.execStream('COMMIT', [], (e) => events.push(e))
+	assert.equal(countFinishes(events), 1)
+	const finish = events[events.length - 1] as { kind: 'finish'; error?: TDbError }
+	assert.ok(finish.error, 'the rejection must surface as a finish error')
+	assert.equal(finish.error.code, 'COMMIT_ROLLED_BACK')
+	assert.notEqual(finish.error.code, 'COMMIT_ABORTED')
+})
+
+// review29 #2: an explicit ping() is itself a probe, so it must not start a fresh auto-probe
+// first. The auto-probe is bounded by the fixed liveness deadline, not the caller's
+// firstDataTimeoutMs, so an idle connection's ping() would otherwise fire two ping queries
+// (one unbounded auto-probe, then the caller's bounded ping). Only the explicit ping runs.
+test('an explicit ping does not start a fresh auto-probe', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	const calls: string[] = []
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => makeFakeAdapter(calls)
+	await db.exec('SELECT 1', [])
+	assert.deepEqual(calls, ['SELECT 1'], 'a fresh connection must not be pinged')
+	now = 60_000 // beyond LIVENESS_IDLE_THRESHOLD_MS (30s): an auto-probe would now fire
+	const r = await db.ping()
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'only the explicit ping, no auto-probe')
+})

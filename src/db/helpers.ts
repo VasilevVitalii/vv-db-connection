@@ -263,19 +263,22 @@ export function withTxTimeout<T>(
 			})
 			controller.abort(external!.reason)
 		}
+		// The external signal is forwarded through onAbort (addAbortListener), so a previously
+		// registered listener on the same signal cannot block this handler with
+		// stopImmediatePropagation(). The disposer releases the subscription once the race is
+		// over (cleanup()); it is idempotent, so settle() and a late body call it safely.
+		// The subscription is registered BEFORE the deadline is armed: if addAbortListener
+		// throws (a hostile signal), the timer must not already be running with nothing to
+		// clear it.
+		let offExternal: (() => void) | undefined
+		if (external) {
+			offExternal = onAbort(external, onExternalAbort)
+		}
 		if (hasDeadline) {
 			timer = setTimeout(() => {
 				settle({ ok: false, error: { message: 'TIMEOUT', kind: 'timeout', code: 'TIMEOUT' } })
 				controller.abort(new TxTimeout())
 			}, timeoutMs)
-		}
-		// The external signal is forwarded through onAbort (addAbortListener), so a previously
-		// registered listener on the same signal cannot block this handler with
-		// stopImmediatePropagation(). The disposer releases the subscription once the race is
-		// over (cleanup()); it is idempotent, so settle() and a late body call it safely.
-		let offExternal: (() => void) | undefined
-		if (external) {
-			offExternal = onAbort(external, onExternalAbort)
 		}
 		// body is called inside .then() so a synchronous throw from a non-async body goes
 		// through settle() (cleanup: timer + abort listener), not out of the Promise executor.
