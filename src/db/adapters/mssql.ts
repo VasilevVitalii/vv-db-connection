@@ -452,9 +452,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// and hand the still-connecting pool to a background close once the driver
 			// finishes (otherwise the pool leaks until connect() resolves).
 			if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
-			const poolPromise = new sql.ConnectionPool(buildPoolConfig(this.p)).connect()
+			// The pool needs its 'error' handler before connect() is called: an 'error'
+			// emitted while connecting would otherwise be thrown by the EventEmitter and
+			// crash the process. Create the pool first, attach the handler, then connect.
+			pool = new sql.ConnectionPool(buildPoolConfig(this.p))
+			pool.on('error', () => {})
+			const poolPromise = pool.connect()
 			try {
-				pool = await awaitWithSignal(poolPromise, signal)
+				await awaitWithSignal(poolPromise, signal)
 			} catch (err) {
 				if (signal.aborted) {
 					// The driver is still connecting: close it in the background once it
@@ -464,7 +469,6 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				}
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
-			pool.on('error', () => {})
 			// The transaction owns a dedicated pool so a timeout can tear the whole thing
 			// down. Hard-break first: rip the tedious socket out from under a stuck statement
 			// (pool.close() alone is graceful - tarn waits for the busy connection, which a

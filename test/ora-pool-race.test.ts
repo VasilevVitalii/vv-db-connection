@@ -86,6 +86,19 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	}
 	const p1 = adapter.execStream('UPDATE t SET x = 1', [], track('x1'))
 	const p2 = adapter.execStream('UPDATE t SET x = 2', [], track('x2'))
+	// Attach a handler the moment each call is launched: the two may settle (or reject)
+	// before the bounded waits below run, and a rejection with no handler attached yet would
+	// surface as an unhandledRejection. Record both outcomes so the final check can assert
+	// them instead of re-awaiting bare promises that might reject early.
+	const outcomes = new Map<string, { ok: boolean; err?: unknown }>()
+	p1.then(
+		() => { outcomes.set('x1', { ok: true }) },
+		(err: unknown) => { outcomes.set('x1', { ok: false, err }) },
+	)
+	p2.then(
+		() => { outcomes.set('x2', { ok: true }) },
+		(err: unknown) => { outcomes.set('x2', { ok: false, err }) },
+	)
 	let caught: unknown
 	try {
 		await withTimeout(bothEnteredP, 5000, 'both calls to enter the pool-getting path')
@@ -114,6 +127,8 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	assert.equal(getConnectionCalls, 2, 'both requests must acquire from the same pool')
 	assert.deepEqual(Object.fromEntries(finishes), { x1: 1, x2: 1 })
 	assert.equal(failed.size, 0, `finishes must be successful, got errors: ${[...failed].join(', ')}`)
+	assert.equal(outcomes.get('x1')?.ok, true, `x1 must not reject: ${String(outcomes.get('x1')?.err)}`)
+	assert.equal(outcomes.get('x2')?.ok, true, `x2 must not reject: ${String(outcomes.get('x2')?.err)}`)
 })
 
 test('close() during pool creation closes the eventual pool', async (t) => {
@@ -133,6 +148,14 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 
 	const adapter = new OraAdapter(conn)
 	const p = adapter.execStream('UPDATE t SET x = 1', [], () => {})
+	// Attach a handler the moment the call is launched: the wait below (createPool start +
+	// a setImmediate) gives p a window to reject before any handler is attached, which would
+	// surface as an unhandledRejection. Record the outcome for the final check.
+	let pOutcome: { ok: boolean; err?: unknown } | undefined
+	p.then(
+		() => { pOutcome = { ok: true } },
+		(err: unknown) => { pOutcome = { ok: false, err } },
+	)
 	// Wait for createPool to actually start (not necessarily synchronously) before
 	// close(), so close() genuinely races an in-flight createPool rather than a
 	// not-yet-started one (which close() would skip and later leak).
@@ -168,4 +191,5 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	assert.equal(createPoolCalls, 1, 'a single pool must be created')
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')
 	assert.equal(closed, 1, 'the pool created after close() began must still be closed')
+	assert.equal(pOutcome?.ok, true, `execStream must not reject: ${String(pOutcome?.err)}`)
 })

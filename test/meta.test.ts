@@ -50,6 +50,17 @@ const DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', { create: string; drop: string 
 	fb: { create: `CREATE TABLE ${table} (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))`, drop: `DROP TABLE ${table}` },
 }
 
+// Вторая scratch-таблица с уникальным индексом/ограничением на отличимой колонке (email):
+// если listIndexes/listConstraints по первой таблице проигнорируют filter и вернут объекты
+// всей базы, в ответе окажутся объекты второй таблицы, и проверки ниже это поймают.
+const secondTable = scratchName('vv_meta_uni')
+const SECOND_DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', { create: string; drop: string }> = {
+	mssql: { create: `CREATE TABLE ${secondTable} (id INT NOT NULL PRIMARY KEY, email NVARCHAR(50) NULL UNIQUE)`, drop: `DROP TABLE ${secondTable}` },
+	pg: { create: `CREATE TABLE ${secondTable} (id INTEGER PRIMARY KEY, email VARCHAR(50) UNIQUE)`, drop: `DROP TABLE ${secondTable}` },
+	ora: { create: `CREATE TABLE ${secondTable} (id NUMBER PRIMARY KEY, email VARCHAR2(50) UNIQUE)`, drop: `DROP TABLE ${secondTable}` },
+	fb: { create: `CREATE TABLE ${secondTable} (id INTEGER NOT NULL PRIMARY KEY, email VARCHAR(50) UNIQUE)`, drop: `DROP TABLE ${secondTable}` },
+}
+
 // Отдельная пара scratch-таблиц для listForeignKeys: дочерняя ссылается на id родителя
 // инлайновым REFERENCES (имя ограничения СУБД генерирует сама), поэтому в ответе должны
 // появиться обе стороны (table → child, referencedTable → parent) и колонки
@@ -144,32 +155,52 @@ for (const name of providers) {
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
 		await withScratchDrop(db, DDL[name].drop, async () => {
-			// Схему берём из listTables — дефолтная схема пользователя (dbo/public) может
-			// не совпадать с предполагаемой, а Oracle/Firebird ищут по имени без схемы.
-			const tables = await db.meta.listTables()
-			assert.equal(tables.ok, true, tables.ok ? '' : tables.error.message)
-			if (!tables.ok) return
-			const found = tables.result.find((t) => t.name.toLowerCase() === table.toLowerCase())
-			assert.ok(found, 'scratch table not listed by listTables')
-			// Один объект фильтра из найденной записи: после assert.ok(found) fallback-имена
-			// (found?.name ?? table) недостижимы, а фактические schema/name из listTables —
-			// источник истины для всех трёх вызовов.
-			const filter = { schema: found.schema ?? null, table: found.name }
+			// Вторая таблица создаётся внутри первого withScratchDrop, чтобы первая таблица
+			// гарантированно удалялась даже при падении создания второй.
+			const second = await db.exec(SECOND_DDL[name].create, [])
+			assert.equal(second.ok, true, second.ok ? '' : second.error.message)
+			if (!second.ok) return
+			await withScratchDrop(db, SECOND_DDL[name].drop, async () => {
+				// Схему берём из listTables — дефолтная схема пользователя (dbo/public) может
+				// не совпадать с предполагаемой, а Oracle/Firebird ищут по имени без схемы.
+				const tables = await db.meta.listTables()
+				assert.equal(tables.ok, true, tables.ok ? '' : tables.error.message)
+				if (!tables.ok) return
+				const found = tables.result.find((t) => t.name.toLowerCase() === table.toLowerCase())
+				assert.ok(found, 'scratch table not listed by listTables')
+				// Один объект фильтра из найденной записи: после assert.ok(found) fallback-имена
+				// (found?.name ?? table) недостижимы, а фактические schema/name из listTables —
+				// источник истины для всех трёх вызовов.
+				const filter = { schema: found.schema ?? null, table: found.name }
 
-			const desc = await db.meta.describeTable(filter)
-			assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
-			if (!desc.ok) return
-			assert.equal(desc.result.name.toLowerCase(), table.toLowerCase())
-			assert.equal(desc.result.columns.length, 2)
-			assert.deepEqual(desc.result.primaryKey.map((c) => c.toLowerCase()), ['id'])
+				const desc = await db.meta.describeTable(filter)
+				assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
+				if (!desc.ok) return
+				assert.equal(desc.result.name.toLowerCase(), table.toLowerCase())
+				assert.equal(desc.result.columns.length, 2)
+				assert.deepEqual(desc.result.primaryKey.map((c) => c.toLowerCase()), ['id'])
 
-			const idx = await db.meta.listIndexes(filter)
-			assert.equal(idx.ok, true, idx.ok ? '' : idx.error.message)
-			if (idx.ok) assert.ok(idx.result.length >= 1, 'PK index not reported')
+				const idx = await db.meta.listIndexes(filter)
+				assert.equal(idx.ok, true, idx.ok ? '' : idx.error.message)
+				if (idx.ok) {
+					const pkIdx = idx.result.find((i) => i.primary)
+					assert.ok(pkIdx, 'PK index of the target table not reported')
+					const pkCols = pkIdx.columns.map((c) => c.name?.toLowerCase()).filter((n): n is string => n !== undefined)
+					assert.deepEqual(pkCols, ['id'], 'the PK index must cover the id column')
+					const leaked = idx.result.some((i) => i.columns.some((c) => (c.name ?? '').toLowerCase() === 'email'))
+					assert.equal(leaked, false, 'listIndexes must not return indexes of another table (email column leaked)')
+				}
 
-			const cons = await db.meta.listConstraints(filter)
-			assert.equal(cons.ok, true, cons.ok ? '' : cons.error.message)
-			if (cons.ok) assert.ok(cons.result.some((c) => c.type === 'primary_key'), 'PK constraint not reported')
+				const cons = await db.meta.listConstraints(filter)
+				assert.equal(cons.ok, true, cons.ok ? '' : cons.error.message)
+				if (cons.ok) {
+					const pk = cons.result.find((c) => c.type === 'primary_key')
+					assert.ok(pk, 'PK constraint of the target table not reported')
+					assert.deepEqual(pk.columns.map((c) => c.toLowerCase()), ['id'], 'the PK constraint must cover the id column')
+					const leaked = cons.result.some((c) => c.columns.some((col) => col.toLowerCase() === 'email'))
+					assert.equal(leaked, false, 'listConstraints must not return constraints of another table (email column leaked)')
+				}
+			})
 		})
 	})
 

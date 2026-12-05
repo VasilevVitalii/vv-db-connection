@@ -67,6 +67,11 @@ function toText(v: unknown): string | null {
 // разошёлся бы с каталогом и дал бы ложное «другой объект» для имён с такими символами.
 const cplen = (s: string): number => [...s].length
 
+// Идентификатор пакета/рутины кодируем по правилам quoted identifiers: компонент с точкой
+// заключаем в двойные кавычки и удваиваем внутренние кавычки, чтобы «A.B».C, A.«B.C» и
+// самостоятельная «A.B.C» не склеивались в один A.B.C (коллизия при поиске по имени).
+const qident = (id: string): string => (id.includes('.') ? `"${id.replace(/"/g, '""')}"` : id)
+
 // Разрешает имя таблицы до одной записи каталога: сначала точное совпадение (quoted
 // identifiers сохраняют регистр), затем без учёта регистра — только если оно однозначно.
 // Методы с фильтром `table` запрашивают метаданные по найденному имени, чтобы UPPER()
@@ -196,10 +201,33 @@ function refAction(rule: string | null): ReferentialAction {
 // кавычка) и комментарии (-- до конца строки, /* ... */).
 function checkPredicate(source: string): string {
 	const s = source.trim()
-	const m = /^check\s*\(/i.exec(s)
+	const m = /^check\b/i.exec(s)
 	if (!m) return s
-	const open = m.index + m[0].length - 1
-	let i = open + 1
+	// Между CHECK и '(' допустимы пробелы и SQL-комментарии (-- до конца строки,
+	// /* ... */, в т.ч. вложенные) — пропускаем их тем же лексическим разбором, что и
+	// внутри предиката, иначе CHECK /* пояснение */ (x > 0) вернул бы всю конструкцию.
+	let i = m.index + m[0].length
+	for (;;) {
+		while (i < s.length && /\s/.test(s[i]!)) i++
+		if (s[i] === '-' && s[i + 1] === '-') {
+			while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++
+			continue
+		}
+		if (s[i] === '/' && s[i + 1] === '*') {
+			i += 2
+			let cdepth = 1
+			while (i < s.length && cdepth > 0) {
+				if (s[i] === '/' && s[i + 1] === '*') { cdepth++; i += 2 }
+				else if (s[i] === '*' && s[i + 1] === '/') { cdepth--; i += 2 }
+				else i++
+			}
+			continue
+		}
+		break
+	}
+	if (s[i] !== '(') return s
+	const open = i
+	i = open + 1
 	let depth = 1
 	while (i < s.length && depth > 0) {
 		const ch = s[i]!
@@ -676,7 +704,7 @@ export const fbCatalog: CatalogAdapter = {
 				const name = FSN(r, 'name')
 				if (name === null) continue
 				const pkg = FSN(r, 'package_name')
-				out.push({ schema: null, name: pkg !== null ? `${pkg}.${name}` : name, kind: 'procedure', argTypes: null })
+				out.push({ schema: null, name: pkg !== null ? `${qident(pkg)}.${qident(name)}` : qident(name), kind: 'procedure', argTypes: null })
 			}
 		}
 		if (o.kind === undefined || o.kind === 'function') {
@@ -693,7 +721,7 @@ export const fbCatalog: CatalogAdapter = {
 				const name = FSN(r, 'name')
 				if (name === null) continue
 				const pkg = FSN(r, 'package_name')
-				out.push({ schema: null, name: pkg !== null ? `${pkg}.${name}` : name, kind: 'function', argTypes: null })
+				out.push({ schema: null, name: pkg !== null ? `${qident(pkg)}.${qident(name)}` : qident(name), kind: 'function', argTypes: null })
 			}
 		}
 		return { ok: true, result: out }

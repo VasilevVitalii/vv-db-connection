@@ -132,11 +132,14 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) =
 	t.mock.timers.enable({ apis: ['setTimeout'] })
 	try {
 		let settled = false
+		let armSig!: () => void
+		const armP = new Promise<void>((resolve) => { armSig = resolve })
 		const rPromise = withTxTimeout<unknown>(30, async (_signal, armCommitDeadline) => {
 			// Spend part of the deadline budget BEFORE the COMMIT phase: the hard timer
 			// must run the FULL timeoutMs from arming, not the remaining budget.
 			await new Promise<void>((resolve) => { setTimeout(resolve, 10) })
 			armCommitDeadline()
+			armSig() // signal that the hard timer is armed before the clock advances again
 			// A commit that never settles (half-open TCP / stuck server).
 			await new Promise<never>(() => {})
 			return { ok: true as const, result: undefined }
@@ -145,6 +148,9 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) =
 		// The body is invoked from a microtask; flush it so its 10ms delay is registered.
 		await Promise.resolve()
 		await t.mock.timers.tick(10) // budget spent, armCommitDeadline now runs
+		// tick() returns void: it queues the body continuation as microtasks but does not
+		// guarantee armCommitDeadline() has armed the hard timer before we advance the clock.
+		await armP // hard timer armed at t=10, scheduled to fire at t=40
 		await t.mock.timers.tick(29) // t=39: a fresh full interval must not have fired
 		await flushMicrotasks() // let the promise chain settle without advancing mock time
 		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
@@ -179,15 +185,24 @@ test('an already-aborted external signal settles at once without running the bod
 // fired while the body ignored the signal) must not arm a fresh timer - cleanup() has
 // already run, so a new timer would outlive the call and keep the event loop alive.
 test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t) => {
-	// Count every setTimeout the call arms: the deadline is exactly one timer, and a late
-	// armCommitDeadline() must not arm a second. The old tick(200) check also passed on a
-	// stray timer whose callback does nothing observable after the race already settled.
-	let setTimeoutCalls = 0
+	// Track active timer handles across BOTH APIs. The mock setTimeout returns an object
+	// that the real clearTimeout cannot associate with the saved callback, so deadlineFn()
+	// stayed callable even after the timer had been cleared - a premature cancellation in
+	// the adapter would go undetected. Counting setTimeout calls alone also misses a stray
+	// timer. Here setTimeout arms one handle and clearTimeout removes it, so we can assert
+	// exactly one timer before it fires and none afterwards.
+	const active = new Set<object>()
 	let deadlineFn!: () => void
 	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
-		setTimeoutCalls++
+		const handle = { fn }
+		active.add(handle)
 		deadlineFn = fn
-		return { fn }
+		return handle
+	})
+	const clearT = t.mock.method(globalThis, 'clearTimeout', (handle: unknown) => {
+		if (typeof handle === 'object' && handle !== null && active.has(handle as object)) {
+			active.delete(handle as object)
+		}
 	})
 	try {
 		let releaseBody!: () => void
@@ -212,21 +227,22 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t)
 		})
 
 		await Promise.resolve() // start the body up to the barrier
-		assert.ok(deadlineFn, 'the deadline timer must be armed')
-		deadlineFn() // deadline fires, settling as 'timeout'
+		assert.equal(active.size, 1, 'exactly one deadline timer is armed before it fires')
+		deadlineFn() // deadline fires, settling as 'timeout' and clearing its timer
 		const r = await rPromise
 		assert.equal(r.ok, false)
 		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+		assert.equal(active.size, 0, 'the deadline timer is cleared once the race settles')
 
 		// Now release the body and wait for its late armCommitDeadline() to finish: it must
 		// not throw and must not arm a fresh timer (cleanup() has already run, so a new
 		// timer would outlive the call and keep the event loop alive).
-		const callsBeforeRelease = setTimeoutCalls
 		releaseBody()
 		await armDoneP
 		assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
-		assert.equal(setTimeoutCalls, callsBeforeRelease, 'a late armCommitDeadline must not arm a new timer')
+		assert.equal(active.size, 0, 'a late armCommitDeadline must not arm a new timer')
 	} finally {
+		clearT.mock.restore()
 		setT.mock.restore()
 	}
 })

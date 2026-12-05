@@ -358,7 +358,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			 LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 			 JOIN sys.objects o ON o.object_id = i.object_id
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
-			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR ic.is_included_column = 0)
+			 WHERE o.name = :table AND s.name = :schema AND i.index_id > 0 AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND (i.type IN (5, 6) OR (i.type IN (1, 2) AND ic.key_ordinal > 0) OR (i.type NOT IN (1, 2, 5, 6) AND ic.is_included_column = 0))
 			 ORDER BY i.name, ic.key_ordinal, ic.index_column_id`,
 			[p('table', o.table), p('schema', schema)],
 			o,

@@ -437,8 +437,8 @@ export const pgCatalog: CatalogAdapter = {
 			o.kind === 'procedure'
 				? "AND p.prokind = 'p'"
 				: o.kind === 'function'
-					? "AND p.prokind = 'f'"
-					: "AND p.prokind IN ('p','f')"
+					? "AND p.prokind IN ('f','w')"
+					: "AND p.prokind IN ('p','f','w')"
 		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
@@ -449,9 +449,6 @@ export const pgCatalog: CatalogAdapter = {
 			 LEFT JOIN LATERAL (
 			     SELECT COALESCE(array_agg(format_type(t.oid, NULL) ORDER BY t.ord), '{}') AS arg_types
 			     FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS t(oid, ord)
-			     LEFT JOIN unnest(COALESCE(p.proargmodes, '{}'::"char"[])) WITH ORDINALITY AS m(mode, mord)
-			       ON m.mord = t.ord
-			     WHERE m.mode IS NULL OR (m.mode <> 'o' AND m.mode <> 't')
 			 ) a ON true
 			 WHERE 1=1 ${kindClause} ${schemaClause}`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],

@@ -151,7 +151,11 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	// identifier cannot, and the caller matches it case-preserved. Both variants share ONE
 	// named `ph` group (duplicate names in separate alternatives throw on older engines), and
 	// the two cannot overlap (one starts with a letter/underscore, the other with a quote).
-	const name = quoted ? '[A-Za-z_]\\w*|"(?:[^"]|"")*"' : '[A-Za-z_]\\w*'
+	// The name must stay ASCII regardless of the `u` flag: under `u` a bare \w* tail
+	// would accept Unicode letters while the [A-Za-z_] head stays ASCII, so :naïve would
+	// match naïve in a pg/fb scan but only na elsewhere. An explicit ASCII class keeps the
+	// whole name ASCII everywhere.
+	const name = quoted ? '[A-Za-z_][A-Za-z0-9_]*|"(?:[^"]|"")*"' : '[A-Za-z_][A-Za-z0-9_]*'
 	const scan = new RegExp(`${atom.source}|(?<!:):(?<ph>${name})`, atom.flags.includes('u') ? 'gu' : 'g')
 	if (cacheable) scanCache.set(key, scan)
 	return scan

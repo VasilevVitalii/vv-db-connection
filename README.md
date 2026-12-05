@@ -6,9 +6,9 @@ A single connection layer over **MSSQL**, **Oracle**, **PostgreSQL** and **Fireb
 npm i vv-db-connection
 ```
 
-The package is **ESM-only** (`"type": "module"`, no CommonJS `require`) and requires **Node.js ≥ 18.19**. (The test runner also relies on the `node --import` flag, which appeared earlier — in Node 18.18.)
+The package is **ESM-only** (`"type": "module"`, no CommonJS `require`) and requires **Node.js ≥ 18.19**.
 
-The database drivers are **optional peer dependencies** — install only the one (or ones) you connect to. Importing the package never needs a driver; the first connection against a missing driver fails with a `connect` error. Drivers for databases you do not use are not required:
+The database drivers are **optional peer dependencies** — install only the one (or ones) you connect to. Importing an already-installed package does not load a driver; the first connection against a missing driver fails with a `connect` error. Install only the drivers you actually use:
 
 ```bash
 npm i vv-db-connection mssql@^12.5.0        # MSSQL
@@ -224,7 +224,7 @@ The shapes (`TableRef`, `TableDescription`, `ColumnInfo`, `ForeignKey`, `IndexIn
 
 ### `IDbAdapter` (low-level adapter contract)
 
-`IDbAdapter` is exported for the rare caller that needs the adapter behind `DbConnection` — typically to mock it in tests. `DbConnection` is the intended surface: it picks the adapter from `connection.kind`, loads the driver lazily, and enforces the stream contract (exactly one `finish` per call, and it contains a synchronous throw from any consumer event handler except the terminal `finish` handler, whose throw is swallowed because the finish is already delivered (handlers must be synchronous — returned promises are not awaited)). The adapter itself contains only the `finish` handler's throw — a throw from a `row`/`schema`/`rowsAffected`/`outParams` handler on a directly-built adapter escapes into the driver's event emitter as an uncaught exception. An adapter implements `versionQuery`, `pingQuery`, `execStream`, `execTxDynamic` and `close` (plus the optional `versionFallbackQuery`); building one directly means you re-validate its config yourself — each adapter does that in its own constructor (connect timeout, Oracle pool sizing), exactly as `DbConnection` does. The stream contract applies only to calls that pass validation — calls with invalid timeouts or other parameters may reject before the stream begins, so the guarantee only covers calls that proceed to the adapter's streaming phase.
+`IDbAdapter` is exported for the rare caller that needs the adapter behind `DbConnection` — typically to mock it in tests. `DbConnection` is the intended surface: it picks the adapter from `connection.kind`, loads the driver lazily, and enforces the stream contract (exactly one `finish` per call, and it contains a synchronous throw from any consumer event handler except the terminal `finish` handler, whose throw is swallowed because the finish is already delivered (handlers must be synchronous — returned promises are not awaited)). The adapter itself catches only the `finish` handler's throw — a throw from a `row`/`schema`/`rowsAffected`/`outParams` handler on a directly-built adapter is not caught and escapes into the driver's event emitter as an uncaught exception. An adapter implements `versionQuery`, `pingQuery`, `execStream`, `execTxDynamic` and `close` (plus the optional `versionFallbackQuery`); building one directly means you re-validate its config yourself — each adapter does that in its own constructor, exactly as `DbConnection` does. The stream contract applies only to calls that pass validation — calls with invalid timeouts or other parameters may reject before the stream begins, so the guarantee only covers calls that proceed to the adapter's streaming phase.
 
 ## Query parameters
 

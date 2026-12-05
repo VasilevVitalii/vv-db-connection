@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/db/index'
 import type { TConnectionParam, TConnOra, TConnPg } from '../src/db/connection'
-import type { IDbAdapter, TDbError, TDbParam, TDbRes, TDbStreamEvent } from '../src/db/types'
+import type { IDbAdapter, TDbError, TDbParam, TDbRes, TDbStreamEvent, TExecOptions } from '../src/db/types'
 import type { TResult } from '../src/tresult'
 
 const unknown = { kind: 'unknown' } as unknown as TConnectionParam
@@ -27,6 +27,33 @@ const enableTimers = (t: TestContext, apis: string[]): void => {
 	;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis })
 }
 
+// Wait until predicate() is true, yielding the event loop with real setImmediate turns and
+// bounded by wall-clock Date.now. setImmediate is never mocked (enableTimers mocks only the
+// listed timers), so this works both under mock timers and in plain tests; the wall-clock
+// bound makes a regression that never arms a timer fail fast instead of hanging the suite.
+const waitFor = async (predicate: () => boolean, what: string, limitMs = 2_000): Promise<void> => {
+	const start = Date.now()
+	while (!predicate()) {
+		if (Date.now() - start > limitMs) throw new Error(`timed out waiting for ${what}`)
+		await new Promise((resolve) => setImmediate(resolve))
+	}
+}
+
+// Await a promise but settle by a wall-clock deadline (a real setTimeout watchdog, cleared
+// once p settles) so a cleanup await in a finally can never hang the suite. Only for tests
+// where setTimeout is NOT mocked (the barrier tests mock only performance.now).
+const settleWithin = async <T>(p: Promise<T>, what: string, limitMs = 2_000): Promise<T> => {
+	let watchdog: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([
+			p,
+			new Promise<never>((_, reject) => { watchdog = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), limitMs) }),
+		])
+	} finally {
+		if (watchdog !== undefined) clearTimeout(watchdog)
+	}
+}
+
 
 // review3 §2.2: a missing/unloadable driver (or an unknown kind) must surface through the
 // normal result contract - a finish event for execStream, { ok: false } for the rest -
@@ -46,8 +73,14 @@ test('version/ping/execTxDynamic return { ok: false } when the driver kind is un
 	const v = await db.version()
 	assert.equal(v.ok, false)
 	assert.equal((v.error as TDbError).kind, 'connect')
-	assert.equal((await db.ping()).ok, false)
-	assert.equal((await db.execTxDynamic(async () => {})).ok, false)
+	// The same unknown driver must classify as 'connect' for ping and execTxDynamic too -
+	// a regression that mislabels it 'query' or 'tx' would slip past an ok:false-only check.
+	const p = await db.ping()
+	assert.equal(p.ok, false)
+	assert.equal((p.error as TDbError).kind, 'connect')
+	const tx = await db.execTxDynamic(async () => {})
+	assert.equal(tx.ok, false)
+	assert.equal((tx.error as TDbError).kind, 'connect')
 })
 
 // review7 §2.7: an already-aborted signal fails execTxDynamic as 'aborted' without
@@ -201,16 +234,30 @@ test('version reports aborted when the signal aborts during the fallback', async
 	const db = new DbConnection({ kind: 'ora', host: '127.0.0.1', service: 'x', user: 'u', password: 'p' } as TConnOra)
 	const controller = new AbortController()
 	let calls = 0
-	const exec = t.mock.method(db, 'exec', async () => {
+	let fallbackSignal: AbortSignal | undefined
+	let fallbackListens!: () => void
+	const fallbackReady = new Promise<void>((resolve) => { fallbackListens = resolve })
+	const aborted = (): TResult<TDbRes[], TDbError> => ({ ok: false, error: { message: 'cancelled during fallback', kind: 'aborted' } })
+	const exec = t.mock.method(db, 'exec', async (_q: string, _p: TDbParam[], options?: TExecOptions) => {
 		calls += 1
 		if (calls === 1) {
 			return { ok: false, error: { message: 'insufficient privileges', kind: 'query' } } as TResult<TDbRes[], TDbError>
 		}
-		// The fallback is in flight when the caller cancels: exec() answers 'aborted'.
-		controller.abort(new Error('cancelled during fallback'))
-		return { ok: false, error: { message: 'cancelled during fallback', kind: 'aborted' } } as TResult<TDbRes[], TDbError>
+		// The fallback must receive the caller's own signal: capture it and answer 'aborted'
+		// only in response to THAT signal firing. A version() that forgot to forward the
+		// signal leaves fallbackSignal undefined and fails the assertion below, instead of
+		// passing because the mock aborted the controller itself.
+		fallbackSignal = options?.signal
+		return await new Promise<TResult<TDbRes[], TDbError>>((resolve) => {
+			options?.signal?.addEventListener('abort', () => resolve(aborted()), { once: true })
+			fallbackListens()
+		})
 	})
-	const v = await db.version({ signal: controller.signal })
+	const vP = db.version({ signal: controller.signal })
+	await fallbackReady // the fallback is in flight and listening on the forwarded signal
+	assert.equal(fallbackSignal, controller.signal, 'the fallback exec() must receive the caller signal')
+	controller.abort(new Error('cancelled during fallback'))
+	const v = await vP
 	assert.equal(v.ok, false)
 	assert.equal((v.error as TDbError).kind, 'aborted')
 	assert.equal((v.error as TDbError).message, 'cancelled during fallback')
@@ -278,10 +325,21 @@ test('close() does not reject when a concurrent adapter load fails', async () =>
 	// While the barrier is still closed close() must remain pending - a broken close() that
 	// returned immediately (ignoring the unfinished load) would settle here.
 	let closeSettled = false
-	closeP.then(() => { closeSettled = true })
-	await flushMicrotasks()
-	assert.equal(closeSettled, false, 'close() must wait for the in-flight load, not return immediately')
-	rejectLoad(new Error('driver load failed'))
+	// Mark settling in BOTH branches: a close() that rejects early must fail the "still
+	// waiting" check below, not be hidden by a success-only handler (which would also leak
+	// an unhandled rejection from the .then() child promise).
+	closeP.then(
+		() => { closeSettled = true },
+		() => { closeSettled = true },
+	)
+	try {
+		await flushMicrotasks()
+		assert.equal(closeSettled, false, 'close() must wait for the in-flight load, not return immediately')
+	} finally {
+		// Release the load barrier even if the intermediate check failed, so the pending
+		// exec/close promises below can settle instead of staying unresolved.
+		rejectLoad(new Error('driver load failed'))
+	}
 	await closeP // settles once the failed load is swallowed
 	const r = await execP // settles on its own ({ ok: false, connect })
 	assert.equal(r.ok, false)
@@ -575,11 +633,17 @@ test('no liveness ping while another query is in flight', async (t) => {
 	const p1 = db.exec('SELECT 1', []) // stays in flight
 	await sent // SELECT 1 is actually out on the connection (_active > 0)
 	now = 31_000 // idle past the threshold, but a query is in flight
-	const r2 = await db.exec('SELECT 2', [])
-	assert.equal(r2.ok, true)
-	assert.deepEqual(calls, ['SELECT 1', 'SELECT 2'], 'no ping while a query is in flight')
-	release1()
-	await p1
+	try {
+		const r2 = await db.exec('SELECT 2', [])
+		assert.equal(r2.ok, true)
+		assert.deepEqual(calls, ['SELECT 1', 'SELECT 2'], 'no ping while a query is in flight')
+	} finally {
+		// Open the barrier even if a check failed, then let the released query settle so its
+		// deadline timer is cleared before the mocks are restored. A cleanup error must not
+		// mask the real assertion failure above.
+		release1()
+		await settleWithin(p1, 'SELECT 1 to settle after release').catch(() => {})
+	}
 })
 
 // A suspicion does not override the in-flight guard: while another query runs, no ping is
@@ -614,19 +678,23 @@ test('no ping under suspicion while another query is in flight', async (t) => {
 	const pA = db.exec('SELECT A', [])
 	await sent // A is actually out on the connection (_active > 0)
 	// B runs while A is in flight and fails -> the connection becomes suspect.
-	const rB = await db.exec('SELECT B', [])
-	assert.equal(rB.ok, false)
-	// C faces suspicion while A is still in flight: no ping, C runs at once. C ends with a
-	// plain query error (neither proof of life nor a fresh timeout), so it must not clear
-	// the suspicion B raised.
-	const rC = await db.exec('SELECT C', [])
-	assert.equal(rC.ok, false)
-	assert.deepEqual(calls, ['SELECT A', 'SELECT B', 'SELECT C'], 'no ping under suspicion while a query is in flight')
-	// A finally finishes cleanly (it started before the suspicion, so its success does not
-	// clear it) and the connection is free: the kept suspicion now forces a ping. The clock
-	// never advanced past the idle threshold, so only the kept suspicion can cause it.
-	releaseA()
-	await pA
+	try {
+		const rB = await db.exec('SELECT B', [])
+		assert.equal(rB.ok, false)
+		// C faces suspicion while A is still in flight: no ping, C runs at once. C ends with a
+		// plain query error (neither proof of life nor a fresh timeout), so it must not clear
+		// the suspicion B raised.
+		const rC = await db.exec('SELECT C', [])
+		assert.equal(rC.ok, false)
+		assert.deepEqual(calls, ['SELECT A', 'SELECT B', 'SELECT C'], 'no ping under suspicion while a query is in flight')
+	} finally {
+		// A finally finishes cleanly (it started before the suspicion, so its success does not
+		// clear it) and the connection is free: the kept suspicion now forces a ping. Open the
+		// barrier even if a check failed, then let A settle before the next query. A cleanup
+		// error must not mask the real assertion failure above.
+		releaseA()
+		await settleWithin(pA, 'SELECT A to settle after release').catch(() => {})
+	}
 	await db.exec('SELECT D', [])
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the kept suspicion pings once the connection is free')
 })
@@ -656,7 +724,7 @@ test('a never-answering liveness ping is cut off at its deadline', async (t) => 
 
 	now = 31_000 // idle: the ping fires and never answers
 	const p = db.exec('SELECT 2', [])
-	await flushMicrotasks() // let the adapter load and arm the ping deadline
+	await waitFor(() => calls.includes('SELECT 1 AS p'), 'the ping deadline timer to be armed')
 	// The ping is in flight and the real query must wait for the deadline, not run first.
 	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the ping must be in flight before the real query runs')
 	// Right before the deadline the query must still be held back...
@@ -700,8 +768,15 @@ test('a ping answered with a query error leaves the connection suspect', async (
 	now = 31_000
 	const p = db.exec('SELECT 2', [])
 	await sentP // the ping (query error) ran, and the real query is now out on the connection
-	assert.equal((db as unknown as { _suspect: boolean })._suspect, true, 'a query-error ping answer leaves the connection suspect')
-	release()
+	try {
+		assert.equal((db as unknown as { _suspect: boolean })._suspect, true, 'a query-error ping answer leaves the connection suspect')
+	} finally {
+		// Open the barrier even if the check failed, then let the released query settle so its
+		// deadline timer is cleared before the mocks are restored. A cleanup error must not
+		// mask the real assertion failure above.
+		release()
+		await settleWithin(p, 'SELECT 2 to settle after release').catch(() => {})
+	}
 	const r = await p
 	assert.equal(r.ok, true)
 	assert.equal((db as unknown as { _suspect: boolean })._suspect, false, 'the successful query clears the suspicion')
@@ -761,9 +836,15 @@ test('a second caller joins the in-flight ping instead of starting its own', asy
 	// second probe: while the barrier is still closed exactly one probe is in flight and
 	// no user query has reached the adapter.
 	await new Promise((resolve) => setImmediate(resolve))
-	assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'exactly one ping in flight')
-	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the second caller must wait on the shared ping, not run its query')
-	releasePing() // the ping answers
+	try {
+		assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'exactly one ping in flight')
+		assert.deepEqual(calls, ['SELECT 1 AS p'], 'the second caller must wait on the shared ping, not run its query')
+	} finally {
+		// Open the ping barrier even if a check failed, then let both callers settle before the
+		// mocks are restored. A cleanup error must not mask the real assertion failure above.
+		releasePing() // the ping answers
+		await settleWithin(Promise.all([p1, p2]), 'the shared-ping callers to settle').catch(() => {})
+	}
 	const [r1, r2] = await Promise.all([p1, p2])
 	assert.equal(r1.ok, true)
 	assert.equal(r2.ok, true)
@@ -804,14 +885,20 @@ test('a cancel while waiting on the ping ends the call as aborted (no query)', a
 	// must not send its SQL late once the barrier opens.
 	const pB = db.exec('SELECT 3', [])
 	ac.abort()
-	const rA = await pA
-	assert.equal(rA.ok, false)
-	assert.equal(rA.error?.kind, 'aborted')
-	// While the barrier is still closed: the probe runs on its OWN controller, so the first
-	// caller's abort must not have cancelled it, and the second caller's SQL is not out yet.
-	assert.equal(probeSignal?.aborted, false, 'the first caller abort must not cancel the shared probe')
-	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the real query must not run after a cancel during the ping')
-	releasePing() // let the orphaned ping finish and its shared promise settle
+	try {
+		const rA = await pA
+		assert.equal(rA.ok, false)
+		assert.equal(rA.error?.kind, 'aborted')
+		// While the barrier is still closed: the probe runs on its OWN controller, so the first
+		// caller's abort must not have cancelled it, and the second caller's SQL is not out yet.
+		assert.equal(probeSignal?.aborted, false, 'the first caller abort must not cancel the shared probe')
+		assert.deepEqual(calls, ['SELECT 1 AS p'], 'the real query must not run after a cancel during the ping')
+	} finally {
+		// Open the ping barrier even if a check failed, then let the surviving caller settle
+		// before the mocks are restored. A cleanup error must not mask the real assertion.
+		releasePing() // let the orphaned ping finish and its shared promise settle
+		await settleWithin(pB, 'the surviving caller to settle').catch(() => {})
+	}
 	const rB = await pB
 	assert.equal(rB.ok, true, 'the second caller survives the first caller abort and still runs')
 	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 3'], 'only the surviving caller SQL runs after the ping, never the aborted one')
@@ -842,7 +929,7 @@ test('a timed-out ping does not spawn a second probe over the unfinished one', a
 
 	now = 31_000
 	const r1 = db.exec('SELECT 2', []) // idle -> ping; the ping hangs, so its deadline releases the waiter
-	await flushMicrotasks() // let the adapter load and arm the ping deadline
+	await waitFor(() => calls.includes('SELECT 1 AS p'), 'the ping deadline timer to be armed')
 	t.mock.timers.tick(30) // ping deadline (livenessTimeoutMs) fires, releasing the waiter
 	assert.equal((await r1).ok, true)
 	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'the idle clock fired exactly one ping')
@@ -882,9 +969,15 @@ test('a success started before the suspicion does not clear it', async (t) => {
 
 	const pX = db.exec('SELECT X', []) // starts first, hangs
 	await sent // X is out on the connection (before the suspicion)
-	const rY = await db.exec('SELECT Y', []) // fails while X is in flight -> suspect
-	assert.equal(rY.ok, false)
-	releaseX() // X succeeds AFTER the suspicion was raised
+	try {
+		const rY = await db.exec('SELECT Y', []) // fails while X is in flight -> suspect
+		assert.equal(rY.ok, false)
+	} finally {
+		// Open the barrier even if the check failed, then let X succeed AFTER the suspicion was
+		// raised and settle before the next query. A cleanup error must not mask the assertion.
+		releaseX()
+		await settleWithin(pX, 'SELECT X to settle after release').catch(() => {})
+	}
 	const rX = await pX
 	assert.equal(rX.ok, true)
 
@@ -920,7 +1013,7 @@ test('a timed-out query holds its slot until the adapter call settles', async (t
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	const pX = db.exec('SELECT X', [], { firstDataTimeoutMs: 5_000 })
-	await flushMicrotasks() // let the adapter load and arm the first-data deadline
+	await waitFor(() => calls.includes('SELECT X'), 'the first-data deadline timer to be armed')
 	t.mock.timers.tick(5_000) // first-data deadline: the outcome is published while the adapter hangs
 	const r1 = await pX
 	assert.equal(r1.ok, false)
@@ -1087,11 +1180,11 @@ test('an orphaned query releases its slot after the grace so liveness is not dis
 		close: async () => {},
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	;(db as unknown as { _adapter: () => Promise<IDbAdapter>; _orphanGraceMs: number })._orphanGraceMs = 50
+	;(db as unknown as {	_adapter: () => Promise<IDbAdapter>; _orphanGraceMs: number })._orphanGraceMs = 50
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	const r1P = db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
-	await flushMicrotasks() // let the adapter load and arm the first-data deadline
+	await waitFor(() => calls.includes('SELECT X'), 'the first-data deadline timer to be armed')
 	t.mock.timers.tick(50) // first-data deadline: the outcome is published while the adapter hangs
 	const r1 = await r1P
 	assert.equal(r1.ok, false)
@@ -1155,7 +1248,7 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	// P1: the first idle query pings, the ping hangs and times out, then its grace starts.
 	now = 31_000
 	const p1 = db.exec('SELECT 1', [])
-	await flushMicrotasks() // let the adapter load and arm the ping deadline
+	await waitFor(() => pingCount === 1, 'the P1 ping deadline timer to be armed')
 	t.mock.timers.tick(20) // P1 ping deadline fires, releasing the waiter
 	assert.equal((await p1).ok, true)
 	assert.equal(dbAny._probesInFlight, 1, 'P1 is in flight until its grace passes')
@@ -1166,7 +1259,7 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	// (its grace has not passed yet).
 	now = 70_000
 	const p2 = db.exec('SELECT 2', [])
-	await flushMicrotasks() // let the adapter load and arm the ping deadline
+	await waitFor(() => pingCount === 2, 'the P2 ping deadline timer to be armed')
 	t.mock.timers.tick(20) // P2 ping deadline fires, releasing the waiter
 	assert.equal((await p2).ok, true)
 	assert.equal(dbAny._probesInFlight, 1, 'P2 is in flight')
@@ -1252,11 +1345,23 @@ test('an adapter that rejects without a finish yields exactly one error finish',
 })
 
 test('a finish followed by a reject keeps the first (successful) outcome', async (t) => {
-	const db = quietDb(t, async (_q, _p, cb) => { cb({ kind: 'finish' }); throw new Error('boom after finish') })
+	let releaseReject!: () => void
+	const gate = new Promise<void>((resolve) => { releaseReject = resolve })
+	const db = quietDb(t, async (_q, _p, cb) => {
+		cb({ kind: 'finish' })
+		await gate // hold the adapter so its reject lands only after the finish is checked
+		throw new Error('boom after finish')
+	})
 	const events: TDbStreamEvent[] = []
 	await db.execStream('SELECT 1', [], (e) => events.push(e))
 	assert.equal(countFinishes(events), 1)
-	assert.equal((events[0] as { error?: TDbError }).error, undefined, 'the late reject must not re-answer the finish')
+	assert.equal((events[0] as { error?: TDbError }).error, undefined, 'the first finish is the successful outcome')
+	// Now let the adapter reject. The rejection must be handled (its slot released) without
+	// re-answering the already-published finish. Wait for the slot to go back - the
+	// observable effect of the run.then rejection handler - then assert no second finish.
+	releaseReject()
+	await waitFor(() => (db as unknown as { _active: number })._active === 0, 'the adapter rejection to be handled')
+	assert.equal(countFinishes(events), 1, 'the late reject must not emit a second finish')
 })
 
 test('a synchronous throw from the adapter yields exactly one error finish', async (t) => {
@@ -1356,11 +1461,11 @@ test('a throwing _markUsed does not break the orphan grace (H1 regression)', { t
 	})
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	;(db as unknown as { _orphanGraceMs: number })._orphanGraceMs = 50
-	;(db as unknown as { _markUsed: () => void })._markUsed = () => { throw new Error('cleanup boom') }
+	;(db as unknown as {	_markUsed: () => void })._markUsed = () => { throw new Error('cleanup boom') }
 	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => adapter()
 
 	const r1P = db.exec('SELECT X', [], { firstDataTimeoutMs: 50 })
-	await flushMicrotasks() // let the adapter load and arm the first-data deadline
+	await waitFor(() => calls.includes('SELECT X'), 'the first-data deadline timer to be armed')
 	t.mock.timers.tick(50) // first-data deadline: the outcome is published while the adapter hangs
 	const r1 = await r1P
 	assert.equal(r1.ok, false)

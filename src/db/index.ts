@@ -393,6 +393,15 @@ export class DbConnection {
 				} else if (event.kind === 'row') {
 					if (currentHasSchema) current?.rows.push(event.row)
 				} else if (event.kind === 'rowsAffected') {
+					// One result per affected statement: a rowsAffected event landing on a
+					// result that already carries a count (two DML statements with no schema in
+					// between) opens a fresh result instead of overwriting the first statement's
+					// count.
+					if (current?.rowsAffected !== undefined) {
+						current = { schema: [], rows: [] }
+						currentHasSchema = false
+						results.push(current)
+					}
 					ensureCurrent().rowsAffected = event.count
 				} else if (event.kind === 'outParams') {
 					ensureCurrent().outParams = event.params
@@ -477,10 +486,10 @@ export class DbConnection {
 		// every other publication path: exactly one finish, whatever throws on any path.
 		let settled = false
 		let endError: TDbError | undefined
-	// The finish handler receives the SAME error object _markUsed inspects below: a consumer
-	// mutating error.kind/error.code would otherwise change how the connection's health is
-	// judged after the call. Snapshot the two fields _markUsed keys on at each assignment.
-	let endMark: { kind?: TDbErrorKind; code?: string } | undefined
+		// The finish handler receives the SAME error object _markUsed inspects below: a consumer
+		// mutating error.kind/error.code would otherwise change how the connection's health is
+		// judged after the call. Snapshot the two fields _markUsed keys on at each assignment.
+		let endMark: { kind?: TDbErrorKind; code?: string } | undefined
 		let orphanTimer: ReturnType<typeof setTimeout> | undefined
 		// Idempotent and throw-free by construction: it only guards on two booleans and
 		// decrements a counter, so the surrounding finally can rely on it never breaking
@@ -641,6 +650,15 @@ export class DbConnection {
 						settled = true
 						clearTimeout(timer)
 						endError = event.error
+						// A finish error landing after onCommitting (the COMMIT may already have
+						// been applied) must not surface as a plain query/timeout/abort a retry
+						// loop would re-run: remap it to the ambiguous commit outcome, symmetric
+						// with the promise-rejection path. The adapter's own classified commit
+						// outcomes stay as-is: kind 'tx' (a confirmed rollback or
+						// COMMIT_ABORTED/COMMIT_TIMEOUT) and any COMMIT_* code.
+						if (committing && endError && endError.kind !== 'tx' && !endError.code?.startsWith('COMMIT_')) {
+							endError = commitFailedError(endError)
+						}
 						endMark = endError && { kind: endError.kind, code: endError.code }
 						// The finish is the terminal event and ends the caller's wait on its own:
 						// the adapter must not strand the caller by resolving late (or never) in
@@ -773,18 +791,19 @@ export class DbConnection {
 		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
 		assertTimeoutMs('version: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('version: idleTimeoutMs', idleTimeout)
-		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
+		const signal = options?.signal
+		const opts: TExecOptions = { signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
-		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 		let adapter: IDbAdapterInternal
 		try {
 			// The shared load must not be cancelled for everyone, but a cancellation while it
 			// is still running must end THIS call as aborted now, not wait out the load and
 			// then report its outcome (or a 'connect' failure) instead.
-			adapter = await awaitWithSignal(this._adapter(), options?.signal)
+			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
 		}
 		const res = await this.exec(adapter.versionQuery(), [], opts)
 		if (res.ok) {
@@ -809,7 +828,7 @@ export class DbConnection {
 			// An abort that fired between the primary query and the fallback must not run
 			// the fallback: it would come back 'aborted' and get folded into the primary
 			// 'query' error as a confusing "fallback also failed" message. Report it directly.
-			if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
+			if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 			const fb = await this.exec(adapter.versionFallbackQuery(), [], opts)
 			if (fb.ok) {
 				const firstRow = fb.result[0]?.rows[0]
@@ -941,17 +960,18 @@ export class DbConnection {
 		const idleTimeout = options?.idleTimeoutMs ?? NEXT_ROW_TIMEOUT_MS
 		assertTimeoutMs('ping: firstDataTimeoutMs', firstTimeout)
 		assertTimeoutMs('ping: idleTimeoutMs', idleTimeout)
-		const opts: TExecOptions = { signal: options?.signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
+		const signal = options?.signal
+		const opts: TExecOptions = { signal, firstDataTimeoutMs: firstTimeout, idleTimeoutMs: idleTimeout }
 		// An already-aborted signal must not load the driver: fail as aborted (symmetric
 		// with exec/execStream/execTxDynamic) instead of a missing driver surfacing as 'connect'.
-		if (options?.signal?.aborted) return { ok: false, error: abortError(options.signal.reason) }
+		if (signal?.aborted) return { ok: false, error: abortError(signal.reason) }
 		let adapter: IDbAdapterInternal
 		try {
 			// A cancellation during the shared load must end THIS call as aborted, exactly as
 			// execStream's load does - without cancelling the load itself.
-			adapter = await awaitWithSignal(this._adapter(), options?.signal)
+			adapter = await awaitWithSignal(this._adapter(), signal)
 		} catch (err) {
-			return { ok: false, error: options?.signal?.aborted ? abortError(options.signal.reason) : toDbError(err, 'connect') }
+			return { ok: false, error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'connect') }
 		}
 		const res = await this.exec(adapter.pingQuery(), [], opts)
 		if (!res.ok) return { ok: false, error: res.error }

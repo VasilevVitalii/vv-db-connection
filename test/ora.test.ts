@@ -211,11 +211,19 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	controller.abort()
 	await new Promise((resolve) => setImmediate(resolve)) // onAbort ran, finally awaits break()
 	assert.equal(closeAttempts, 0, 'close() must not even be attempted before break() lands')
+	// break() landed, but the interrupted execute() is still in flight: close() must still
+	// wait for the statement to settle, or it would race the running statement into NJS-032.
+	// The finally awaits dmlDone (the execute() settle) before close(), so after break()
+	// resolves the release must be parked on that wait, not closing the connection. The old
+	// test resolved break() and rejected execute() in one synchronous block, so a close()
+	// that fired right after break() (while execute() was still running) would have passed.
 	breakResolve()
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(closeAttempts, 0, 'close() must not be attempted while the interrupted execute() is still in flight')
 	executeReject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
 	await run
 
-	assert.equal(closeAttempts, 1, 'close() must be attempted exactly once, after break() lands')
+	assert.equal(closeAttempts, 1, 'close() must be attempted exactly once, after break() lands and execute() settles')
 	assert.equal(closed, 1, 'the connection must be returned to the pool')
 	assert.equal(dropped, 0, 'the single close() must not drop the connection')
 })
@@ -459,14 +467,37 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 	t.after(async () => { await db.close() })
 
 	for (let round = 0; round < 4; round++) {
-		const r = await db.execTxDynamic(async (exec) => {
-			// SLEEP(10) keeps the statement running on the server well past the deadline,
-			// so teardown has to break() a live statement and then close() the connection.
-			await exec('BEGIN DBMS_LOCK.SLEEP(10); END;', [])
-		}, { timeoutMs: 500 })
-		assert.equal(r.ok, false, `round ${round}: the deadline should have fired`)
+		// A fixed 500ms deadline cannot prove the abort landed while the statement was
+		// actually running: it could fire before the callback ran or while getConnection()
+		// queued behind a leaked slot, aborting nothing and skipping the mid-statement
+		// break() this test exists to exercise. Observe the statement reach the driver
+		// first — exec() is invoked and its promise stays pending while DBMS_LOCK.SLEEP
+		// runs on the server — and only then abort. The start wait is bounded by an
+		// independent timer so a slot that never frees fails fast instead of hanging.
+		let execStarted!: () => void
+		const execStartedP = new Promise<void>((resolve) => { execStarted = resolve })
+		const controller = new AbortController()
+		const p = db.execTxDynamic(async (exec) => {
+			const execP = exec('BEGIN DBMS_LOCK.SLEEP(10); END;', [])
+			execStarted() // the statement is on its way to the server
+			await execP
+		}, { signal: controller.signal })
+		let started = false
+		try {
+			let timer!: ReturnType<typeof setTimeout>
+			const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 8000) })
+			started = await Promise.race([execStartedP.then(() => true as const), deadline])
+			clearTimeout(timer)
+			assert.equal(started, true, `round ${round}: the statement must reach the driver before the abort`)
+		} finally {
+			// Abort on every path: if the statement never reached the driver, the abort still
+			// tears down the (possibly queued) call instead of leaving a 10s sleep to run.
+			controller.abort()
+		}
+		const r = await p
+		assert.equal(r.ok, false, `round ${round}: the abort should have fired`)
 		if (r.ok) return
-		assert.equal(r.error.kind, 'timeout', `round ${round}: ${r.error.kind} (${r.error.message})`)
+		assert.equal(r.error.kind, 'aborted', `round ${round}: ${r.error.kind} (${r.error.message})`)
 	}
 
 	// Prove BOTH slots are back in the pool: hold slot #1 behind a controlled barrier (an
@@ -490,6 +521,7 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 	})
 
 	let holdRes: Awaited<typeof hold> | undefined
+	let bodyError: unknown
 	try {
 		// Wait (bounded) for the hold to actually claim its slot, racing the hold's own
 		// completion: if the hold fails before its callback runs (a connect error),
@@ -503,16 +535,34 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 		const r2 = await db.exec('SELECT 1 AS p FROM dual', [])
 		assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
 		if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
-	} finally {
+	} catch (err) {
+		bodyError = err
+	}
+	let cleanupError: unknown
+	try {
 		releaseHold() // always release slot #1, even if the second query failed
 		// Always await the hold (bounded) so its slot returns to the pool; a stuck hold
-		// reports instead of hanging the test after the gate opened.
+		// reports instead of hanging the test after the gate opened. The fallback timer is
+		// cleared in a nested finally so a rejecting hold or a cleanup timeout cannot leave
+		// it armed for 5s, and a cleanup failure is captured rather than masking the body's
+		// own failure below.
 		let holdTimer!: ReturnType<typeof setTimeout>
-		holdRes = await Promise.race([
-			hold,
-			new Promise<never>((_, reject) => { holdTimer = setTimeout(() => reject(new Error('hold did not settle after its gate opened')), 5000) }),
-		])
-		clearTimeout(holdTimer)
+		try {
+			holdRes = await Promise.race([
+				hold,
+				new Promise<never>((_, reject) => { holdTimer = setTimeout(() => reject(new Error('hold did not settle after its gate opened')), 5000) }),
+			])
+		} finally {
+			clearTimeout(holdTimer)
+		}
+	} catch (err) {
+		cleanupError = err
+	}
+	if (bodyError !== undefined || cleanupError !== undefined) {
+		if (bodyError !== undefined && cleanupError !== undefined) {
+			throw new AggregateError([bodyError, cleanupError], 'the second query and the hold cleanup both failed')
+		}
+		throw bodyError ?? cleanupError
 	}
 	assert.equal(holdRes!.ok, true, holdRes!.ok ? '' : holdRes!.error.message)
 })
@@ -762,7 +812,10 @@ test('ora: param not found fails before acquiring a connection', async (t) => {
 // ResultSet keeps its cursor alive and the connection never returns to the pool).
 test('ora: implicit results are emitted as their own result sets and closed', async (t) => {
 	let executeOpts: { resultSet?: boolean } = {}
-	let closed = 0
+	// Per-cursor close counters, not a shared total: a shared `closed === 2` would pass two
+	// closes on the first cursor and none on the second. Each cursor must close exactly once.
+	let closedA = 0
+	let closedB = 0
 	const fakeConn = {
 		break: () => Promise.resolve(),
 		close: () => Promise.resolve(),
@@ -773,8 +826,8 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 			return {
 				rowsAffected: undefined,
 				implicitResults: [
-					{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 1 }] : []) })(), close: async () => { closed += 1 } },
-					{ metaData: [{ name: 'B', dbTypeName: 'VARCHAR2' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ B: 'x' }, { B: 'y' }] : []) })(), close: async () => { closed += 1 } },
+					{ metaData: [{ name: 'A', dbTypeName: 'NUMBER' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ A: 1 }] : []) })(), close: async () => { closedA += 1 } },
+					{ metaData: [{ name: 'B', dbTypeName: 'VARCHAR2' }], getRows: (() => { let n = 0; return async () => (n++ === 0 ? [{ B: 'x' }, { B: 'y' }] : []) })(), close: async () => { closedB += 1 } },
 				],
 			}
 		},
@@ -792,12 +845,19 @@ test('ora: implicit results are emitted as their own result sets and closed', as
 	assert.equal(schemas[0]!.schema[0]!.name, 'A')
 	assert.equal(schemas[1]!.schema[0]!.name, 'B')
 	assert.equal(rows.length, 3)
-	assert.deepEqual(rows[0]!.row, { A: 1 })
-	assert.deepEqual(rows[2]!.row, { B: 'y' })
-	assert.equal(events[events.length - 1]!.kind, 'finish')
+	// Assert the full interleaving, not just filtered counts: a stream that emitted both
+	// schemas up front (before the first set's rows) would still pass a schema-count + row-
+	// count check. Each set must emit its schema and then its rows, in order, before finish.
+	assert.deepEqual(
+		events.map((e) => e.kind),
+		['schema', 'row', 'schema', 'row', 'row', 'finish'],
+		'each set must emit schema then its own rows before the next set, ending in one finish',
+	)
+	assert.deepEqual(rows.map((e) => e.row), [{ A: 1 }, { B: 'x' }, { B: 'y' }])
 	assert.equal(events.filter((e) => e.kind === 'finish').length, 1, 'exactly one finish')
 	assert.equal((events.find((e) => e.kind === 'finish') as FinishEvent).error, undefined, 'the finish must carry no error')
-	assert.equal(closed, 2, 'every implicit ResultSet must be closed')
+	assert.equal(closedA, 1, 'the first implicit cursor must be closed exactly once')
+	assert.equal(closedB, 1, 'the second implicit cursor must be closed exactly once')
 })
 
 // review finding #26: execStream used to read each implicit ResultSet whole (getRows()
@@ -948,7 +1008,14 @@ test('ora: a failed result read leaves the block uncommitted (retry-safe)', asyn
 		// close() without drop models the normal return to the pool, which rolls back the
 		// uncommitted work; a plain read failure must not need a session drop.
 		close: (opts?: { drop?: boolean }) => {
-			if (opts?.drop) { dropped += 1 } else { closed += 1 }
+			if (opts?.drop) { dropped += 1; return Promise.resolve() }
+			// The failed cursor must be closed before the connection is released: a close()
+			// that races a still-open cursor returns a session with a dangling cursor to the
+			// pool. Reject a premature close() so the order is enforced, not just counted — a
+			// reversed order (release before the cursor's close() lands) would end up dropped,
+			// which the assertions below flag.
+			if (cursorClosed === 0) return Promise.reject(Object.assign(new Error('NJS-032: connection cannot be released'), { code: 'NJS-032' }))
+			closed += 1
 			return Promise.resolve()
 		},
 		queryStream: () => { throw new Error('not a row query') },
@@ -967,7 +1034,7 @@ test('ora: a failed result read leaves the block uncommitted (retry-safe)', asyn
 	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
 
 	assert.equal(committed, 0, 'a failed read must not commit - a retry is safe')
-	assert.equal(cursorClosed, 1, 'the failed cursor must be closed before the connection is released')
+	assert.equal(cursorClosed, 1, 'the failed cursor must be closed exactly once, before the connection is released (the close() mock enforces the order)')
 	assert.equal(closed, 1, 'the connection must be released exactly once, rolled back on return to the pool')
 	assert.equal(dropped, 0, 'a plain read failure must not drop the session')
 	const finish = events[events.length - 1] as FinishEvent
@@ -1065,11 +1132,21 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', { timeout: 500
 		clearTimeout(timer)
 		assert.equal(started, true, 'the adapter must reach COMMIT before the abort fires')
 		controller.abort()
-		await p
 	} finally {
-		releaseCommit() // always let the adapter's hung commit settle so its run promise resolves
-		await db.close() // and always close the facade, or the mocked pool leaks
+		// Open the COMMIT barrier unconditionally — the stream wait below must never be able
+		// to starve this, or a regression that leaves the call parked on the unopened COMMIT
+		// would deadlock the test before releaseCommit() could ever run.
+		releaseCommit()
+		await db.close() // always close the facade, or the mocked pool leaks
 	}
+	// Await the stream separately and bounded: once the barrier above opens, the aborted
+	// stream must settle on its own before the mocks are restored; a still-stuck stream is
+	// reported here instead of silently abandoned.
+	let finishTimer!: ReturnType<typeof setTimeout>
+	const finishDeadline = new Promise<false>((resolve) => { finishTimer = setTimeout(() => resolve(false), 2000) })
+	const settled = await Promise.race([p.then(() => true as const), finishDeadline])
+	clearTimeout(finishTimer)
+	assert.equal(settled, true, 'the aborted stream must settle once the COMMIT barrier opens')
 
 	const finish = events[events.length - 1] as FinishEvent
 	assert.equal(finish.kind, 'finish')
@@ -1095,8 +1172,15 @@ test('ora facade: a silence deadline during COMMIT reports COMMIT_TIMEOUT', { ti
 
 	const db = new DbConnection({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const events: TDbStreamEvent[] = []
+	const p = db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { idleTimeoutMs: 20 })
 	try {
-		await db.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), { idleTimeoutMs: 20 })
+		// Bound the stream wait on an independent timer: a regression that parks the call on
+		// the unopened COMMIT must not deadlock before the finally below opens the barrier.
+		let timer!: ReturnType<typeof setTimeout>
+		const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 2000) })
+		const settled = await Promise.race([p.then(() => true as const), deadline])
+		clearTimeout(timer)
+		assert.equal(settled, true, 'the stream must settle on the silence deadline, not hang on the unopened COMMIT')
 	} finally {
 		releaseCommit() // always settle the hung commit so the adapter's run promise resolves
 		await db.close() // and always close the facade, or the mocked pool leaks
@@ -1394,12 +1478,23 @@ test('ora: execStream clears its close-wait fallback timers after the stream clo
 	// is left to hold the event loop.
 	const armed: unknown[] = []
 	const cleared: unknown[] = []
+	// Save the real timers before the mocks replace them: the fallback timers below never
+	// fire their handlers (the mock only records the handle), so an unbounded await on
+	// execStream() would hang forever if a regression kept the stream from closing. Bound
+	// the wait on the REAL timer instead, cleared with the REAL clearTimeout so the mocked
+	// `cleared` log keeps seeing only the adapter's own fallback handles.
+	const realSetTimeout = globalThis.setTimeout
+	const realClearTimeout = globalThis.clearTimeout
 	t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { const handle = { fn }; armed.push(handle); return handle })
 	t.mock.method(globalThis, 'clearTimeout', (handle?: unknown) => { cleared.push(handle) })
 
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
-	await adapter.execStream('SELECT 1 FROM dual', [], () => {})
+	let deadlineHandle!: ReturnType<typeof setTimeout>
+	const deadline = new Promise<false>((resolve) => { deadlineHandle = realSetTimeout(() => resolve(false), 5000) })
+	const settled = await Promise.race([adapter.execStream('SELECT 1 FROM dual', [], () => {}).then(() => true as const), deadline])
+	realClearTimeout(deadlineHandle)
 
+	assert.equal(settled, true, 'the streaming run must settle (the fallback timers must be cleared, not fire)')
 	assert.ok(armed.length > 0, 'a fallback timer must be armed for each bounded close-wait')
 	assert.equal(cleared.length, armed.length, 'each armed fallback timer must be cleared exactly once')
 	for (const handle of armed) assert.ok(cleared.includes(handle), 'every armed timer must be cleared, not a substitute')
@@ -1659,7 +1754,7 @@ test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (S
 // must join the Set so close() waits for it to settle.
 test('ora: execTxDynamic close() waits for an aborted commit before releasing (no NJS-032 drop)', async (t) => {
 	let commitPending = false
-	let commitResolve!: () => void
+	let commitResolve: (() => void) | undefined
 	let breakResolve!: () => void
 	let closed = 0
 	let dropped = 0
@@ -1713,9 +1808,13 @@ test('ora: execTxDynamic close() waits for an aborted commit before releasing (n
 		assert.equal(dropped, 0)
 	} catch (err) {
 		checkError = err
+	} finally {
+		// Always settle the in-flight commit so release() may proceed to a clean close() —
+		// but the resolver is optional: if COMMIT never started (commitPending stayed false),
+		// commitResolve was never assigned and calling it would throw a TypeError over the
+		// original check failure above.
+		commitResolve?.()
 	}
-
-	commitResolve() // commit settles → release() may now close() clean
 	let timer!: ReturnType<typeof setTimeout>
 	const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('execTxDynamic never settled after the commit was released')), 5000) })
 	let r: Awaited<typeof p>

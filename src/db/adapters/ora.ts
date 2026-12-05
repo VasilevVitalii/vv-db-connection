@@ -241,11 +241,13 @@ export function oracleReferencingNames(header: string): { quoted: string[]; unqu
 }
 
 export function buildQuery(query: string, params: TDbParam[]): { sql: string; binds: Record<string, OraBindValue> } {
-	const used = new Set<string>()
 	// A quoted :"Name" is case-sensitive (Oracle keeps its exact case and treats :"Foo" and
 	// :"foo" as distinct variables); an unquoted :name folds to upper. Track the two kinds
-	// separately so quoted names are matched exactly while unquoted ones fold.
-	const usedQuoted = new Set<string>()      // exact, case-preserved names
+	// separately - quoted names by exact spelling, unquoted names by both their raw spelling
+	// (the bind key must match the SQL text) and their folded upper form - so :foo and :"foo"
+	// stay distinct and each is resolved by its own rule.
+	const usedQuoted = new Set<string>()        // exact, case-preserved names
+	const usedUnquoted = new Set<string>()      // raw, case-preserved names (bind keys)
 	const usedUnquotedUpper = new Set<string>() // upper-cased names
 	// SQL_ATOM_ORA additionally treats q'[...]' alternative quoting as one string, so a
 	// :name inside it is plain text. :new/:old are trigger correlation names, but only
@@ -286,26 +288,33 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		// quoted "Foo" is never hit by an unquoted :Foo, which Oracle reads as FOO.
 		const isCorrelation = isTrigger && correlationNames.has(quoted ? name : name.toUpperCase())
 		if (!isCorrelation) {
-			used.add(name)
 			if (quoted) usedQuoted.add(name)
-			else usedUnquotedUpper.add(name.toUpperCase())
+			else { usedUnquoted.add(name); usedUnquotedUpper.add(name.toUpperCase()) }
 		}
 		return `:${raw}`
 	}, undefined, SQL_ATOM_ORA, true)
-	for (const name of used) {
-		const exact = usedQuoted.has(name)
-		const found = params.some((p) => (exact ? p.name === name : p.name.toLowerCase() === name.toLowerCase()))
-		if (!found) throw new Error(`ora: param not found: ${name}`)
+	// Resolve each kind against params by that kind's own rule. The same spelling can appear
+	// both quoted and unquoted (:foo and :"foo" are distinct Oracle variables), so forcing the
+	// exact rule onto a name merely because it is also used quoted would wrongly reject a FOO
+	// that satisfies the unquoted :foo.
+	for (const name of usedQuoted) {
+		if (!params.some((p) => p.name === name)) throw new Error(`ora: param not found: ${name}`)
+	}
+	for (const name of usedUnquoted) {
+		if (!params.some((p) => p.name.toUpperCase() === name.toUpperCase())) throw new Error(`ora: param not found: ${name}`)
 	}
 	// Oracle folds unquoted bind names, so two params differing only by case (:v vs :V)
 	// would silently overwrite each other's bind - reject the conflict up front. Only
 	// unquoted names collide: a quoted :"Foo" is exact and never collides with :"foo" or
-	// any other spelling. Only params the SQL actually uses can collide: unused params are
-	// ignored (README:215).
+	// any other spelling. A param that exactly matches a quoted name is spoken for by that
+	// quoted placeholder, so it is not a duplicate of an unquoted param that merely folds the
+	// same way (:foo + :"foo" with FOO + foo bind FOO to :foo and foo to :"foo"). Only params
+	// the SQL actually uses can collide: unused params are ignored (README:215).
 	const seen = new Set<string>()
 	for (const p of params) {
 		const upper = p.name.toUpperCase()
 		if (!usedUnquotedUpper.has(upper)) continue
+		if (usedQuoted.has(p.name)) continue
 		if (seen.has(upper)) throw new Error(`ora: duplicate param (case-insensitive): ${p.name}`)
 		seen.add(upper)
 	}
@@ -317,10 +326,13 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	for (const p of params) {
 		// Bind the value under every spelling the query actually uses: unquoted :V and :v
 		// (the same folded name) both resolve the param case-insensitively, while a quoted
-		// :"Name" resolves only the exact spelling.
-		for (const usedName of used) {
-			const matches = usedQuoted.has(usedName) ? p.name === usedName : p.name.toLowerCase() === usedName.toLowerCase()
-			if (matches) binds[usedName] = oraBind(p)
+		// :"Name" resolves only the exact spelling. The two kinds are resolved independently
+		// so a param never binds the wrong placeholder kind.
+		for (const usedName of usedQuoted) {
+			if (p.name === usedName) binds[usedName] = oraBind(p)
+		}
+		for (const usedName of usedUnquoted) {
+			if (p.name.toUpperCase() === usedName.toUpperCase()) binds[usedName] = oraBind(p)
 		}
 	}
 	return { sql, binds }
@@ -534,12 +546,16 @@ export class OraAdapter implements IDbAdapterInternal {
 				// to skip this, so a slow UPDATE/PL-SQL block kept its connection past the
 				// abort until it finished on its own.
 				const onAbort = (): void => {
-				// Only interrupt a statement that is actually running (see the flag's comment):
-				// an abort from a schema/row/rowsAffected handler lands after the rows are read
-				// and before COMMIT is sent, when the connection is idle, and a break() there
-				// would leave the pooled session cancelled for its next statement.
-				if (operationInFlight) interrupt = conn.break().catch(() => {})
-				stream?.destroy()
+				// A row-query stream is cancelled with destroy(), which interrupts the statement's
+				// fetch without breaking the pooled session. break() is only for the DML/PL-SQL path
+				// (no stream to destroy) and only while a statement is actually running: an abort from
+				// a schema/row/rowsAffected handler lands after the rows are read and before COMMIT is
+				// sent, when the connection is idle, and a break() then would leave the pooled session
+				// cancelled for its next statement. The flag spans the whole stream lifetime (including
+				// between chunks), so the stream path must never break() - a handler aborting synchronously
+				// between chunks would poison the idle session (ORA-01013 on its next statement).
+				if (stream) stream.destroy()
+				else if (operationInFlight) interrupt = conn.break().catch(() => {})
 				// After COMMIT is sent the outcome is ambiguous (the server may already have applied
 				// the block), so an abort from here on reports COMMIT_ABORTED, not a plain ABORTED a
 				// caller might retry.
@@ -802,14 +818,22 @@ export class OraAdapter implements IDbAdapterInternal {
 				return
 			}
 			// Close any cursor the abort/error path left open, bounded so a stuck close() cannot
-			// hang release. A close that settles (success or refusal) is best-effort; a timeout
-			// means the cursor is still open server-side, so drop the connection rather than
-			// return a session with a dangling cursor to the pool.
+			// hang release. Every cursor gets its best-effort close attempt (an unclosed
+			// ResultSet keeps its cursor and the connection busy, so a failure on one must not
+			// skip the ones behind it); only after all are attempted is the connection dropped
+			// if any close refused or timed out (a refusal means the cursor is still open
+			// server-side, so the session cannot be returned to the pool cleanly).
+			let closeFailed = false
 			for (const cursor of leftoverCursors) {
-				if (!(await boundedWait(cursor.close().catch(() => {})))) {
-					try { await boundedWait(conn.close({ drop: true })) } catch {}
-					return
-				}
+				// Track the outcome so a refusal is not swallowed into a "closed" result: the
+				// tracked promise settles on success or refusal alike, and closeOk tells them apart.
+				let closeOk = false
+				const tracked = cursor.close().then(() => { closeOk = true }, () => {})
+				if (!(await boundedWait(tracked)) || !closeOk) closeFailed = true
+			}
+			if (closeFailed) {
+				try { await boundedWait(conn.close({ drop: true })) } catch {}
+				return
 			}
 			// An ambiguous COMMIT outcome poisons the session (its transaction state is unknown):
 			// drop it rather than return it to the pool, exactly once.
@@ -835,15 +859,23 @@ export class OraAdapter implements IDbAdapterInternal {
 			let conn: oracledb.Connection
 			// A caller that aborted before the pool was consulted must not reserve a pool
 			// slot: getConnection() may queue behind the pool's max and hand a connection to
-			// an already-dead call. Check the signal first; the branch below still returns a
-			// connection that resolves only after the abort.
+			// an already-dead call. Check the signal first; the race below still resolves with a
+			// connection that arrives only after the abort, so close it in the background rather
+			// than run a transaction on a dead call.
 			if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+			// Race the slot wait against the signal: a connection that arrives after the abort
+			// must be closed (returned to the pool), not handed to a transaction that will not
+			// run. awaitWithSignal lets this waiter go early while getConnection() keeps queueing.
+			const connectP = (async () => (await this.pool()).getConnection())()
 			try {
-				conn = await (await this.pool()).getConnection()
+				conn = await awaitWithSignal(connectP, signal)
 			} catch (err) {
 				// If the abort fired while getConnection() was in flight (and broke the wait),
 				// report the abort, not a connect error that would mask the caller's reason.
-				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+				if (signal.aborted) {
+					void connectP.then((c) => c.close()).catch(() => {})
+					return { ok: false, error: abortError(signal.reason) }
+				}
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
 			// break() interrupts the statement running on the server, close() releases the
@@ -918,6 +950,14 @@ export class OraAdapter implements IDbAdapterInternal {
 						// break() never landed: the statement may still run server-side, so drop
 						// the session rather than return a busy connection to the pool.
 						if (interruptTimedOut) {
+							try { await boundedWait(conn.close({ drop: true })) } catch {}
+							return
+						}
+						// dropped may have been raised while release() was waiting for the in-flight
+						// execs above (a COMMIT that lost the connection mid-wait sets dropped = true);
+						// re-check it right before the graceful close, or a now-dropped session is pooled
+						// instead of dropped.
+						if (dropped) {
 							try { await boundedWait(conn.close({ drop: true })) } catch {}
 							return
 						}

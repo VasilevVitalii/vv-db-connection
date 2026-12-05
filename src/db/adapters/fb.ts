@@ -462,7 +462,11 @@ export class FbAdapter implements IDbAdapterInternal {
 			sql = parsed.sql
 			values = parsed.values
 		} catch (err) {
-			try { callback({ kind: 'finish', error: toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
+			// Build the error outside the guarded call: toFinishError never throws, so a
+			// hostile parse failure (a throwing getter/toString) still reaches finish(), and
+			// the try below guards only the consumer's finish handler.
+			const error = toFinishError(err, 'query')
+			try { callback({ kind: 'finish', error }) } catch { /* the consumer's finish handler threw */ }
 			return
 		}
 		const options = this._options()
@@ -665,7 +669,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				throw { message: `fb: COMMIT outcome unknown (${detail})`, kind: 'tx', code: 'COMMIT_ABORTED' }
 			}
 		} catch (err) {
-			const asDb = err as TDbError | null | undefined
+			// Classify the failure safely: isDbError() verifies the value is a real TDbError
+			// behind its own guard (a hostile value with throwing getters is rejected, not
+			// thrown here), and the kind is read exactly once so an unstable getter cannot
+			// answer differently across the comparisons below.
+			let kind: TDbError['kind'] | undefined
+			try { kind = isDbError(err) ? err.kind : undefined } catch { kind = undefined }
 			// Roll back only statement/attach failures - a commit failure already carries
 			// its own non-retryable error, and a rollback after a lost COMMIT is just as
 			// ambiguous as the commit itself. An abort has already dropped the socket, so
@@ -673,9 +682,9 @@ export class FbAdapter implements IDbAdapterInternal {
 			// statement/attach failure the socket may be half-open, so drop it instead of
 			// awaiting a rollback that could hang forever on a stalled server (the server rolls
 			// the transaction back on disconnect).
-			if (tx && asDb?.kind !== 'tx' && asDb?.kind !== 'aborted') { dropConnection(db) }
-			if (asDb?.kind === 'tx' || asDb?.kind === 'aborted') throw asDb
-			throw toDbError(err, 'query')
+			if (tx && kind !== 'tx' && kind !== 'aborted') { dropConnection(db) }
+			if (kind === 'tx' || kind === 'aborted') throw err
+			throw toFinishError(err, 'query')
 		}
 	}
 
@@ -760,17 +769,17 @@ export class FbAdapter implements IDbAdapterInternal {
 					}
 					try {
 						// queryAsync() builds rows as objects keyed by column alias, so a
-					// duplicate alias would silently overwrite one value before res.rows is ever
-					// returned. Prepare the statement to check its output metadata (the same check
-					// execStream applies), then release it back to the statement cache so
-					// queryAsync() reuses the prepared handle.
-					const stmt = await transaction.newStatementAsync(q.sql) as unknown as { output?: { alias?: string }[]; releaseAsync(): Promise<void> }
-					try {
-						assertNoDuplicateAliases(stmt.output ?? [])
-					} finally {
-						await stmt.releaseAsync()
-					}
-					// withMeta requests the per-verb DML counts (one lightweight
+						// duplicate alias would silently overwrite one value before res.rows is ever
+						// returned. Prepare the statement to check its output metadata (the same check
+						// execStream applies), then release it back to the statement cache so
+						// queryAsync() reuses the prepared handle.
+						const stmt = await transaction.newStatementAsync(q.sql) as unknown as { output?: { alias?: string }[]; releaseAsync(): Promise<void> }
+						try {
+							assertNoDuplicateAliases(stmt.output ?? [])
+						} finally {
+							await stmt.releaseAsync()
+						}
+						// withMeta requests the per-verb DML counts (one lightweight
 						// statementInfo round-trip) so a DML statement reports rowsAffected
 						// exactly as execStream does. The field is set only when the driver
 						// reports DML counts (recordCounts is absent for a SELECT) AND an actual

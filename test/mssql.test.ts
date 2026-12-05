@@ -105,7 +105,7 @@ test('mssql: execStream sets arrayRowMode and decodes the positional row', async
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; row?: unknown; error?: { message?: string } }[] = []
-	await adapter.execStream('SELECT 1 AS id, 2 AS name', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT 1 AS id, 2 AS name', [], (e) => events.push(e)), 5_000, 'execStream to settle after done')
 
 	assert.equal(req.arrayRowMode, true, 'execStream must set arrayRowMode on the request')
 	assert.equal(req.stream, true, 'execStream must set stream on the request')
@@ -117,7 +117,10 @@ test('mssql: execStream sets arrayRowMode and decodes the positional row', async
 })
 
 // With positional metadata the adapter can see two result columns sharing an alias and
-// must reject the statement up front: one erroring finish, no schema and no row.
+// must reject the statement up front: one erroring finish, no schema and no row. No row
+// is emitted here, so the duplicate must be caught from the recordset metadata alone - a
+// row-driven check would pass even with a lazy implementation that only notices the clash
+// on the first row.
 test('mssql: execStream rejects duplicate aliases from positional metadata without a row', async () => {
 	class FakeRequest extends EventEmitter {
 		stream = false
@@ -130,7 +133,6 @@ test('mssql: execStream rejects duplicate aliases from positional metadata witho
 					{ name: 'a', type: sql.Int, length: 4, scale: undefined, precision: 10 },
 					{ name: 'a', type: sql.Int, length: 4, scale: undefined, precision: 10 },
 				])
-				this.emit('row', [1, 2])
 				this.emit('done', { rowsAffected: [1] })
 			})
 		}
@@ -140,7 +142,7 @@ test('mssql: execStream rejects duplicate aliases from positional metadata witho
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; row?: unknown; error?: { message?: string } }[] = []
-	await adapter.execStream('SELECT 1 AS a, 2 AS a', [], (e) => events.push(e))
+	await within(adapter.execStream('SELECT 1 AS a, 2 AS a', [], (e) => events.push(e)), 5_000, 'execStream to settle after the duplicate-alias done')
 
 	assert.equal(events.filter((e) => e.kind === 'row').length, 0, 'no row must be emitted for a duplicate alias')
 	assert.equal(events.filter((e) => e.kind === 'schema').length, 0, 'no schema must be emitted for a duplicate alias')
@@ -228,14 +230,14 @@ test('mssql: a failed connect reconnects on the same pool (public execStream)', 
 		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = FakePool as unknown as typeof sql.ConnectionPool
 		const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 		const first: { kind: string; error?: { message?: string } }[] = []
-		await adapter.execStream('SELECT 1 AS x', [], (e) => first.push(e))
+		await within(adapter.execStream('SELECT 1 AS x', [], (e) => first.push(e)), 5_000, 'execStream to settle after the failed connect')
 		assert.equal(first.length, 1, 'a failed connect ends with exactly one finish')
 		assert.equal(first[0]!.kind, 'finish')
 		assert.match(first[0]!.error?.message ?? '', /login failed/)
 
 		// The second call must reuse the same pool (created stays 1) and reconnect on it.
 		const second: { kind: string; error?: { message?: string } }[] = []
-		await adapter.execStream('SELECT 1 AS x', [], (e) => second.push(e))
+		await within(adapter.execStream('SELECT 1 AS x', [], (e) => second.push(e)), 5_000, 'execStream to settle after the retried connect')
 		assert.equal(second[second.length - 1]!.kind, 'finish')
 		assert.equal(second[second.length - 1]!.error, undefined, 'the retried connect succeeds')
 
@@ -276,7 +278,7 @@ test('mssql: a multi-statement DML batch reports one result per statement', asyn
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number }[] = []
-	await adapter.execStream('INSERT INTO a VALUES (1); UPDATE b SET x = 2', [], (e) => events.push(e))
+	await within(adapter.execStream('INSERT INTO a VALUES (1); UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the DML batch done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [5, 7])
 	assert.equal(events.filter((e) => e.kind === 'schema').length, 2)
