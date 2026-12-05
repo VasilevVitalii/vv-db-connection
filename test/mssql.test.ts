@@ -282,9 +282,16 @@ test('mssql: a multi-statement DML batch reports one result per statement', asyn
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
 	await within(adapter.execStream('INSERT INTO a VALUES (1); UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the DML batch done')
-	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
-	assert.deepEqual(affected, [5, 7])
-	assert.equal(events.filter((e) => e.kind === 'schema').length, 2)
+	// Each DML statement must be its own result, in statement order. Separate per-kind
+	// counts cannot prove that: a journal of schema → schema → rowsAffected(5) →
+	// rowsAffected(7) → finish (both DML counts bunched after the schemas) would pass
+	// them. Compare the whole ordered journal so the interleaving is pinned, not just
+	// the counts and the schema total.
+	assert.deepEqual(
+		events.map((e) => (e.kind === 'rowsAffected' ? `rowsAffected(${e.count})` : e.kind)),
+		['schema', 'rowsAffected(5)', 'schema', 'rowsAffected(7)', 'finish'],
+		'each DML statement emits its own schema then its rowsAffected, in order',
+	)
 	const finishes = events.filter((e) => e.kind === 'finish')
 	assert.equal(finishes.length, 1, 'exactly one finish must end the batch')
 	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
@@ -580,20 +587,31 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 	let enteredConnect!: () => void
 	const connectEntered = new Promise<void>((resolve) => { enteredConnect = resolve })
 	let connected = 0
+	// True only once the mock connect() actually started. The cleanup below waits for the
+	// late connect ONLY when it did: a connect() that never ran has no late connection to
+	// wait for, and an unguarded wait would burn its whole deadline before timing out.
+	let started = false
 	let requests = 0
 	let resolveConnectDone!: () => void
 	const connectDone = new Promise<void>((resolve) => { resolveConnectDone = resolve })
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = {
-		connect: async () => {
+		connect: () => {
 			connected += 1
+			started = true
 			enteredConnect()
-			await gate
-			try {
-				return { request: () => { requests += 1; return {} } }
-			} finally {
-				resolveConnectDone()
-			}
+			// The connect() result is delivered only once the gate opens. connectDone fires
+			// one event-loop turn AFTER that result reaches the adapter, so it is a real
+			// "the late connection was processed" signal — never a flag resolved inside the
+			// mock before the adapter's own continuation has run (a finally would do exactly
+			// that). Both the success path and the cleanup below can then trust it without
+			// an extra setImmediate yield.
+			const result = gate.then(() => ({ request: () => { requests += 1; return {} } }))
+			void result.then(
+				() => { setImmediate(resolveConnectDone) },
+				() => { setImmediate(resolveConnectDone) },
+			)
+			return result
 		},
 	}
 	const controller = new AbortController()
@@ -604,6 +622,8 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 	// rather than surfacing as an unhandledRejection.
 	run.catch(() => {})
 
+	let failed = false
+	let failure: unknown
 	try {
 		// Wait for the mock connect()'s own signal that it has entered (and is now blocked
 		// on the gate), then abort while it is still in flight — not after a heuristic
@@ -633,19 +653,31 @@ test('mssql: abort during an in-progress connect emits an aborted finish without
 		// and no second finish may appear once the late pool value lands.
 		releaseConnect()
 		await within(connectDone, 5_000, 'the late connect() to settle')
-		await new Promise<void>((resolve) => setImmediate(resolve))
 		assert.equal(requests, 0, 'the late connect() result must not issue a request()')
 		assert.equal(events.length, 1, 'no second finish after the late connect() settles')
+	} catch (err) {
+		failed = true
+		failure = err
 	} finally {
 		// On every path: cancel the operation, open the barrier so a still-blocked connect()
 		// can finish, and bounded-wait for that late connect AND for run to settle before the
-		// test ends. The waits are swallowed so a cleanup failure never overrides the primary
-		// error; with no primary error they still guarantee nothing is left in flight.
+		// test ends. Wait for the late connect only when connect() actually started, and
+		// swallow cleanup failures when a primary error exists so they never override it; with
+		// no primary error they still guarantee nothing is left in flight.
 		controller.abort()
 		releaseConnect()
-		await within(connectDone, 5_000, 'the late connect() to settle on cleanup').catch(() => {})
-		await within(run, 5_000, 'run to settle on cleanup').catch(() => {})
+		try {
+			if (started) await within(connectDone, 5_000, 'the late connect() to settle on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
+		try {
+			await within(run, 5_000, 'run to settle on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
 	}
+	if (failed) throw failure
 })
 
 // review3 §4 (MSSQL): onAbort hard-closes the borrowed tedious connection via
@@ -702,12 +734,20 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 		const borrowIndex = rounds.length
 		const controller = new AbortController()
 		let abortedOnRow = false
+		let closedOnAbort = false
 		const events: { kind: string; error?: { kind?: string } }[] = []
 		const run = adapter.execStream(q, [], (e) => {
 			events.push(e)
 			if (e.kind === 'row' && !abortedOnRow) {
 				abortedOnRow = true
 				controller.abort()
+				// onAbort hard-closes the borrowed connection synchronously, inside
+				// controller.abort() and before abort() returns: settle(stop=true) walks the
+				// active request and calls close() on its connection. Capture that here. A
+				// close() observed only after the run settles could equally come from tarn's
+				// later destroy/discard of the dead slot, which is NOT what this test proves.
+				const check = rounds[borrowIndex]
+				closedOnAbort = check !== undefined && check()
 			}
 		}, controller.signal)
 
@@ -730,12 +770,11 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 		assert.equal(finishes.length, 1, `round ${round}: exactly one finish must be emitted`)
 		assert.equal(finishes[0]!.error?.kind, 'aborted', `round ${round}: the finish must report the abort`)
 
-		// The abort must hard-close the borrowed connection (close() on that exact object),
-		// not merely free the slot: assert the per-round close before checking borrowed().
+		// The abort must hard-close THIS round's borrowed connection synchronously — close()
+		// on that exact object, observed inside controller.abort() in the row callback, not
+		// a later pool/driver discard that a post-run check would also pass.
 		assert.ok(rounds.length > borrowIndex, `round ${round}: a connection was borrowed`)
-		const wasClosed = rounds[borrowIndex]
-		assert.ok(wasClosed !== undefined, `round ${round}: a connection was borrowed`)
-		assert.ok(wasClosed(), `round ${round}: the abort hard-closed the borrowed connection`)
+		assert.equal(closedOnAbort, true, `round ${round}: the abort synchronously hard-closed the borrowed connection`)
 
 		// The borrowed slot must be released back (then destroyed by validation) rather than
 		// held forever. Poll so the rounds do not pile up and deadlock each other.
@@ -784,20 +823,25 @@ test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown
 	const pool = new sql.ConnectionPool(buildPoolConfig(conn as TConnMssql))
 	// Close the pool in a finally so a connect() that never settles still leaves a closeable
 	// pool behind; pool.close() itself is bounded so a busy connection cannot hang the run.
-	// A close() failure is a real teardown failure and is never swallowed: if the body also
-	// failed, both errors are reported together via AggregateError. The failure FACT is kept
-	// apart from its VALUE so a rejection carrying `undefined` is not mistaken for success.
+	// A close() failure is a real teardown failure and is never swallowed: if the body or a
+	// rollback also failed, all errors are reported together via AggregateError. The failure
+	// FACT is kept apart from its VALUE so a rejection carrying `undefined` is not mistaken
+	// for success.
 	let bodyError: unknown
 	let bodyFailed = false
+	// A rollback that refused or outlived its deadline is its own teardown failure: it must
+	// force-release the borrowed connection (so pool.close() cannot hang on the busy slot)
+	// and its error must be preserved, not folded into the body error and then dropped.
+	let rollbackError: unknown
+	let rollbackFailed = false
 	// The transaction and its begin() promise are saved outside the try so the finally can
 	// clean up a begin() that started late: within(tx.begin()) bounds only the test's wait,
 	// not the driver's begin — a late-started transaction would otherwise hold its borrowed
 	// connection while pool.close() waits for its return.
 	let tx: sql.Transaction | undefined
 	let beginP: Promise<sql.Transaction> | undefined
-	// True once within(beginP) returned, i.e. the transaction began and the inner finally
-	// owns the rollback. A begin() that outlived its deadline leaves this false, and the
-	// finally below handles the late start instead.
+	// True once within(beginP) returned, i.e. the transaction began. A begin() that outlived
+	// its deadline leaves this false; the unified cleanup below waits for the late start.
 	let began = false
 	try {
 		await within(pool.connect(), 30_000, 'pool.connect()')
@@ -805,29 +849,42 @@ test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown
 		beginP = tx.begin()
 		await within(beginP, 30_000, 'tx.begin()')
 		began = true
-		try {
-			const acquired = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
-			assert.ok(acquired, 'mssql Transaction must expose _acquiredConnection (teardown depends on it)')
-			assert.ok(acquired?.socket, '_acquiredConnection must expose a socket to destroy')
-			assert.equal(typeof acquired?.socket?.destroy, 'function')
-		} finally {
-			// Bound so a rollback that never finishes (or leaves the connection busy) fails the
-			// test instead of blocking the run.
-			await within(tx.rollback(), 15_000, 'tx.rollback()')
-		}
+		const acquired = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
+		assert.ok(acquired, 'mssql Transaction must expose _acquiredConnection (teardown depends on it)')
+		assert.ok(acquired?.socket, '_acquiredConnection must expose a socket to destroy')
+		assert.equal(typeof acquired?.socket?.destroy, 'function')
 	} catch (err) {
 		bodyError = err
 		bodyFailed = true
 	} finally {
-		// A begin() that started after its deadline (began is false but the driver is still
-		// trying) holds a borrowed connection that pool.close() would wait on forever. Wait
-		// for the late begin to settle, roll back on success, and on a refused/hung rollback
-		// force-release the connection by destroying its socket (the shape this test pins).
-		if (tx !== undefined && beginP !== undefined && !began) {
+		// ONE cleanup branch for both the normal and the late start: whichever form holds the
+		// borrowed connection (a begun transaction or a still-settling begin()), roll back on
+		// a bounded deadline, and on a refused/hung rollback force-release the connection by
+		// destroying its socket (the very shape this test pins) so pool.close() cannot hang
+		// on the busy slot past its own deadline.
+		if (tx !== undefined && beginP !== undefined) {
 			try {
-				await within(beginP, 15_000, 'the late tx.begin() to settle')
-				await within(tx.rollback(), 15_000, 'tx.rollback() on the late start')
-			} catch {
+				// A begin() that started after its deadline still holds its borrowed
+				// connection: wait for it to settle before rolling back, so the rollback
+				// targets a real transaction rather than a half-started one.
+				if (!began) {
+					await within(beginP, 15_000, 'the late tx.begin() to settle')
+				}
+				// Bound the rollback in both cases: a rollback that never finishes (or leaves
+				// the connection busy) is recorded so the socket is torn down and the error is
+				// preserved in the diagnostics below.
+				try {
+					await within(tx.rollback(), 15_000, 'tx.rollback()')
+				} catch (err) {
+					rollbackError = err
+					rollbackFailed = true
+				}
+			} catch (err) {
+				// The late begin itself refused to settle: same forced-teardown path.
+				rollbackError = err
+				rollbackFailed = true
+			}
+			if (rollbackFailed) {
 				try {
 					const conn = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
 					conn?.socket?.destroy()
@@ -837,13 +894,17 @@ test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown
 		try {
 			await within(pool.close(), 15_000, 'pool.close()')
 		} catch (closeError) {
-			if (bodyFailed) {
-				throw new AggregateError([bodyError, closeError], 'both the transaction verification and pool.close() failed')
+			if (bodyFailed || rollbackFailed) {
+				throw new AggregateError([bodyError, rollbackError, closeError], 'the transaction verification, rollback, and pool.close() failed')
 			}
 			throw closeError
 		}
 	}
-	if (bodyFailed) {
-		throw bodyError
+	if (bodyFailed || rollbackFailed) {
+		if (bodyFailed && rollbackFailed) {
+			throw new AggregateError([bodyError, rollbackError], 'both the transaction verification and rollback failed')
+		}
+		if (bodyFailed) throw bodyError
+		throw rollbackError
 	}
 })

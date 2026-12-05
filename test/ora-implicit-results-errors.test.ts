@@ -4,6 +4,23 @@ import oracledb from 'oracledb'
 import { OraAdapter } from '../src/db/adapters/ora'
 import type { TConnOra } from '../src/db/connection'
 
+// Bound the wait for execStream() to settle. Both scenarios exercise failure branches of
+// the stream (a throwing fetch / a throwing close), so an adapter regression that leaves
+// the stream promise unsettled must fail with a clear message instead of hanging the suite.
+async function within(p: Promise<unknown>, ms: number, what: string): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		await Promise.race([
+			p,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms)
+			}),
+		])
+	} finally {
+		if (timer) clearTimeout(timer)
+	}
+}
+
 // review: the failure branch of readImplicitResults (getRows()/close() throwing mid-way)
 // had no test at all - only the happy path and the abort branch closing res.resultSet were
 // covered. A failure while reading one implicit ResultSet must close that set AND every set
@@ -39,7 +56,7 @@ test('ora: a failing implicit-ResultSet fetch closes every set and keeps the ori
 
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
-	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+	await within(adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e)), 5_000, 'execStream to settle after a failing fetch')
 
 	assert.deepEqual(closed, [0, 1, 2], 'the failing set and every set behind it must be closed')
 	const fin = events.find((e) => e.kind === 'finish')
@@ -85,7 +102,7 @@ test('ora: a close() rejection after a successful fetch becomes the single finis
 
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
-	await adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
+	await within(adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e)), 5_000, 'execStream to settle after a failing close')
 
 	// The remaining sets (1 and 2) must each get a close attempt; the failing set 0 is
 	// closed here and once more by the safety net (it never entered the closed-cursor set).

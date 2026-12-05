@@ -15,6 +15,22 @@ const flushMicrotasks = async (): Promise<void> => {
 	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => process.nextTick(resolve))
 }
 
+// Wait for a barrier (the body having reached a checkpoint) while observing the launched
+// run from the moment it was started. A run that rejects before the checkpoint is reached
+// would otherwise surface as an unhandledRejection, and the bare barrier wait would hang
+// (and time out) instead of reporting the real reason. Racing the barrier against the run's
+// settlement fails this wait with the run's own rejection - or a clear message if it settled
+// successfully before the barrier, which none of the scenarios using this helper expect.
+async function awaitReached(barrier: Promise<void>, run: Promise<unknown>): Promise<void> {
+	await Promise.race([
+		barrier,
+		run.then(
+			() => { throw new Error('the launched operation settled before its barrier was reached') },
+			(err: unknown) => { throw err },
+		),
+	])
+}
+
 // The two "no deadline" tests hold the body on a barrier and assert that withTxTimeout
 // arms no deadline timer while the body is waiting: setTimeout is replaced with a recorder
 // (a stray timer would never fire it and would outlive the call). Only once that holds is
@@ -28,6 +44,7 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 	const realSetTimeout = globalThis.setTimeout.bind(globalThis)
 	const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
 	const setTimeoutMock = t.mock.method(globalThis, 'setTimeout', () => ({} as unknown as ReturnType<typeof setTimeout>))
+	let primaryError: unknown = null
 	try {
 		let releaseBody!: () => void
 		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
@@ -40,6 +57,8 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 		try {
 			await flushMicrotasks() // run the body up to the barrier
 			assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer while the body is blocked')
+		} catch (err) {
+			primaryError = err
 		} finally {
 			// Release the body on every path: a failing timer-count assertion above must not
 			// leave the body blocked while its mock is restored underneath it.
@@ -48,6 +67,8 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 		// The real watchdog below bounds the await of the released body; keep its handle so a
 		// successful race still clears it in the finally (a stray 5s timer would delay the
 		// process exit), using the real clearTimeout saved before the mock replaced setTimeout.
+		// The released body is awaited even when the pre-release check above failed, so it
+		// drains while the mock is still in place; that check's error stays the primary one.
 		let watchdogTimer: ReturnType<typeof setTimeout> | undefined
 		try {
 			const r = await Promise.race([
@@ -56,17 +77,25 @@ async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | und
 					watchdogTimer = realSetTimeout(() => reject(new Error('withTxTimeout did not settle after the body was released')), 5_000)
 				}),
 			])
-			assert.deepEqual(r, { ok: true, result })
-			assert.equal(bodyRan, true, 'the body must run and deliver its result')
-			// Re-check after the call settled: a timer armed only after the body left the barrier
-			// would be invisible to the pre-release check above.
-			assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer after the call settles')
+			// Only the success path asserts the result: when the pre-release check already
+			// failed, the body must merely drain without running into the restored mock.
+			if (primaryError === null) {
+				assert.deepEqual(r, { ok: true, result })
+				assert.equal(bodyRan, true, 'the body must run and deliver its result')
+				// Re-check after the call settled: a timer armed only after the body left the barrier
+				// would be invisible to the pre-release check above.
+				assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer after the call settles')
+			}
+		} catch (err) {
+			// A watchdog timeout on the failure path is secondary to the original assertion.
+			if (primaryError === null) primaryError = err
 		} finally {
 			if (watchdogTimer !== undefined) realClearTimeout(watchdogTimer)
 		}
 	} finally {
 		setTimeoutMock.mock.restore()
 	}
+	if (primaryError !== null) throw primaryError
 }
 
 test('withTxTimeout returns the body result when there is no deadline', async (t) => {
@@ -154,7 +183,7 @@ test('an external abort reaches an already-running body through the internal sig
 		bodySawAbort = true
 		return { ok: true as const, result: 1 }
 	}, controller.signal)
-	await registered
+	await awaitReached(registered, rPromise)
 	controller.abort(new Error('cancelled by caller'))
 	const r = await rPromise
 	assert.equal(r.ok, false)
@@ -168,7 +197,7 @@ test('an external abort reaches an already-running body through the internal sig
 // scan-0002 #2: an abort that lands in the microtask gap between registering the listener
 // and invoking the body must not run the body - it would open a connection for a call that
 // already settled as ABORTED.
-test('an abort in the microtask gap before the body does not run the body', async () => {
+test('an abort in the microtask gap before the body does not run the body', { timeout: 5_000 }, async () => {
 	const controller = new AbortController()
 	let bodyRan = false
 	const rPromise = withTxTimeout(undefined, async () => {
@@ -244,7 +273,7 @@ test('withTxTimeout: a hanging commit is bounded by the hard timer', { timeout: 
 		tick(10) // budget spent, armCommitDeadline now runs
 		// tick() returns void: it queues the body continuation as microtasks but does not
 		// guarantee armCommitDeadline() has armed the hard timer before we advance the clock.
-		await armP // hard timer armed at t=10, scheduled to fire at t=40
+		await awaitReached(armP, rPromise) // hard timer armed at t=10, scheduled to fire at t=40
 		tick(29) // t=39: a fresh full interval must not have fired
 		await flushMicrotasks() // let the promise chain settle without advancing virtual time
 		assert.equal(settled, false, 'the hard timer must not fire before timeoutMs elapses from arming')
@@ -288,6 +317,11 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 	// exactly one timer before it fires and none afterwards.
 	const active = new Set<object>()
 	let deadlineFn!: () => void
+	// Real timers, captured before the mocks below replace them, bound the wait for the
+	// released body: armDoneP must resolve before the mocks are restored, and a regression
+	// that leaves it pending must fail fast instead of hanging the run.
+	const realSetTimeout = globalThis.setTimeout.bind(globalThis)
+	const realClearTimeout = globalThis.clearTimeout.bind(globalThis)
 	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => {
 		const handle = { fn }
 		active.add(handle)
@@ -299,6 +333,7 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 			active.delete(handle as object)
 		}
 	})
+	let primaryError: unknown = null
 	try {
 		let releaseBody!: () => void
 		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
@@ -321,29 +356,55 @@ test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout
 			return { ok: true as const, result: undefined }
 		})
 
-		await Promise.resolve() // start the body up to the barrier
-		assert.equal(active.size, 1, 'exactly one deadline timer is armed before it fires')
-		deadlineFn() // deadline fires, settling as 'timeout' and clearing its timer
-		const r = await rPromise
-		assert.equal(r.ok, false)
-		if (!r.ok) assert.equal(r.error.kind, 'timeout')
-		assert.equal(active.size, 0, 'the deadline timer is cleared once the race settles')
+		try {
+			await Promise.resolve() // start the body up to the barrier
+			assert.equal(active.size, 1, 'exactly one deadline timer is armed before it fires')
+			deadlineFn() // deadline fires, settling as 'timeout' and clearing its timer
+			const r = await rPromise
+			assert.equal(r.ok, false)
+			if (!r.ok) assert.equal(r.error.kind, 'timeout')
+			assert.equal(active.size, 0, 'the deadline timer is cleared once the race settles')
+		} catch (err) {
+			primaryError = err
+		}
 
 		// Now release the body and wait for its late armCommitDeadline() to finish: it must
 		// not throw and must not arm a fresh timer (cleanup() has already run, so a new
 		// timer would outlive the call and keep the event loop alive). The set-size check
 		// alone would pass if armCommitDeadline armed a timer and immediately cleared it, so
-		// also pin the setTimeout call count across the late call.
-		const callsBeforeLateArm = setT.mock.callCount()
-		releaseBody()
-		await armDoneP
-		assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
-		assert.equal(active.size, 0, 'a late armCommitDeadline must not arm a new timer')
-		assert.equal(setT.mock.callCount(), callsBeforeLateArm, 'a late armCommitDeadline must not call setTimeout')
+		// also pin the setTimeout call count across the late call. The body is released and
+		// drained on EVERY path - including when a pre-release assertion above failed - so
+		// it does not outlive the call while its mocks are restored underneath it; its
+		// late-arm assertions run only when the pre-release checks passed, and the primary
+		// error is preserved.
+		try {
+			const callsBeforeLateArm = setT.mock.callCount()
+			releaseBody()
+			let armWatchdog: ReturnType<typeof setTimeout> | undefined
+			try {
+				await Promise.race([
+					armDoneP,
+					new Promise<never>((_, reject) => {
+						armWatchdog = realSetTimeout(() => reject(new Error('the body did not finish its late armCommitDeadline after release')), 5_000)
+					}),
+				])
+			} finally {
+				if (armWatchdog !== undefined) realClearTimeout(armWatchdog)
+			}
+			if (primaryError === null) {
+				assert.equal(armThrew, false, 'a late armCommitDeadline must not throw')
+				assert.equal(active.size, 0, 'a late armCommitDeadline must not arm a new timer')
+				assert.equal(setT.mock.callCount(), callsBeforeLateArm, 'a late armCommitDeadline must not call setTimeout')
+			}
+		} catch (err) {
+			// A late-arm or watchdog failure is secondary to a pre-release assertion failure.
+			if (primaryError === null) primaryError = err
+		}
 	} finally {
 		clearT.mock.restore()
 		setT.mock.restore()
 	}
+	if (primaryError !== null) throw primaryError
 })
 
 // review9 §3: an external abort whose reason is not an Error (a plain string, an object)

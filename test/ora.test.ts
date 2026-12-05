@@ -222,8 +222,8 @@ test('ora: CREATE TRIGGER with :new/:old correlation names runs', { skip }, asyn
 // connection below reproduces that: close() before break() settles rejects with NJS-032.
 test('ora: abort waits for break() before close(), returning the slot', async (t) => {
 	let breakDone = false
-	let breakResolve!: () => void
-	let executeReject!: (err: Error) => void
+	let breakResolve: (() => void) | undefined
+	let executeReject: ((err: Error) => void) | undefined
 	let closed = 0
 	let dropped = 0
 	let closeAttempts = 0
@@ -251,9 +251,12 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
 	const controller = new AbortController()
 	const run = adapter.execStream('UPDATE t SET x = 1', [], () => {}, controller.signal)
-	// A rejection handler goes on immediately: an execStream that rejects before the awaits
-	// below must not surface as an unhandledRejection while the test waits on the barriers.
-	run.catch(() => {})
+	// Observe the launch immediately: an execStream that rejects before the awaits below
+	// must not surface as an unhandledRejection while the test waits on the barriers, but the
+	// reason is recorded (not swallowed) so an early rejection surfaces in the checks instead
+	// of the test spinning on a barrier that will never open.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 	await new Promise((resolve) => setImmediate(resolve)) // let execute() start (stuck)
 	controller.abort()
 	await new Promise((resolve) => setImmediate(resolve)) // onAbort ran, finally awaits break()
@@ -265,6 +268,7 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 	// failure (an `undefined` sentinel would conflate "no error" with "rejected undefined").
 	let check: { error: unknown } | null = null
 	try {
+		if (runErr !== null) throw runErr
 		assert.equal(closeAttempts, 0, 'close() must not even be attempted before break() lands')
 		// break() landed, but the interrupted execute() is still in flight: close() must still
 		// wait for the statement to settle, or it would race the running statement into NJS-032.
@@ -272,15 +276,15 @@ test('ora: abort waits for break() before close(), returning the slot', async (t
 		// resolves the release must be parked on that wait, not closing the connection. The old
 		// test resolved break() and rejected execute() in one synchronous block, so a close()
 		// that fired right after break() (while execute() was still running) would have passed.
-		breakResolve()
+		breakResolve?.()
 		await new Promise((resolve) => setImmediate(resolve))
 		assert.equal(closeAttempts, 0, 'close() must not be attempted while the interrupted execute() is still in flight')
 	} catch (err) {
 		check = { error: err }
 	} finally {
 		try {
-			breakResolve()
-			executeReject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
+			breakResolve?.()
+			executeReject?.(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
 			await withTimeout(run, 5000, 'cancelled execStream to settle')
 		} catch (cleanupErr) {
 			if (check === null) check = { error: cleanupErr }
@@ -314,6 +318,10 @@ test('ora: a hung break() drops the connection instead of hanging release', { ti
 	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
 	const controller = new AbortController()
 	const run = adapter.execStream('UPDATE t SET x = 1', [], () => {}, controller.signal)
+	// Observe the launch immediately: the final `await run` still surfaces any rejection, but
+	// the handler must be attached before the two awaits below so a launch that rejects while
+	// execute() is starting does not surface as an unhandledRejection.
+	run.catch(() => {})
 	await new Promise((resolve) => setImmediate(resolve)) // let execute() start (stuck)
 	controller.abort()
 	await run // the finally bounds the break() wait (~1s) then drops the session
@@ -326,8 +334,8 @@ test('ora: a hung break() drops the connection instead of hanging release', { ti
 // connection down while a statement is still running on the server.
 test('ora: execTxDynamic closes only after break() lands on a mid-transaction abort', async (t) => {
 	let breakDone = false
-	let breakResolve!: () => void
-	let executeReject!: (err: Error) => void
+	let breakResolve: (() => void) | undefined
+	let executeReject: ((err: Error) => void) | undefined
 	let closed = 0
 	let closeAttempts = 0
 	let closeDrop = false
@@ -375,8 +383,8 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 		check = { error: err }
 	} finally {
 		try {
-			breakResolve()
-			executeReject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
+			breakResolve?.()
+			executeReject?.(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013 }))
 			await waitUntil(() => closeAttempts === 1, 5000, 'close() to be attempted after break() lands')
 		} catch (cleanupErr) {
 			if (check === null) check = { error: cleanupErr }
@@ -395,7 +403,7 @@ test('ora: execTxDynamic closes only after break() lands on a mid-transaction ab
 // so rollback() raced the handler's close() on the same connection. The fix only rolls back
 // a real commit failure (signal not aborted) and leaves the aborted path to the teardown.
 test('ora: an abort during commit skips rollback (no race with the closing connection)', async (t) => {
-	let breakResolve!: () => void
+	let breakResolve: (() => void) | undefined
 	let commitReject!: (err: Error) => void
 	let rollbackCalls = 0
 	let closed = 0
@@ -437,7 +445,7 @@ test('ora: an abort during commit skips rollback (no race with the closing conne
 		try {
 			// Let the abort handler finish its teardown (release() awaits break(), then closes).
 			await new Promise((resolve) => setImmediate(resolve))
-			breakResolve()
+			breakResolve?.()
 			await waitUntil(() => closed === 1, 5000, 'the teardown to close the connection once break() lands')
 		} catch (cleanupErr) {
 			if (check === null) check = { error: cleanupErr }
@@ -461,10 +469,18 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	const entered = new Promise<void>((resolve) => { enteredResolve = resolve })
 	let broken = 0
 	let closed = 0
+	let dropped = 0
 	let sqlRan = 0
 	const fakeConn = {
 		break: () => { broken += 1; return Promise.resolve() },
-		close: () => { closed += 1; return Promise.resolve() },
+		// Count a dropped connection separately from a normal pool return: the early abort
+		// must hand the idle connection BACK, and counting every close() as a return would
+		// let a regression that drops the session pass the closed===1 check below (#55).
+		close: (opts?: { drop?: boolean }) => {
+			if (opts?.drop) dropped += 1
+			else closed += 1
+			return Promise.resolve()
+		},
 		execute: () => { sqlRan += 1; return new Promise(() => {}) },
 		queryStream: () => { sqlRan += 1; throw new Error('must not be reached') },
 	}
@@ -477,9 +493,12 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	const controller = new AbortController()
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1 FROM dual', [], (e) => events.push(e), controller.signal)
-	// A rejection handler goes on immediately: an execStream that rejects before the awaits
-	// below must not surface as an unhandledRejection while the test waits on the barriers.
-	run.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the awaits below must not
+	// surface as an unhandledRejection, but the reason is recorded (not swallowed) so an early
+	// rejection surfaces in the entry wait instead of the test timing out on a barrier that
+	// will never open.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 
 	// Abort only after getConnection() has actually started, while the connection is still
 	// gated. The cancelled call must finish with kind 'aborted' WITHOUT waiting for the
@@ -490,6 +509,7 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	let entryCheck: { error: unknown } | null = null
 	try {
 		await withTimeout(entered, 1000, 'getConnection() to start')
+		if (runErr !== null) throw runErr
 	} catch (err) {
 		entryCheck = { error: err }
 	}
@@ -534,8 +554,9 @@ test('ora: execStream early abort closes without break() on an idle connection',
 	// Now let the raced getConnection() settle: the connection is returned to the pool
 	// asynchronously (fire-and-forget close scheduled when the raced getConnection settles)
 	// without ever running SQL. Poll instead of asserting right after release().
-	for (let i = 0; i < 100 && closed === 0; i++) await new Promise((r) => setImmediate(r))
+	for (let i = 0; i < 100 && closed === 0 && dropped === 0; i++) await new Promise((r) => setImmediate(r))
 	assert.equal(closed, 1, 'the idle connection must be closed back to the pool')
+	assert.equal(dropped, 0, 'the idle connection must be returned to the pool, not dropped')
 	assert.equal(sqlRan, 0, 'the returned connection must not run SQL')
 	assert.equal(broken, 0, 'the late cleanup must not break() the idle connection either')
 })
@@ -615,9 +636,12 @@ test('ora: exec() returning is not proof the statement reached the server', asyn
 		entered = true // the live test's execStarted() fires here, right after exec() returns
 		await execP
 	}, undefined, controller.signal)
-	// A rejection handler goes on immediately: a launch that rejects before the awaits below
-	// must not surface as an unhandledRejection while the test waits for the callback.
-	p.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the awaits below must not
+	// surface as an unhandledRejection while the test waits for the callback, but the reason
+	// is recorded (not swallowed) so an early rejection surfaces in the entry wait instead of
+	// the test timing out on a callback that will never run.
+	let pErr: unknown = null
+	p.catch((err: unknown) => { pErr = err })
 
 	// A failed check must still abort and open the gated send (never leave it dangling) and
 	// await the aborted transaction (bounded), preserving the original error, so the parked
@@ -627,7 +651,8 @@ test('ora: exec() returning is not proof the statement reached the server', asyn
 	let r!: Awaited<typeof p>
 	let check: { error: unknown } | null = null
 	try {
-		await waitUntil(() => entered, 5000, 'the transaction callback to run')
+		await waitUntil(() => entered || pErr !== null, 5000, 'the transaction callback to run')
+		if (pErr !== null) throw pErr
 		assert.equal(executeInvoked, true, 'execute() was invoked synchronously by exec()')
 		assert.equal(statementRunning, false, 'but the statement is not running: execute() invocation is not the server round-trip')
 	} catch (err) {
@@ -716,34 +741,65 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 				[],
 			)
 		}, { signal: controller.signal })
+		// Observe the transaction immediately after launch: a tx that rejects while the
+		// marker is still being polled must not surface as an unhandledRejection, and its
+		// premature settle (success or failure) must stop the poll instead of spinning to the
+		// marker deadline with a misleading "never reached the barrier" error (#52).
+		let pErr: unknown = null
+		let pSettled = false
+		p.then(() => { pSettled = true }, (err: unknown) => { pSettled = true; pErr = err })
 
 		let r!: Awaited<typeof p>
 		let check: { error: unknown } | null = null
+		let probe: ReturnType<typeof observer.exec> | undefined
 		try {
 			// Poll until this round's marker is visible. Each probe is bounded by the
 			// REMAINING round budget (not a fresh 8s) and is cancellable through the round's
 			// signal, so a hung probe cannot stall the round past its deadline (#53).
 			const deadline = Date.now() + 8000
 			let started = false
+			let markerSid = 0
 			for (;;) {
+				if (pErr !== null) throw pErr
+				if (pSettled) break // the transaction ended before the barrier was entered (#52)
 				const remaining = deadline - Date.now()
 				if (remaining <= 0) break
+				probe = observer.exec(
+					`SELECT COUNT(*) AS n, MAX(sid) AS sid FROM ${markerTable} WHERE round_id = ${round}`,
+					[],
+					{ signal: controller.signal },
+				)
 				const s = await withTimeout(
-					observer.exec(
-						`SELECT COUNT(*) AS n FROM ${markerTable} WHERE round_id = ${round}`,
-						[],
-						{ signal: controller.signal },
-					),
+					probe,
 					remaining,
 					`round ${round}: one marker probe to settle`,
 				)
 				// Finding scan-0009 #56: surface a failed probe immediately instead of spinning
 				// until the marker deadline and masking the real cause behind a generic timeout.
 				if (!s.ok) throw new Error(`round ${round}: marker probe failed: ${s.error.kind} (${s.error.message})`)
-				if (Number(Object.values(s.result[0]!.rows[0] as Record<string, unknown>)[0]) > 0) { started = true; break }
+				const row = s.result[0]!.rows[0] as Record<string, unknown>
+				if (Number(Object.values(row)[0]) > 0) { started = true; markerSid = Number(Object.values(row)[1]); break }
 				await new Promise((resolve) => setTimeout(resolve, 5))
 			}
 			assert.equal(started, true, `round ${round}: the statement must reach the server and enter the barrier before the abort`)
+			// Finding scan-0009 #57: the marker alone proves the autonomous COMMIT ran, not
+			// that the session is still executing inside DBMS_LOCK.SLEEP — an error after the
+			// marker write would leave the marker visible with the session already idle, and
+			// break() would then interrupt an idle session, not the running statement this test
+			// claims to exercise. Confirm from the observer that the recorded SID is actually
+			// WAITING (blocked in the barrier) before the abort. v$session is the recommended
+			// second-connection observation; the live-suite user needs SELECT on it.
+			const state = await withTimeout(
+				observer.exec(`SELECT state AS st FROM v$session WHERE sid = ${markerSid}`, [], { signal: controller.signal }),
+				4000,
+				`round ${round}: the session-state probe to settle`,
+			)
+			if (!state.ok) throw new Error(`round ${round}: session-state probe failed: ${state.error.kind} (${state.error.message})`)
+			assert.equal(
+				String(Object.values(state.result[0]!.rows[0] as Record<string, unknown>)[0]).toUpperCase(),
+				'WAITING',
+				`round ${round}: the session must be WAITING inside DBMS_LOCK.SLEEP before the abort`,
+			)
 		} catch (err) {
 			check = { error: err }
 		} finally {
@@ -756,6 +812,16 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 				r = await withTimeout(p, 8000, `round ${round}: the aborted transaction to settle`)
 			} catch (cleanupErr) {
 				if (check === null) check = { error: cleanupErr }
+			}
+			// Finding scan-0009 #58: the last probe (cancelled by the abort above) must settle
+			// before the round ends so it cannot hold the observer's single slot while the next
+			// round (or the teardown) needs it.
+			if (probe !== undefined) {
+				try {
+					await withTimeout(probe, 8000, `round ${round}: the cancelled probe to settle`)
+				} catch (cleanupErr) {
+					if (check === null) check = { error: cleanupErr }
+				}
 			}
 		}
 		if (check !== null) throw check.error
@@ -797,9 +863,27 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 		clearTimeout(timer)
 		assert.equal(claimed, true, 'slot #1 must be captured by the hold before the second query, not fail before the callback runs')
 
-		const r2 = await withTimeout(db.exec('SELECT 1 AS p FROM dual', []), 8000, 'the second query to complete')
-		assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
-		if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
+		// Finding scan-0009 #58: the second query gets its OWN cancellation signal. If a slot
+		// leaked (only the held slot remains) the query queues on getConnection(); a bare
+		// withTimeout would give up but leave the query pending, and it would then start
+		// executing once the hold gate opens — racing the cleanup. Cancel it and bounded-wait
+		// for it to settle so it cannot run concurrently with the teardown.
+		const r2Controller = new AbortController()
+		const r2 = db.exec('SELECT 1 AS p FROM dual', [], { signal: r2Controller.signal })
+		try {
+			const r2Res = await withTimeout(r2, 8000, 'the second query to complete')
+			assert.equal(r2Res.ok, true, r2Res.ok ? '' : r2Res.error.message)
+			if (r2Res.ok) assert.equal(Object.values(r2Res.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
+		} catch (err) {
+			body = { error: err }
+		} finally {
+			r2Controller.abort(new Error('the second query was abandoned'))
+			try {
+				await withTimeout(r2, 8000, 'the second query to settle after cancellation')
+			} catch (settleErr) {
+				if (body === null) body = { error: settleErr }
+			}
+		}
 	} catch (err) {
 		body = { error: err }
 	}
@@ -838,14 +922,22 @@ test('ora: pool stays healthy after repeated mid-transaction aborts', { skip }, 
 // the teardown must release the connection without break() - break() on an idle session
 // leaves it cancelled, and the next statement it serves answers ORA-01013. poolMax 1 makes
 // the leak impossible to hide: the same (only) session must come back clean.
-test('ora: an abort between statements leaves the pool clean (idle break would poison it)', { skip }, async (t) => {
+test('ora: an abort between statements returns the same session to the pool', { skip }, async (t) => {
 	const oraConn = { ...(conn as TConnOra), poolMax: 1 } as TConnOra
 	const db = new DbConnection(oraConn)
 	t.after(async () => { await db.close() })
 
+	// Finding scan-0009 #55: proving "the next query succeeds" does not prove the SAME
+	// session came back — after close({ drop: true }) the pool would simply create a fresh
+	// one. Capture the physical SID before the abort and require it unchanged after: with
+	// poolMax: 1 there is exactly one session, so a drop+recreate changes the SID (and a
+	// break() on the idle session answers ORA-01013), and the assertion catches both.
+	const sidQ = "SELECT SYS_CONTEXT('USERENV','SID') AS sid FROM dual"
 	const controller = new AbortController()
+	let sidBefore = 0
 	const r = await db.execTxDynamic(async (exec) => {
-		await exec('SELECT 1 AS p FROM dual', [])  // completes; the connection is now idle
+		const first = await exec(sidQ, [])  // completes; the connection is now idle
+		sidBefore = Number(Object.values(first.rows[0] as Record<string, unknown>)[0])
 		controller.abort(new Error('cancel'))      // abort while idle, between statements
 		await exec('SELECT 2 AS p FROM dual', [])  // rejects: the signal is already aborted
 	}, { signal: controller.signal })
@@ -854,10 +946,11 @@ test('ora: an abort between statements leaves the pool clean (idle break would p
 	if (!r.ok) assert.equal(r.error.kind, 'aborted')
 
 	// The torn-down connection is back in the pool. On the old code break() fired on
-	// the idle session, leaving it cancelled so this next statement answers ORA-01013.
-	const r2 = await db.exec('SELECT 1 AS p FROM dual', [])
+	// the idle session, leaving it cancelled so this next statement answers ORA-01013; and
+	// if the teardown dropped instead of returned the session, the SID would differ.
+	const r2 = await db.exec(sidQ, [])
 	assert.equal(r2.ok, true, r2.ok ? '' : r2.error.message)
-	if (r2.ok) assert.equal(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0], 1)
+	if (r2.ok) assert.equal(Number(Object.values(r2.result[0]!.rows[0] as Record<string, unknown>)[0]), sidBefore, 'poolMax:1 must hand back the SAME physical session, not a recreated one')
 })
 
 // review3 §2.6: :new/:old are trigger correlation names only inside a CREATE [OR REPLACE]
@@ -1225,50 +1318,55 @@ test('ora: implicit rows stream in bounded chunks, not as one whole buffered set
 	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
-	// A rejection handler goes on immediately: an execStream that rejects before the waits
-	// below must not surface as an unhandledRejection while the test waits on the barriers.
-	run.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the waits below must not
+	// surface as an unhandledRejection, but the reason is recorded (not swallowed) so an
+	// early rejection surfaces in the check below instead of the barrier timing out.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 
-	// Wait (bounded) for the second read to start: by then the first chunk has been read
-	// and its rows must already be in the consumer's hands. The run is raced too: if it
-	// settles before the second read starts (or rejects outright), that failure surfaces
-	// here instead of the barrier timing out with a misleading "not started" error.
-	let timer!: ReturnType<typeof setTimeout>
-	const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
-	let started: boolean
-	try {
-		started = await Promise.race([secondReadStartedP.then(() => true as const), run.then(() => false as const), deadline])
-	} finally {
-		clearTimeout(timer)
-	}
-
-	// Open the gate and await the run no matter how the checks end: a failed check must
-	// still let the blocked second read proceed and settle, or the background read stays
-	// unfinished and holds the event loop while the test restores its mocks. The failure is
-	// stored as `{ error }` so a rejection whose reason is `undefined` is still recorded.
+	// The entry wait, its checks, and the gate/run settle all live in ONE protected block:
+	// if run rejects during the entry race (a failure before the second read starts), the
+	// gate must still open and the run must still be awaited, preserving the primary error.
+	// The failure is stored as `{ error }` so a rejection whose reason is `undefined` is
+	// still recorded.
 	let check: { error: unknown } | null = null
 	try {
+		// Wait (bounded) for the second read to start: by then the first chunk has been read
+		// and its rows must already be in the consumer's hands. The run is raced too: if it
+		// settles before the second read starts (or rejects outright), that failure surfaces
+		// here instead of the barrier timing out with a misleading "not started" error.
+		let timer!: ReturnType<typeof setTimeout>
+		const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })
+		let started: boolean
+		try {
+			started = await Promise.race([secondReadStartedP.then(() => true as const), run.then(() => false as const), deadline])
+		} finally {
+			clearTimeout(timer)
+		}
+		if (runErr !== null) throw runErr
 		assert.equal(started, true, 'the second read must start while the first chunk is being streamed')
 		const delivered = events.filter((e): e is RowEvent => e.kind === 'row').map((e) => e.row)
 		assert.deepEqual(delivered, [{ A: 1 }, { A: 2 }], 'the first chunk rows must be delivered before the second read returns')
 	} catch (err) {
 		check = { error: err }
-	}
-	releaseSecond()
-
-	// Bound the wait for run so a stuck read cannot hang the test: the gate was already
-	// opened above, so run can only stay pending on a real regression.
-	let runTimer!: ReturnType<typeof setTimeout>
-	const runDeadline = new Promise<false>((resolve) => { runTimer = setTimeout(() => resolve(false), 1000) })
-	let finishedRun: boolean
-	try {
-		finishedRun = await Promise.race([run.then(() => true as const), runDeadline])
 	} finally {
-		clearTimeout(runTimer)
+		// Open the gate and await the run no matter how the checks end: a failed check must
+		// still let the blocked second read proceed and settle, or the background read stays
+		// unfinished and holds the event loop while the test restores its mocks. The wait is
+		// bounded so a stuck read cannot hang the test; a cleanup failure never masks the
+		// primary check error.
+		releaseSecond()
+		try {
+			let runTimer!: ReturnType<typeof setTimeout>
+			const runDeadline = new Promise<false>((resolve) => { runTimer = setTimeout(() => resolve(false), 1000) })
+			const finishedRun = await Promise.race([run.then(() => true as const), runDeadline])
+			clearTimeout(runTimer)
+			if (!finishedRun) throw new Error('the streaming run must settle after the second read is released')
+		} catch (cleanupErr) {
+			if (check === null) check = { error: cleanupErr }
+		}
 	}
-
 	if (check !== null) throw check.error // a check failure wins over a cleanup hang
-	assert.equal(finishedRun, true, 'the streaming run must settle after the second read is released')
 
 	const rows = events.filter((e): e is RowEvent => e.kind === 'row')
 	assert.deepEqual(rows.map((e) => e.row), [{ A: 1 }, { A: 2 }, { A: 3 }])
@@ -1369,9 +1467,12 @@ test('ora: a failed result read leaves the block uncommitted (retry-safe)', asyn
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('BEGIN NULL; END;', [], (e) => events.push(e))
-	// A rejection handler goes on immediately: an execStream that rejects before the waits
-	// below must not surface as an unhandledRejection while the test waits for the cursor close.
-	run.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the waits below must not
+	// surface as an unhandledRejection, but the reason is recorded (not swallowed) so an
+	// early rejection surfaces in the entry wait instead of the test timing out on a cursor
+	// close that will never be reached.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 
 	// The adapter must reach the leftover-cursor close and invoke cursor.close() (gated),
 	// but must NOT release the connection before the cursor close COMPLETES.
@@ -1381,7 +1482,8 @@ test('ora: a failed result read leaves the block uncommitted (retry-safe)', asyn
 	// is never reached, the barrier still opens and the launched run is still awaited.
 	let check: { error: unknown } | null = null
 	try {
-		await waitUntil(() => cursorCloseStarted, 5000, 'the failed cursor close to be reached')
+		await waitUntil(() => cursorCloseStarted || runErr !== null, 5000, 'the failed cursor close to be reached')
+		if (runErr !== null) throw runErr
 		await flushMicrotasks()
 		assert.equal(closeAttempts, 0, 'close() must not even be attempted before the cursor close completes')
 		assert.equal(cursorClosed, 0, 'the cursor close must still be pending (the barrier is not open)')
@@ -1462,7 +1564,7 @@ test('ora: a failed commit reports a tx error, not a retriable query error', asy
 
 
 test('ora: an abort from a consumer callback must not commit the block nor break()', async (t) => {
-	for (const abortOn of ['row', 'schema', 'rowsAffected'] as const) {
+	for (const abortOn of ['row', 'emptySchema', 'cursorSchema', 'rowsAffected'] as const) {
 		await t.test(abortOn, async (st) => {
 			let committed = 0
 			let broken = 0
@@ -1487,7 +1589,17 @@ test('ora: an abort from a consumer callback must not commit the block nor break
 			const events: TDbStreamEvent[] = []
 			await adapter.execStream('BEGIN NULL; END;', [], (e) => {
 				events.push(e)
-				if (e.kind === abortOn) controller.abort()
+				// Finding scan-0009 #60: rowsAffected:2 makes emitOwn surface the block's OWN
+				// empty schema before the implicit cursor's non-empty schema, so a bare "abort
+				// on the first schema" only ever exercised the block-schema path. The
+				// cursor-schema abort — the one a regression could turn into break()/commit —
+				// is a distinct case and must be exercised separately.
+				if (e.kind === 'schema') {
+					if (abortOn === 'emptySchema' && (e as SchemaEvent).schema.length === 0) controller.abort()
+					if (abortOn === 'cursorSchema' && (e as SchemaEvent).schema.length > 0) controller.abort()
+				} else if (e.kind === abortOn) {
+					controller.abort()
+				}
 			}, controller.signal)
 
 			assert.equal(committed, 0, `an abort from ${abortOn} must not commit the block`)
@@ -1541,6 +1653,11 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', { timeout: 500
 		}
 		assert.equal(started, true, 'the adapter must reach COMMIT before the abort fires')
 		controller.abort()
+		// Finding scan-0009 #61: wait for the terminal finish with an independent deadline
+		// BEFORE opening the COMMIT barrier. finishEarly must publish COMMIT_ABORTED while
+		// the commit is still gated; a facade that defers the abort report until the commit
+		// completes would leave the finish absent here and fail this bounded wait.
+		await waitUntil(() => events.some((e) => e.kind === 'finish'), 2000, 'the abort to publish the finish while COMMIT is still gated')
 	} catch (err) {
 		check = { error: err }
 	}
@@ -1565,8 +1682,13 @@ test('ora facade: an abort during COMMIT reports COMMIT_ABORTED', { timeout: 500
 	}
 	if (check !== null) throw check.error
 
-	const finish = events[events.length - 1] as FinishEvent
-	assert.equal(finish.kind, 'finish')
+	// Finding scan-0009 #61: exactly one finish, nothing after it, and only then the code —
+	// an extra finish (e.g. one per teardown step, or one deferred past the commit) must not
+	// slip through by virtue of the last event happening to carry the right code.
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must be published, not one per teardown step')
+	assert.equal(events[events.length - 1]!.kind, 'finish', 'no event may follow the finish')
+	const finish = finishes[0] as FinishEvent
 	assert.equal(finish.error?.code, 'COMMIT_ABORTED', 'an abort during COMMIT must be ambiguous, not a plain abort')
 	assert.equal(finish.error?.kind, 'aborted', 'kind stays aborted for compatibility; the code is what a retry loop keys on')
 })
@@ -1628,8 +1750,13 @@ test('ora facade: a silence deadline during COMMIT reports COMMIT_TIMEOUT', { ti
 	if (check !== null) throw check.error
 
 	assert.equal(committed, true, 'the commit must have started before the deadline')
-	const finish = events[events.length - 1] as FinishEvent
-	assert.equal(finish.kind, 'finish')
+	// Finding scan-0009 #61: exactly one finish, nothing after it, and only then the code —
+	// an extra finish (e.g. one per teardown step) must not slip through by virtue of the
+	// last event happening to carry the right code.
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must be published, not one per teardown step')
+	assert.equal(events[events.length - 1]!.kind, 'finish', 'no event may follow the finish')
+	const finish = finishes[0] as FinishEvent
 	assert.equal(finish.error?.code, 'COMMIT_TIMEOUT', 'a deadline during COMMIT must be ambiguous')
 	assert.equal(finish.error?.kind, 'tx', 'a commit timeout is non-retriable (tx)')
 })
@@ -1816,16 +1943,20 @@ test('ora: an abort while fetching the misjudged-SELECT resultSet still closes i
 	const controller = new AbortController()
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e), controller.signal)
-	// A rejection handler goes on immediately: an execStream that rejects before the waits
-	// below must not surface as an unhandledRejection while the test waits for getRows.
-	run.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the waits below must not
+	// surface as an unhandledRejection, but the reason is recorded (not swallowed) so an
+	// early rejection surfaces in the entry wait instead of the test timing out on a getRows
+	// that will never be reached.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 
 	// A failed wait or check must still release the pending getRows and await the run
 	// (bounded), so the blocked fetch cannot park while node:test restores its mocks. The
 	// entry wait lives inside the protected block; the original error is preserved.
 	let check: { error: unknown } | null = null
 	try {
-		await waitUntil(() => getRowsStarted, 5000, 'the misjudged-SELECT resultSet fetch to reach getRows')
+		await waitUntil(() => getRowsStarted || runErr !== null, 5000, 'the misjudged-SELECT resultSet fetch to reach getRows')
+		if (runErr !== null) throw runErr
 		controller.abort(new Error('cancelled')) // done = true, finish(aborted)
 	} catch (err) {
 		check = { error: err }
@@ -1975,9 +2106,12 @@ test('ora: execStream arms and clears a close-wait fallback timer on each phase'
 
 	const adapter = new OraAdapter({ kind: 'ora', host: 'h', port: 1521, service: 's', user: 'u', password: 'p' } as TConnOra)
 	const run = adapter.execStream('SELECT 1 FROM dual', [], () => {})
-	// A rejection handler goes on immediately: a launch that rejects before the waits below
-	// must not surface as an unhandledRejection while the test waits on the gated close().
-	run.catch(() => {})
+	// Observe the launch immediately: a launch that rejects before the waits below must not
+	// surface as an unhandledRejection, but the reason is recorded (not swallowed) so an
+	// early rejection surfaces in the entry wait instead of the test timing out on a gated
+	// close() that will never be reached.
+	let runErr: unknown = null
+	run.catch((err: unknown) => { runErr = err })
 
 	// A failed check must still open the gated connection close() and await the stream on
 	// the REAL timer (setTimeout is mocked, so a mocked-timer wait would never fire and hang
@@ -1994,6 +2128,7 @@ test('ora: execStream arms and clears a close-wait fallback timer on each phase'
 			const deadline = realSetTimeout(() => { if (finished) return; finished = true; reject(new Error('timed out waiting for the connection close() to be reached')) }, 5000)
 			const poll = (): void => {
 				if (finished) return
+				if (runErr !== null) { finished = true; realClearTimeout(deadline); reject(runErr); return }
 				if (connCloseStarted) { finished = true; realClearTimeout(deadline); resolve(); return }
 				realSetTimeout(poll, 1)
 			}
@@ -2329,7 +2464,7 @@ test('ora: a fire-and-forget exec is forbidden — UNFINISHED_EXEC, no commit (S
 test('ora: execTxDynamic close() waits for an aborted commit before releasing (no NJS-032 drop)', async (t) => {
 	let commitPending = false
 	let commitResolve: (() => void) | undefined
-	let breakResolve!: () => void
+	let breakResolve: (() => void) | undefined
 	let closed = 0
 	let dropped = 0
 	let closeAttempts = 0
@@ -2374,7 +2509,7 @@ test('ora: execTxDynamic close() waits for an aborted commit before releasing (n
 		assert.ok(commitPending, 'the commit must be in flight')
 
 		controller.abort(new Error('cancel'))
-		breakResolve() // let release() get past the break() await and reach the commit wait
+		breakResolve?.() // let release() get past the break() await and reach the commit wait
 
 		for (let i = 0; i < 100; i++) {
 			await new Promise((resolve) => setImmediate(resolve))
@@ -2420,7 +2555,7 @@ test('ora: execTxDynamic close() waits for an aborted commit before releasing (n
 test('ora: execTxDynamic drops the session when the aborted COMMIT later rejects', async (t) => {
 	let commitPending = false
 	let commitReject: ((err: Error) => void) | undefined
-	let breakResolve!: () => void
+	let breakResolve: (() => void) | undefined
 	let closed = 0
 	let dropped = 0
 	let closeAttempts = 0
@@ -2457,7 +2592,7 @@ test('ora: execTxDynamic drops the session when the aborted COMMIT later rejects
 		assert.ok(commitPending, 'the commit must be in flight')
 
 		controller.abort(new Error('cancel'))
-		breakResolve() // let release() get past the break() await and park on the commit settle
+		breakResolve?.() // let release() get past the break() await and park on the commit settle
 
 		for (let i = 0; i < 100; i++) {
 			await new Promise((resolve) => setImmediate(resolve))

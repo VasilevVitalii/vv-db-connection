@@ -222,8 +222,23 @@ test('mssql: a late query() rejection after done does not close again or emit a 
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => ({ request: () => req }) }
 	const events: TDbStreamEvent[] = []
 	const run = adapter.execStream('SELECT 1 AS x', [], (e) => events.push(e))
+	// Attach the rejection handler IMMEDIATELY: if execStream() rejects before the
+	// query() entry below is awaited, that rejection must be observed here, or it
+	// surfaces as an unhandledRejection while the test waits on queryEnteredP. The run is
+	// raced into the barrier wait, so a stream that settles before entering
+	// request.query() fails the test with its own outcome instead of a timeout.
+	void run.catch(() => {})
 	// The stream must finish via 'done' while the query() promise is still pending.
-	await withWatchdog(queryEnteredP, 2_000, 'the request.query() call was never entered')
+	await withWatchdog(
+		Promise.race([
+			queryEnteredP.then(() => true),
+			run.then(() => false),
+		]).then((entered) => {
+			if (!entered) throw new Error('the stream settled before request.query() was entered')
+		}),
+		2_000,
+		'the request.query() call was never entered',
+	)
 	req.emit('done')
 	await withWatchdog(run, 2_000, 'the mssql stream did not settle on done')
 	assert.equal(events.length, 1)
@@ -256,6 +271,9 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	let eofAtClose = false
 	let rowsReadAtClose = 0
 	let commitAfterRead = false
+	let commitAfterClose = false
+	let connCloseAfterClose = false
+	let cursorCloseSettled = false
 	let executeOpts: { autoCommit?: boolean } | undefined
 	// The adapter must await the cursor close before it commits and hands the connection
 	// back to the pool. A close() that bumps a counter synchronously would pass a "was
@@ -269,8 +287,8 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	const closeEnteredP = new Promise<void>((resolve) => { closeEntered = resolve })
 	const fakeConn = {
 		break: () => Promise.resolve(),
-		close: () => { connClosed += 1; return Promise.resolve() },
-		commit: () => { commits += 1; commitAfterRead = eof && rowsRead === 3; return Promise.resolve() },
+		close: () => { connClosed += 1; connCloseAfterClose = cursorCloseSettled; return Promise.resolve() },
+		commit: () => { commits += 1; commitAfterRead = eof && rowsRead === 3; commitAfterClose = cursorCloseSettled; return Promise.resolve() },
 		queryStream: () => { throw new Error('not a row query') },
 		execute: async (_sql: string, _binds: unknown, opts: { autoCommit?: boolean }) => {
 			executeOpts = opts
@@ -298,7 +316,11 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 						rowsReadAtClose = rowsRead
 						closeEntered()
 						await cursorGate
-					},
+						// Mark close() as settled so the commit()/conn.close() mocks below can
+						// record whether the awaited cursor close had completed by the time they
+						// ran: COMMIT and the connection hand-back must both follow it.
+						cursorCloseSettled = true
+						},
 				},
 				rowsAffected: undefined,
 				implicitResults: undefined,
@@ -324,6 +346,10 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	let bodyErr: unknown = null
 	try {
 		await withWatchdog(closeEnteredP, 2_000, 'the cursor close was never reached')
+		// Skip one event-loop turn while the close barrier stays DOWN: an adapter that only
+		// defers COMMIT / connection return to the next microtask (instead of awaiting
+		// close()) would have run them by now, and the checks below must catch it.
+		await new Promise<void>((resolve) => setImmediate(resolve))
 		assert.equal(closed, 1, 'the cursor close must be entered exactly once')
 		assert.equal(eofAtClose, true, 'the cursor must be closed only after the read reached EOF')
 		assert.equal(rowsReadAtClose, 3, 'the cursor must be closed only after all three rows were read')
@@ -363,8 +389,10 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 	assert.deepEqual(events[3]!.row, { V: 3 })
 	assert.equal(closed, 1, 'the returned ResultSet must be closed')
 	assert.equal(connClosed, 1, 'the connection must return to the pool once after the cursor close completes')
+	assert.equal(connCloseAfterClose, true, 'the connection must return to the pool only after the awaited cursor close completed')
 	assert.equal(commits, 1, 'the DML path must commit exactly once after reading the result set')
 	assert.equal(commitAfterRead, true, 'commit must run only after the empty page signals the end of the rows')
+	assert.equal(commitAfterClose, true, 'COMMIT must run only after the awaited cursor close completed')
 	assert.equal(executeOpts?.autoCommit, false, 'the DML path must execute with autoCommit OFF')
 	assert.equal((events[4] as unknown as { error?: unknown }).error, undefined, 'a clean read+commit must finish without an error')
 })
@@ -512,6 +540,10 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 			lateErr = err
 		}
 		assert.equal((lateErr as { kind?: string }).kind, 'tx')
+		// Re-check settlement AFTER the async saved exec rejected, while COMMIT is still
+		// blocked: a transaction that completed during the probe would have settled by now
+		// and must fail here, not pass on the pre-probe check above.
+		assert.ok(!runSettled, 'the transaction must still be inside COMMIT after the saved exec rejected')
 		assert.equal(queries.length, before, 'the in-commit call must not reach the driver')
 	} catch (err) {
 		// A body may throw null/undefined, so a separate flag (not bodyErr != null) tells
@@ -707,9 +739,19 @@ test('meta: fb listIndexes binds the case-insensitive resolution result, not the
 	if (r.ok) assert.equal(r.result.length, 1)
 	// The exact match missed, so the case-insensitive fallback must have run.
 	assert.ok(fb.statements.some((s) => s.includes('UPPER(r.RDB$RELATION_NAME)')), 'the UPPER() fallback must run when the exact match misses')
-	// The index query must bind the name the resolver returned, not the raw request.
+	// The three queries must run in the exact-search, fallback, index-read order: a
+	// listIndexes that skipped the exact resolution and went straight to UPPER(), or that
+	// read the index before resolving the name, would still pass the bound-value check
+	// below but must fail this ordering check.
+	const exactCall = fb.calls.find((c) => c.statement.includes('WHERE r.RDB$RELATION_NAME = :table'))
+	const fallbackCall = fb.calls.find((c) => c.statement.includes('UPPER(r.RDB$RELATION_NAME)'))
 	const indexCall = fb.calls.find((c) => c.statement.includes('WHERE idx.RDB$RELATION_NAME = :table'))
+	assert.ok(exactCall, 'the exact-match resolution query must be issued first')
+	assert.ok(fallbackCall, 'the case-insensitive fallback query must be issued after the exact match misses')
 	assert.ok(indexCall, 'the index query must be issued')
+	assert.ok(fb.calls.indexOf(exactCall!) < fb.calls.indexOf(fallbackCall!), 'the exact match must run before the UPPER() fallback')
+	assert.ok(fb.calls.indexOf(fallbackCall!) < fb.calls.indexOf(indexCall!), 'the UPPER() fallback must run before the index query')
+	// The index query must bind the name the resolver returned, not the raw request.
 	const tableParam = (indexCall!.params as Array<{ name: string; value: unknown }>).find((p) => p.name === 'table')
 	assert.equal(tableParam?.value, 'FOO', 'the index query must bind the case-insensitive resolution result, not the requested name')
 })

@@ -5,7 +5,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/index'
 import type { TConnectionParam } from '../src/db/connection'
-import type { TExecOptions } from '../src/db/types'
+import type { TDbError, TExecOptions } from '../src/db/types'
 
 export type TProvider = 'mssql' | 'pg' | 'ora' | 'fb'
 
@@ -221,6 +221,72 @@ export async function withScratchDrop<T>(db: DbConnection, drop: string, body: (
 	}
 }
 
+// CREATE errors whose code means the object ALREADY existed before this attempt. Each
+// dialect reports it under its own identifier: pg SQLSTATE 42P07 (duplicate_table), SQL
+// Server 2714, Oracle ORA-00955, Firebird gdscode 335544351 (no_meta_update). Such an
+// object was not created by this attempt, so cleanup must NOT drop it - an unconditional
+// DROP would remove someone else's table.
+const ALREADY_EXISTS_CODES = new Set(['42P07', '2714', 'ORA-00955', '335544351'])
+
+function isAlreadyExists(err: TDbError): boolean {
+	return err.code !== undefined && ALREADY_EXISTS_CODES.has(err.code)
+}
+
+// Creates a scratch table and ALWAYS cleans it up afterwards, even when the CREATE's
+// outcome is ambiguous: if the server created the table but the client saw an error or a
+// timeout before the confirmation, the table would otherwise leak. scratchName() embeds
+// this run's random RUN_ID, so a table with that exact name is by construction this run's
+// object and safe to drop - except after an explicit "already exists", where the object
+// predates this attempt and must be left in place. Cleanup runs through the same
+// failure-aggregation as withScratchDrop, so a DROP failure never masks the body's error.
+async function withScratchTable<T>(db: DbConnection, create: string, drop: string, body: () => Promise<T>): Promise<T> {
+	let bodyFailed = false
+	let bodyErr: unknown = null
+	let alreadyExists = false
+	try {
+		const created = await withDeadline(
+			(signal) => db.exec(create, [], execOpts(signal)),
+			IO_WATCHDOG_MS,
+			'CREATE did not settle in time',
+		)
+		if (!created.ok) {
+			alreadyExists = isAlreadyExists(created.error)
+			throw new Error(`CREATE failed: ${created.error.message}`)
+		}
+		return await body()
+	} catch (err) {
+		// A body (or the CREATE) may throw null/undefined, so a separate flag (not
+		// bodyErr != null) tells apart a successful run from one that failed with a nullish
+		// value - the same reasoning as withScratchDrop.
+		bodyFailed = true
+		bodyErr = err
+		throw err
+	} finally {
+		// Skip the DROP only after an explicit "already exists": the object is not ours.
+		// Every other path - a confirmed CREATE, or an ambiguous error/timeout that may
+		// have left our table behind - drops an object we own by name.
+		if (!alreadyExists) {
+			let cleanupErr: unknown = null
+			try {
+				const res = await withDeadline(
+					(signal) => db.exec(drop, [], execOpts(signal)),
+					IO_WATCHDOG_MS,
+					'cleanup DROP did not settle in time',
+				)
+				if (!res.ok) cleanupErr = new Error(`cleanup DROP failed: ${res.error.message}`)
+			} catch (err) {
+				// err.message may be a throwing getter and String(err) may throw too; keep the
+				// reason via cause so the AggregateError is built without reading either.
+				cleanupErr = new Error('cleanup DROP threw', { cause: err })
+			}
+			if (cleanupErr != null) {
+				if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and DROP cleanup both failed')
+				throw cleanupErr
+			}
+		}
+	}
+}
+
 // selectOne returns exactly one row with one column. Every adapter accepts the `:name`
 // parameter syntax in exec, execStream and execTxDynamic alike — each translates it to
 // its own native form. The returned column name differs per database (v vs V), so the
@@ -321,10 +387,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// and verify the row count with a SEPARATE query after the transaction settles.
 	test(`${name} execTxDynamic commit persists the row`, { skip }, async () => {
 		const { table, create, insert, drop } = newTable()
-		const created = await withDeadline((signal) => db.exec(create, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
-		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		if (!created.ok) return
-		await withScratchDrop(db, drop, async () => {
+		await withScratchTable(db, create, drop, async () => {
 			const r = await withDeadline((signal) => db.execTxDynamic(async (exec) => {
 				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1)
@@ -342,12 +405,17 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 
 	test(`${name} execTxDynamic rollback on throw discards the row`, { skip }, async () => {
 		const { table, create, insert, drop } = newTable()
-		const created = await withDeadline((signal) => db.exec(create, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
-		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		if (!created.ok) return
-		await withScratchDrop(db, drop, async () => {
+		await withScratchTable(db, create, drop, async () => {
 			const r = await withDeadline((signal) => db.execTxDynamic(async (exec) => {
-				await exec(insert, [])
+				// The INSERT must really have happened inside the transaction: rowsAffected
+				// proves a row was written, and a COUNT through the SAME transactional exec
+				// proves the write is visible to the transaction before the rollback. Without
+				// either, a no-op INSERT would still throw 'boom' and the post-rollback COUNT
+				// of 0 would pass without exercising the rollback at all.
+				const ins = await exec(insert, [])
+				assert.equal(ins.rowsAffected, 1, 'the tx INSERT must actually insert a row')
+				const cnt = await exec(`SELECT COUNT(*) AS n FROM ${table}`, [])
+				assert.equal(Number(Object.values(cnt.rows[0] as Record<string, unknown>)[0]), 1, 'the inserted row must be visible inside the transaction')
 				throw new Error('boom')
 			}, { timeoutMs: IO_DEADLINE_MS, signal }), IO_WATCHDOG_MS, `${name} execTxDynamic did not settle in time`)
 			assert.equal(r.ok, false)
@@ -401,10 +469,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 			return { kinds, count, schemaLen }
 		}
 
-		const created = await withDeadline((signal) => db.exec(create, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
-		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		if (!created.ok) return
-		await withScratchDrop(db, drop, async () => {
+		await withScratchTable(db, create, drop, async () => {
 			const ins = await collect(insert)
 			assert.deepEqual(ins.kinds, ['schema', 'rowsAffected', 'finish'])
 			assert.equal(ins.count, 1)
@@ -432,10 +497,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	// leaves it unset (its row count is not a "rows affected" count).
 	test(`${name} execTxDynamic reports rowsAffected for DML and returns the value`, { skip }, async () => {
 		const { table, create, insert, update, del, drop } = newTable()
-		const created = await withDeadline((signal) => db.exec(create, [], execOpts(signal)), IO_WATCHDOG_MS, `${name} CREATE did not settle in time`)
-		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
-		if (!created.ok) return
-		await withScratchDrop(db, drop, async () => {
+		await withScratchTable(db, create, drop, async () => {
 			const r = await withDeadline((signal) => db.execTxDynamic<number>(async (exec) => {
 				const ins = await exec(insert, [])
 				assert.equal(ins.rowsAffected, 1, 'tx INSERT must report rowsAffected')

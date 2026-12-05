@@ -17,6 +17,23 @@ interface SslProbe {
 
 const base = (): TConnPg => ({ kind: 'pg', host: 'h', database: 'd', user: 'u', password: 'p' })
 
+// Bound the wait for execStream() to settle inside the probe. The TLS assertions depend on
+// the full streaming call completing, so a regression that leaves it unsettled must fail
+// with a clear message instead of hanging the suite and skipping the config checks.
+async function within(p: Promise<unknown>, ms: number, what: string): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		await Promise.race([
+			p,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms)
+			}),
+		])
+	} finally {
+		if (timer) clearTimeout(timer)
+	}
+}
+
 // The observable contract is the ssl object handed to the driver pool, not the private
 // _sslConfig(): a test that reads the private method still passes if _clientConfig()
 // stops forwarding its result to `new Pool(...)`, and breaks on a harmless rename.
@@ -47,12 +64,16 @@ async function sslOf(t: TestContext, cfg: TConnPg): Promise<SslProbe> {
 		return Promise.resolve(fakeClient as unknown as PoolClient)
 	})
 	const adapter = new PgAdapter(cfg)
-	await adapter.execStream('SELECT 1', [], (e) => {
-		if (e.kind === 'finish') {
-			finishes += 1
-			if (e.error) failedFinishes += 1
-		}
-	})
+	await within(
+		adapter.execStream('SELECT 1', [], (e) => {
+			if (e.kind === 'finish') {
+				finishes += 1
+				if (e.error) failedFinishes += 1
+			}
+		}),
+		5_000,
+		'execStream to settle so the ssl probe is complete',
+	)
 	return { captured, connects, finishes, failedFinishes }
 }
 

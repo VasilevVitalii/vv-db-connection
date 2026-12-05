@@ -253,9 +253,14 @@ test('pg: an exhausted separator set keeps the token boundary flush before a dol
 	// continuation. The space the masker appends after the token must still terminate it,
 	// so the $tag$...$tag$ flush after `*/` stays one literal (its :x stays text), the
 	// comment round-trips verbatim, and only :v binds.
+	// The comment is NESTED with a :z after the inner close: if, after exhausting the
+	// control characters, the masker returned the input unmasked, the flat block-comment
+	// alternative on the substitution pass would stop at the inner `*/` and rewrite :z. Only
+	// a correctly masked outer comment keeps :z text, so the test proves the comment was
+	// actually masked - not merely that a flat comment happened to survive both passes.
 	const controls = '\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000B\u000C\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F'
-	const sql = `SELECT '${controls}' AS ctl, 1 /* a */$tag$ :x $tag$ , :v`
-	assert.equal(pgRewrite(sql), `SELECT '${controls}' AS ctl, 1 /* a */$tag$ :x $tag$ , @v`)
+	const sql = `SELECT '${controls}' AS ctl, 1 /* a /* inner */ :z */$tag$ :x $tag$ , :v`
+	assert.equal(pgRewrite(sql), `SELECT '${controls}' AS ctl, 1 /* a /* inner */ :z */$tag$ :x $tag$ , @v`)
 })
 
 // The q-quote alternative lists the bracket forms first and falls back to the generic

@@ -24,10 +24,11 @@ class FakeRequest {
 		private readonly onCancel: () => void,
 		private readonly onQuery?: () => void,
 		// Which terminal event(s) the destroyed socket emits. The real driver emits
-		// 'error' then 'done', but either alone must still settle the aborted call with
-		// exactly one finish — a handler that re-settles after the abort's done guard
-		// would otherwise double-fire.
-		private readonly terminal: 'error' | 'done' | 'both' = 'both',
+		// 'error' then 'done', but either alone - or none at all - must still settle the
+		// aborted call with exactly one finish: a handler that re-settles after the abort's
+		// done guard would otherwise double-fire, and one that waits for a socket event
+		// before publishing finish would never settle the 'none' variant.
+		private readonly terminal: 'error' | 'done' | 'both' | 'none' = 'both',
 	) {}
 	input(_name: string, _value: unknown): void {}
 	on(event: string, cb: (...args: any[]) => void): void {
@@ -211,11 +212,11 @@ test('execStream reports a single aborted finish when abort fires before connect
 })
 
 // The hard-close must yield exactly one 'aborted' finish whether the destroyed socket
-// emits only 'error', only 'done', or both: the abort handler fixes the outcome before
-// tearing the connection down, so whichever driver event arrives (or is missing) cannot
-// double-settle the stream. Each variant runs its own scenario rather than sharing one
-// mock that always emits 'error' then 'done'.
-async function runHardCloseAbort(t: TestContext, terminal: 'error' | 'done'): Promise<void> {
+// emits only 'error', only 'done', both, or nothing at all: the abort handler fixes the
+// outcome before tearing the connection down, so whichever driver event arrives (or is
+// missing) cannot double-settle the stream or leave it open. Each variant runs its own
+// scenario rather than sharing one mock that always emits 'error' then 'done'.
+async function runHardCloseAbort(t: TestContext, terminal: 'error' | 'done' | 'none'): Promise<void> {
 	let closed = 0
 	let canceled = 0
 	let request!: FakeRequest
@@ -250,4 +251,8 @@ test('execStream hard-close emitting only error still reports exactly one aborte
 
 test('execStream hard-close emitting only done still reports exactly one aborted finish', async (t) => {
 	await runHardCloseAbort(t, 'done')
+})
+
+test('execStream hard-close emitting no event still reports exactly one aborted finish', async (t) => {
+	await runHardCloseAbort(t, 'none')
 })

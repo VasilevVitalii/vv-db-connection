@@ -380,8 +380,11 @@ for (const name of providers) {
 					const cons2 = await db.meta.listConstraints(filterSecond)
 					assert.equal(cons2.ok, true, cons2.ok ? '' : cons2.error.message)
 					if (cons2.ok) {
-						const emailCons = cons2.result.some((c) => c.columns.some((col) => col.toLowerCase() === 'email'))
-						assert.equal(emailCons, true, 'listConstraints must report the email constraint of the second table')
+						// Проверяем точный контракт: уникальное ограничение ровно на одной колонке
+						// email. Подстрока по любой колонке (или ограничение с лишней колонкой)
+						// не должна засчитываться за нужное ограничение.
+						const emailCons = cons2.result.some((c) => c.type === 'unique' && c.columns.length === 1 && c.columns[0].toLowerCase() === 'email')
+						assert.equal(emailCons, true, 'listConstraints must report a single-column unique constraint on email of the second table')
 						const pk2 = cons2.result.find((c) => c.type === 'primary_key')
 						assert.ok(pk2, 'PK constraint of the second table not reported')
 						assert.deepEqual(pk2.columns.map((c) => c.toLowerCase()), ['id2'], 'the second table PK constraint must cover the id2 column')

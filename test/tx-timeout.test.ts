@@ -65,6 +65,15 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 		closed += 1
 		return closeGate
 	})
+	// A regression that starts a transaction on the just-connected pool and only then
+	// notices the cancellation would still pass the close/body checks below (both observe
+	// the teardown that eventually runs) — mock begin() and assert it is never reached, so
+	// the cancellation is proven to win BEFORE the transaction begins.
+	let begins = 0
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		begins += 1
+		return Promise.resolve(this)
+	})
 
 	// Control the deadline directly: capture the timer callback and fire it only after
 	// connect() is confirmed in flight, while the connect barrier is still closed.
@@ -136,6 +145,7 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 
 		assert.equal(closed, 1)
 		assert.equal(bodyRan, false, 'the callback must not run once the deadline settled the call')
+		assert.equal(begins, 0, 'begin() must not be reached: the cancellation wins before the transaction starts')
 	} finally {
 		setT.mock.restore()
 		clearT.mock.restore()
@@ -149,7 +159,13 @@ test('execTxDynamic tears the pool down when the deadline fires during connect',
 test('execTxDynamic hard-breaks the socket when the deadline fires mid-transaction', async (t) => {
 	let destroyed = 0
 	let closed = 0
-	const never = new Promise<void>(() => {})
+	// The callback parks on this barrier until the deadline tears the transaction down. It
+	// must be released in the finally below (after the destroy→close order checks) so the
+	// background callback finishes before the mocks are restored: a never-settling
+	// `await never` would leave it dangling forever, and the destroy→close waits alone
+	// cannot prove the background transaction actually ended.
+	let releaseNever!: () => void
+	const never = new Promise<void>((resolve) => { releaseNever = resolve })
 	// Records the teardown call order: the socket must be destroyed BEFORE close() is called
 	// (a graceful pool.close() waits for the busy connection). Both counters reaching 1 alone
 	// would not prove the order — close(); destroy() opens the gate too.
@@ -190,7 +206,11 @@ test('execTxDynamic hard-breaks the socket when the deadline fires mid-transacti
 	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
 
 	const adapter = new MssqlAdapter(conn)
-	const p = adapter.execTxDynamic(async () => { cbEntered = true; await never }, 50)
+	// Signal the callback's exit: p settles on the deadline race, not on the callback, so
+	// only this signal proves the background callback finished after the barrier opens.
+	let callbackDone!: () => void
+	const callbackDoneP = new Promise<void>((resolve) => { callbackDone = resolve })
+	const p = adapter.execTxDynamic(async () => { cbEntered = true; await never; callbackDone() }, 50)
 	p.catch(() => {}) // handled at launch: the result await comes only after the barrier waits
 
 	let caught: unknown
@@ -216,9 +236,16 @@ test('execTxDynamic hard-breaks the socket when the deadline fires mid-transacti
 		failed = true
 		caught = err
 	} finally {
-		// Bound the wait for the background teardown with the real timer so the mocks are
-		// never restored under a still-running pool.close(); a teardown that never settles
-		// fails the wait but never blocks the restore.
+		// Open the callback barrier AFTER the destroy→close order checks above so the
+		// callback can finish, then bound the waits for the callback's exit and the
+		// handling of its completion, the teardown and the pool.close with the real timer:
+		// the mocks are never restored under a still-running callback. A wait that fails
+		// is swallowed here — the mocks must still be restored.
+		releaseNever()
+		await bounded(callbackDoneP, 'the callback to finish after the barrier opens').catch(() => {})
+		// Drain the completion handlers of the now-settled callback promise before the
+		// mocks are restored (the race above already settled on the deadline).
+		await new Promise((resolve) => setImmediate(resolve))
 		await bounded(p, 'the mid-transaction teardown to finish').catch(() => {})
 		await bounded(closeGate, 'the background pool.close() to finish').catch(() => {})
 		setT.mock.restore()

@@ -230,7 +230,7 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 // the caller already holds 'timeout' and a commit would double-apply on retry. The guard
 // is the deterministic backstop (mssql's teardown is best-effort, so it cannot be the only
 // line of defence).
-test('pg: a cb that resolves after the deadline does not commit', { timeout: 5000 }, async (t) => {
+test('pg: a cb that resolves after the deadline does not commit', { timeout: 20_000 }, async (t) => {
 	const timers = captureTimers(t)
 	let commits = 0
 	let rollbacks = 0
@@ -262,34 +262,64 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 		return undefined
 	}, 30)
 
-	// Wait for the cb to enter, then fire the deadline deterministically: the timer is
-	// captured, so only calling its callback advances it - no real 30 ms race. `ready`
-	// also watches rPromise from the start, so an early settle surfaces here instead of
-	// hanging.
-	await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
+	// The deadline arm is captured synchronously when execTxDynamic calls withTxTimeout, so
+	// it can be located (and, in cleanup, re-fired) without waiting for the cb to enter.
 	const deadline = timers.find((arm) => arm.ms === 30)
-	assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
-	deadline.fn()
-	const r = await rPromise
+	let failed = false
+	let failure: unknown
+	try {
+		// Wait for the cb to enter, then fire the deadline deterministically: the timer is
+		// captured, so only calling its callback advances it - no real 30 ms race. `ready`
+		// also watches rPromise from the start, so an early settle surfaces here instead of
+		// hanging.
+		await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
+		assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
+		deadline!.fn()
+		// The outer call settles at the deadline; bound the wait so a regression that defers
+		// the timeout result cannot hang the suite (the test timeout is headroom, not the
+		// arbiter - every stage below has its own local bound).
+		const r = await boundedReal(rPromise, 'the deadline to settle the transaction')
 
-	// The outer call settles at the deadline; the cb's continuation and the adapter's
-	// post-cb commit decision still run asynchronously. bodyDone marks the cb's end; give
-	// the adapter's post-callback microtask chain one real event-loop turn so its
-	// COMMIT/ROLLBACK decision is final, then wait for release() before counting.
-	await bodyDoneP
-	await new Promise<void>((resolve) => { realSetTimeout(resolve, 0) })
-	await releasedP
+		// The cb's continuation and the adapter's post-cb commit decision still run
+		// asynchronously. bodyDone marks the cb's end; give the adapter's post-callback
+		// microtask chain one real event-loop turn so its COMMIT/ROLLBACK decision is final,
+		// then wait for release() before counting. Each stage is bounded so a regression that
+		// never completes fails the wait instead of hanging the suite.
+		await boundedReal(bodyDoneP, 'the transaction body continuation to finish')
+		await new Promise<void>((resolve) => { realSetTimeout(resolve, 0) })
+		await boundedReal(releasedP, 'the client to be released after the deadline')
 
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'timeout')
-	assert.equal(commits, 0, 'COMMIT must not be sent after the deadline fired')
-	assert.equal(rollbacks, 0, 'no ROLLBACK either: teardown owns the connection on abort')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+		assert.equal(commits, 0, 'COMMIT must not be sent after the deadline fired')
+		assert.equal(rollbacks, 0, 'no ROLLBACK either: teardown owns the connection on abort')
+	} catch (err) {
+		failed = true
+		failure = err
+	} finally {
+		// Unblock the cb on every path: it only resumes on its abort signal, so a failure
+		// before deadline.fn() would otherwise leave bodyDoneP pending. Re-firing the already
+		// armed deadline is idempotent (settle and controller.abort guard against a second
+		// run), so this is always safe.
+		deadline?.fn()
+		try {
+			await boundedReal(bodyDoneP, 'the transaction body continuation to finish on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
+		try {
+			await boundedReal(releasedP, 'the client to be released on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
+	}
+	if (failed) throw failure
 })
 
 // review10 §2.1: exec() after the deadline must reject deterministically, not rely on the
 // socket teardown. A cb that ignores the abort and calls exec again after the deadline must
 // see a rejection (kind 'timeout'), not a statement run on the torn-down transaction.
-test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000 }, async (t) => {
+test('pg: exec inside a transaction rejects after the deadline', { timeout: 20_000 }, async (t) => {
 	const timers = captureTimers(t)
 	const queries: string[] = []
 	let releasedSig!: () => void
@@ -332,27 +362,56 @@ test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000
 		return undefined
 	}, 30)
 
-	// Gate the cb entry, then fire the deadline deterministically - no real 30 ms race.
-	await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
+	// The deadline arm is captured synchronously when execTxDynamic calls withTxTimeout, so
+	// it can be located (and, in cleanup, re-fired) without waiting for the cb to enter.
 	const deadline = timers.find((arm) => arm.ms === 30)
-	assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
-	deadline.fn()
-	const r = await rPromise
+	let failed = false
+	let failure: unknown
+	try {
+		// Gate the cb entry, then fire the deadline deterministically - no real 30 ms race.
+		await ready(rPromise, bodyEnteredP, 'the transaction body to enter before the deadline fires')
+		assert.ok(deadline, 'the 30ms deadline timer must be armed before the deadline fires')
+		deadline!.fn()
+		// Bound the wait so a regression that defers the timeout result cannot hang the
+		// suite (the test timeout is headroom, not the arbiter).
+		const r = await boundedReal(rPromise, 'the deadline to settle the transaction')
 
-	assert.equal(await execOutcome, true, 'exec after the deadline must reject with kind timeout')
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'timeout')
-	// The cb resolves execOutcome before it returns, and rPromise settled at the deadline;
-	// release() also fires at the deadline (teardown), so neither await proves the adapter's
-	// post-callback COMMIT/ROLLBACK decision has run - that continuation is still queued.
-	// Await the release (bounded) and then skip one real event-loop turn, so a late
-	// COMMIT/ROLLBACK lands in the journal before this comparison instead of after it.
-	await boundedReal(releasedP, 'the client to be released after the deadline teardown')
-	await new Promise<void>((resolve) => realSetTimeout(resolve, 0))
-	// The late exec() must have rejected before reaching the driver: only BEGIN ran, and
-	// the user's post-deadline statement never went out. Compare the whole log (not just
-	// a SELECT 1 absence) so an unexpected COMMIT/ROLLBACK is caught too.
-	assert.deepEqual(queries, ['BEGIN'], 'only BEGIN may reach the driver; the late exec and any commit/rollback must not')
+		// The cb resolves execOutcome before it returns; bound its wait so a cb that never
+		// observes its own exec() rejection fails here, not by hanging the suite.
+		assert.equal(await boundedReal(execOutcome, 'the late exec() to reject'), true, 'exec after the deadline must reject with kind timeout')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'timeout')
+		// The cb resolves execOutcome before it returns, and rPromise settled at the deadline;
+		// release() also fires at the deadline (teardown), so neither await proves the adapter's
+		// post-callback COMMIT/ROLLBACK decision has run - that continuation is still queued.
+		// Await the release (bounded) and then skip one real event-loop turn, so a late
+		// COMMIT/ROLLBACK lands in the journal before this comparison instead of after it.
+		await boundedReal(releasedP, 'the client to be released after the deadline teardown')
+		await new Promise<void>((resolve) => realSetTimeout(resolve, 0))
+		// The late exec() must have rejected before reaching the driver: only BEGIN ran, and
+		// the user's post-deadline statement never went out. Compare the whole log (not just
+		// a SELECT 1 absence) so an unexpected COMMIT/ROLLBACK is caught too.
+		assert.deepEqual(queries, ['BEGIN'], 'only BEGIN may reach the driver; the late exec and any commit/rollback must not')
+	} catch (err) {
+		failed = true
+		failure = err
+	} finally {
+		// Unblock the cb on every path: it only resumes on its abort signal, so a failure
+		// before deadline.fn() would otherwise leave execOutcome pending. Re-firing the
+		// already armed deadline is idempotent, so this is always safe.
+		deadline?.fn()
+		try {
+			await boundedReal(execOutcome, 'the late exec() outcome to settle on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
+		try {
+			await boundedReal(releasedP, 'the client to be released on cleanup')
+		} catch (cleanupErr) {
+			if (!failed) throw cleanupErr
+		}
+	}
+	if (failed) throw failure
 })
 
 // review3 follow-up (MaxListenersExceededWarning): the pool reuses the same PoolClient,
@@ -543,65 +602,113 @@ test('pg: execStream stops delivering rows after abort (direct adapter)', async 
 
 // review23 2.1: a parameterless multi-statement batch still buffers its result (the
 // simple-protocol row stream has no dependable set boundary), so an abort during the await
-// can still see the query resolve. The `done` guard skips the buffered rows, and the
-// guarded finish reports the abort instead of a success finish.
-test('pg: execStream suppresses buffered simple-protocol rows after abort', async (t) => {
-	let resolveQuery!: (value: unknown) => void
-	const gate = new Promise((resolve) => { resolveQuery = resolve })
-	let destroyed = 0
-	let released = 0
-	let releasedSig!: () => void
-	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
-	let queryStarted!: () => void
-	const queryP = new Promise<void>((resolve) => { queryStarted = resolve })
-	const fakeClient = {
-		on(): void {},
-		removeListener(): void {},
-		release(): void { released += 1; releasedSig() },
-		query: (): unknown => { queryStarted(); return gate },
-		connection: { stream: { destroy(): void { destroyed += 1 } } },
-	}
-	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
-
+// has two outcomes that must both end the call promptly with exactly one aborted finish:
+//  * the still-in-flight query is rejected by the socket teardown (the common case) - the
+//    call settles on the abort alone, never waiting for the driver, and
+//  * the result was buffered before the teardown, so the query resolves late - the `done`
+//    guard must drop the buffered rows instead of emitting a success finish.
+test('pg: execStream settles on abort for a buffered simple-protocol query', async (t) => {
 	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
-	const events: { kind: string; error?: { kind?: string } }[] = []
-	const abort = new AbortController()
-	const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
+	let currentClient: unknown = null
+	t.mock.method(Pool.prototype, 'connect', async () => currentClient as unknown as PoolClient)
 
-	let failed = false
-	let caught: unknown
-	try {
+	// Phase 1: the teardown rejects the in-flight query. The query's result gate is never
+	// opened, so the aborted call must settle on the abort alone - a regression that leaves
+	// it waiting for the driver hangs the bounded wait below instead of passing.
+	{
+		let rejectQuery!: (err: Error) => void
+		const gate = new Promise<never>((_resolve, reject) => { rejectQuery = reject })
+		let destroyed = 0
+		let released = 0
+		let releasedSig!: () => void
+		const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
+		let queryStarted!: () => void
+		const queryP = new Promise<void>((resolve) => { queryStarted = resolve })
+		currentClient = {
+			on(): void {},
+			removeListener(): void {},
+			release(): void { released += 1; releasedSig() },
+			query: (): unknown => { queryStarted(); return gate },
+			connection: { stream: { destroy(): void { destroyed += 1; rejectQuery(new Error('socket torn down')) } } },
+		}
+
+		const events: { kind: string; error?: { kind?: string } }[] = []
+		const abort = new AbortController()
+		const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
+
 		await ready(run, queryP, 'the buffered client.query(text) to be entered')
 		abort.abort(new Error('timeout'))
-		// The result was buffered before the socket was torn down, so the query still resolves.
-		resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
-		// Wait for the observable end of the late result's processing - the client release in
-		// the finally, which runs after the buffered result was handed to the done-guarded
-		// emission - and then assert the whole journal, not just per-kind counts.
-		await boundedReal(run, 'execStream to settle after the buffered result', 5_000)
-		await boundedReal(releasedP, 'the client to be released after the late result')
-		// release() can fire at cancellation before the late buffered result is fully
-		// processed; skip one real event-loop turn so the journal reflects every queued
-		// continuation before it is asserted.
-		await new Promise<void>((resolve) => realSetTimeout(resolve, 0))
+		await boundedReal(run, 'execStream to settle on the torn-down socket', 5_000)
+		await boundedReal(releasedP, 'the client to be released after the teardown')
 
-		assert.equal(released, 1, 'the client is released exactly once after the late result')
-		assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the whole journal is exactly one aborted finish')
-		assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
 		assert.equal(destroyed, 1, 'the socket is torn down on abort')
-	} catch (err) {
-		failed = true
-		caught = err
-	} finally {
-		// Open the gate on every path (a client.query() that arrives after a failed bounded
-		// wait must not block forever on the never-resolved barrier), abort so the stream
-		// tears down and settles, and bound the settle so a cleanup that cannot finish fails
-		// the wait instead of hanging the suite - the original assertion error still wins.
-		resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
-		abort.abort(new Error('timeout'))
-		await boundedReal(run, 'execStream to settle after the buffered result', 5_000).catch(() => {})
+		assert.equal(released, 1, 'the client is released exactly once')
+		assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the journal is exactly one aborted finish')
+		assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a socket error')
 	}
-	if (failed) throw caught
+
+	// Phase 2: the result was buffered before the teardown, so the query resolves late.
+	// Deliver it only after the abort has torn the socket down synchronously, then re-check
+	// the journal - the `done` guard must drop the rows and still report the abort.
+	{
+		let resolveQuery!: (value: unknown) => void
+		const gate = new Promise((resolve) => { resolveQuery = resolve })
+		let destroyed = 0
+		let released = 0
+		let releasedSig!: () => void
+		const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
+		let queryStarted!: () => void
+		const queryP = new Promise<void>((resolve) => { queryStarted = resolve })
+		currentClient = {
+			on(): void {},
+			removeListener(): void {},
+			release(): void { released += 1; releasedSig() },
+			query: (): unknown => { queryStarted(); return gate },
+			connection: { stream: { destroy(): void { destroyed += 1 } } },
+		}
+
+		const events: { kind: string; error?: { kind?: string } }[] = []
+		const abort = new AbortController()
+		const run = adapter.execStream('SELECT 1; SELECT 2', [], (e) => events.push(e), abort.signal)
+
+		let failed = false
+		let caught: unknown
+		try {
+			await ready(run, queryP, 'the buffered client.query(text) to be entered')
+			abort.abort(new Error('timeout'))
+			// The socket must be torn down on abort, synchronously, before any late result is
+			// handed over - otherwise the test would pass even if the abort kept waiting for
+			// the driver's response.
+			assert.equal(destroyed, 1, 'the socket is torn down on abort before the late result')
+			resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
+			// Wait for the observable end of the late result's processing - the client release
+			// in the finally, which runs after the buffered result was handed to the done-
+			// guarded emission - and then assert the whole journal, not just per-kind counts.
+			await boundedReal(run, 'execStream to settle after the buffered result', 5_000)
+			await boundedReal(releasedP, 'the client to be released after the late result')
+			// release() can fire at cancellation before the late buffered result is fully
+			// processed; skip one real event-loop turn so the journal reflects every queued
+			// continuation before it is asserted.
+			await new Promise<void>((resolve) => realSetTimeout(resolve, 0))
+
+			assert.equal(released, 1, 'the client is released exactly once after the late result')
+			assert.deepEqual(events.map((e) => e.kind), ['finish'], 'the whole journal is exactly one aborted finish')
+			assert.equal(events[0]!.error?.kind, 'aborted', 'the finish reports the abort, not a success')
+		} catch (err) {
+			failed = true
+			caught = err
+		} finally {
+			// Open the gate on every path (a client.query() that arrives after a failed
+			// bounded wait must not block forever on the never-resolved barrier), abort so the
+			// stream tears down and settles, and bound the settle so a cleanup that cannot
+			// finish fails the wait instead of hanging the suite - the original assertion error
+			// still wins.
+			resolveQuery([{ fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], rows: [{ n: 1 }], rowCount: null, command: 'SELECT' }])
+			abort.abort(new Error('timeout'))
+			await boundedReal(run, 'execStream to settle after the buffered result', 5_000).catch(() => {})
+		}
+		if (failed) throw caught
+	}
 })
 
 // scan-0002 #6: a consumer abort from inside the schema callback is synchronous - the

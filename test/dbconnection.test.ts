@@ -27,14 +27,21 @@ const enableTimers = (t: TestContext, apis: string[]): void => {
 	;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis })
 }
 
+// The real performance.now, captured at module load BEFORE any test replaces it (several
+// tests call t.mock.method(performance, 'now', ...)). waitFor's bound must follow neither a
+// mocked clock (which never advances) nor the system wall clock (Date.now), which a stepped-
+// backwards clock would stretch arbitrarily; the monotonic real timer does not have that hole.
+const realPerformanceNow = performance.now.bind(performance)
+
 // Wait until predicate() is true, yielding the event loop with real setImmediate turns and
-// bounded by wall-clock Date.now. setImmediate is never mocked (enableTimers mocks only the
-// listed timers), so this works both under mock timers and in plain tests; the wall-clock
-// bound makes a regression that never arms a timer fail fast instead of hanging the suite.
+// bounded by the real performance.now captured above. setImmediate is never mocked
+// (enableTimers mocks only the listed timers), so this works both under mock timers and in
+// plain tests; the bound makes a regression that never arms a timer fail fast instead of
+// hanging the suite.
 const waitFor = async (predicate: () => boolean, what: string, limitMs = 2_000): Promise<void> => {
-	const start = Date.now()
+	const start = realPerformanceNow()
 	while (!predicate()) {
-		if (Date.now() - start > limitMs) throw new Error(`timed out waiting for ${what}`)
+		if (realPerformanceNow() - start > limitMs) throw new Error(`timed out waiting for ${what}`)
 		await new Promise((resolve) => setImmediate(resolve))
 	}
 }
@@ -145,6 +152,8 @@ test('execStream rejects with a TypeError on a negative, NaN or infinite silence
 	for (const options of [
 		{ firstDataTimeoutMs: -1 },
 		{ firstDataTimeoutMs: 0.5 },
+		{ firstDataTimeoutMs: NaN },
+		{ firstDataTimeoutMs: Infinity },
 		{ idleTimeoutMs: -1 },
 		{ idleTimeoutMs: 0.5 },
 		{ idleTimeoutMs: NaN },
@@ -164,6 +173,8 @@ test('exec rejects with a TypeError on a negative, NaN or infinite silence timeo
 	for (const options of [
 		{ firstDataTimeoutMs: -1 },
 		{ firstDataTimeoutMs: 0.5 },
+		{ firstDataTimeoutMs: NaN },
+		{ firstDataTimeoutMs: Infinity },
 		{ idleTimeoutMs: -1 },
 		{ idleTimeoutMs: 0.5 },
 		{ idleTimeoutMs: NaN },
@@ -364,6 +375,10 @@ test('close() does not reject when a concurrent adapter load fails', async () =>
 	let factoryCalled!: () => void
 	const factoryCalledP = new Promise<void>((resolve) => { factoryCalled = resolve })
 	const loadGate = new Promise<never>((_, reject) => { rejectLoad = reject })
+	// Observe the load's rejection up front: it may reject before the factory signal is
+	// awaited below (or never run the factory at all), and the handler must already be in
+	// place so cleanup is safe regardless of how far the load got.
+	loadGate.catch(() => {})
 	// Replace the adapter factory with a controllable promise so the load is still in
 	// flight - not already failed - when close() runs. The factory signal proves the load
 	// has actually started before close() is called (a bare setImmediate would not).
@@ -375,30 +390,54 @@ test('close() does not reject when a concurrent adapter load fails', async () =>
 	// A rejection handler goes on immediately: an exec that rejects before the awaits below
 	// must not surface as an unhandledRejection while the test waits on the barriers.
 	execP.catch(() => {})
-	await settleWithin(factoryCalledP, 'the adapter factory to run') // the factory has run; the load is now in flight
-	const closeP = db.close() // must not reject; it waits on the in-flight load
-	// While the barrier is still closed close() must remain pending - a broken close() that
-	// returned immediately (ignoring the unfinished load) would settle here.
-	let closeSettled = false
-	// Mark settling in BOTH branches: a close() that rejects early must fail the "still
-	// waiting" check below, not be hidden by a success-only handler (which would also leak
-	// an unhandled rejection from the .then() child promise).
-	closeP.then(
-		() => { closeSettled = true },
-		() => { closeSettled = true },
-	)
+	let closeP: Promise<void> | undefined
+	let primaryError: unknown
+	let failed = false
 	try {
+		await settleWithin(factoryCalledP, 'the adapter factory to run') // the factory has run; the load is now in flight
+		closeP = db.close() // must not reject; it waits on the in-flight load
+		// While the barrier is still closed close() must remain pending - a broken close() that
+		// returned immediately (ignoring the unfinished load) would settle here.
+		let closeSettled = false
+		// Mark settling in BOTH branches: a close() that rejects early must fail the "still
+		// waiting" check below, not be hidden by a success-only handler (which would also leak
+		// an unhandled rejection from the .then() child promise).
+		closeP.then(
+			() => { closeSettled = true },
+			() => { closeSettled = true },
+		)
 		await flushMicrotasks()
 		assert.equal(closeSettled, false, 'close() must wait for the in-flight load, not return immediately')
+	} catch (e) {
+		primaryError = e
+		failed = true
 	} finally {
-		// Release the load barrier even if the intermediate check failed, so the pending
-		// exec/close promises below can settle instead of staying unresolved.
+		// Release the load barrier even if the factory never ran or the intermediate check
+		// failed, so the pending exec/close promises below can settle instead of staying
+		// unresolved.
 		rejectLoad(new Error('driver load failed'))
 	}
-	await settleWithin(closeP, 'close() to settle once the failed load is swallowed')
-	const r = await settleWithin(execP, 'exec() to settle on its own ({ ok: false, connect })')
+	// Boundedly await every operation that may have started, preserving the primary error:
+	// Promise.all would stop at the first rejection and could leave a still-pending closeP
+	// unawaited, so use allSettled. A cleanup error must not mask the primary assertion failure.
+	let r: TResult<TDbRes[], TDbError> | undefined
+	let closeFulfilled = closeP === undefined // trivially true when close() never got to run
+	try {
+		const settled = await settleWithin(
+			Promise.allSettled([execP, ...(closeP === undefined ? [] : [closeP])]),
+			'exec/close to settle once the failed load is swallowed',
+		)
+		const execSettled = settled[0]
+		if (execSettled.status === 'fulfilled') r = execSettled.value as TResult<TDbRes[], TDbError>
+		if (closeP !== undefined) closeFulfilled = settled[1].status === 'fulfilled'
+	} catch (cleanupError) {
+		if (!failed) throw cleanupError
+	}
+	if (failed) throw primaryError
+	assert.ok(r !== undefined, 'exec() must settle once the failed load is swallowed')
 	assert.equal(r.ok, false)
 	assert.equal(r.error?.kind, 'connect')
+	assert.equal(closeFulfilled, true, 'close() must settle without rejecting once the failed load is swallowed')
 })
 
 // review4 §2.9: rowsAffected/outParams may legally arrive with no preceding schema (a DML
@@ -966,17 +1005,21 @@ test('a second caller joins the in-flight ping instead of starting its own', asy
 
 	now = 31_000 // idle: the first call starts the ping and waits on it
 	const p1 = db.exec('SELECT 2', [])
-	const p2 = db.exec('SELECT 3', []) // a second call arrives mid-ping
 	p1.catch(() => {})
-	p2.catch(() => {})
 	// The second call must join the SAME in-flight ping, not run its query nor start a
 	// second probe: while the barrier is still closed exactly one probe is in flight and
 	// no user query has reached the adapter.
 	let both: [TResult<TDbRes[], TDbError>, TResult<TDbRes[], TDbError>] | undefined
+	let p2: Promise<TResult<TDbRes[], TDbError>> | undefined
 	let primaryError: unknown
 	let failed = false
 	try {
+		// Confirm the first caller's ping is actually in flight BEFORE the second call is
+		// launched: the scenario under test is "a new call joins the already-running check",
+		// which a second call fired too early would never exercise.
 		await settleWithin(started, 'the ping to be in flight')
+		p2 = db.exec('SELECT 3', []) // a second call arrives once the ping is already running
+		p2.catch(() => {})
 		await new Promise((resolve) => setImmediate(resolve))
 		assert.equal((db as unknown as { _probesInFlight: number })._probesInFlight, 1, 'exactly one ping in flight')
 		assert.deepEqual(calls, ['SELECT 1 AS p'], 'the second caller must wait on the shared ping, not run its query')
@@ -991,7 +1034,10 @@ test('a second caller joins the in-flight ping instead of starting its own', asy
 		// "both !== undefined" assertion.
 		releasePing() // the ping answers
 		try {
-			const settled = await settleWithin(Promise.allSettled([p1, p2]), 'the shared-ping callers to settle')
+			const settled = await settleWithin(
+				Promise.allSettled([p1, ...(p2 === undefined ? [] : [p2])]),
+				'the shared-ping callers to settle',
+			)
 			const values = settled.map((s) => (s.status === 'fulfilled' ? s.value : undefined))
 			if (values[0] !== undefined && values[1] !== undefined) {
 				both = [values[0] as TResult<TDbRes[], TDbError>, values[1] as TResult<TDbRes[], TDbError>]
@@ -1007,7 +1053,11 @@ test('a second caller joins the in-flight ping instead of starting its own', asy
 	assert.ok(both !== undefined, 'both callers must settle once the ping barrier opens')
 	assert.equal(both[0].ok, true)
 	assert.equal(both[1].ok, true)
-	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2', 'SELECT 3'], 'only one ping is shared by both callers')
+	// Exactly one ping is shared by both callers, and each user query runs exactly once after
+	// it. The relative order of the two user queries is not part of the contract (both merely
+	// wait on the same ping), so count them rather than imposing an order.
+	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'only one ping is shared by both callers')
+	assert.deepEqual([...calls.filter((q) => q !== 'SELECT 1 AS p')].sort(), ['SELECT 2', 'SELECT 3'], 'each user query runs exactly once after the shared ping')
 })
 
 // A cancellation that fires while the call waits on a shared ping must end the call as
@@ -1455,6 +1505,9 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	enableTimers(t, ['setTimeout'])
 	const calls: string[] = []
 	let resolveP1!: () => void
+	// The P1 release barrier is created BEFORE the request is launched, so it can be opened
+	// on the error path even if the adapter never reaches the P1 branch.
+	const p1Gate = new Promise<void>((r) => { resolveP1 = r })
 	let pingCount = 0
 	const db = new DbConnection({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
 	const dbAny = db as unknown as {
@@ -1472,7 +1525,7 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 			calls.push(query)
 			if (query === 'SELECT 1 AS p') {
 				pingCount++
-				if (pingCount === 1) { await new Promise<void>((r) => { resolveP1 = r }); return } // P1: hangs, no finish
+				if (pingCount === 1) { await p1Gate; return } // P1: hangs until released, no finish
 				if (pingCount === 2) { await new Promise<never>(() => {}) } // P2: hangs forever
 				cb({ kind: 'finish' }) // P3 and later: healthy
 				return
@@ -1486,31 +1539,49 @@ test('a late settle of an orphaned probe cannot release the next probe', async (
 	// P1: the first idle query pings, the ping hangs and times out, then its grace starts.
 	const armed20 = observeTimerRegistrations(20)
 	const armed60 = observeTimerRegistrations(60)
-	now = 31_000
-	const p1 = db.exec('SELECT 1', [])
-	p1.catch(() => {})
-	await waitFor(() => armed20() > 0, 'the P1 ping deadline timer to be armed')
-	t.mock.timers.tick(20) // P1 ping deadline fires, releasing the waiter
-	assert.equal((await settleWithin(p1, 'the query to run once the P1 deadline fires')).ok, true)
-	assert.equal(dbAny._probesInFlight, 1, 'P1 is in flight until its grace passes')
-	await waitFor(() => armed60() > 0, 'the P1 grace timer to be armed')
-	t.mock.timers.tick(60) // P1 grace expires
-	assert.equal(dbAny._probesInFlight, 0, 'P1 grace released its flight slot')
+	let primaryError: unknown
+	let failed = false
+	try {
+		now = 31_000
+		const p1 = db.exec('SELECT 1', [])
+		p1.catch(() => {})
+		await waitFor(() => armed20() > 0, 'the P1 ping deadline timer to be armed')
+		t.mock.timers.tick(20) // P1 ping deadline fires, releasing the waiter
+		assert.equal((await settleWithin(p1, 'the query to run once the P1 deadline fires')).ok, true)
+		assert.equal(dbAny._probesInFlight, 1, 'P1 is in flight until its grace passes')
+		await waitFor(() => armed60() > 0, 'the P1 grace timer to be armed')
+		t.mock.timers.tick(60) // P1 grace expires
+		assert.equal(dbAny._probesInFlight, 0, 'P1 grace released its flight slot')
 
-	// P2: a second idle query pings again; the ping hangs and times out but stays in flight
-	// (its grace has not passed yet).
-	now = 70_000
-	const p2 = db.exec('SELECT 2', [])
-	p2.catch(() => {})
-	await waitFor(() => armed20() >= 2, 'the P2 ping deadline timer to be armed')
-	t.mock.timers.tick(20) // P2 ping deadline fires, releasing the waiter
-	assert.equal((await settleWithin(p2, 'the query to run once the P2 deadline fires')).ok, true)
-	assert.equal(dbAny._probesInFlight, 1, 'P2 is in flight')
+		// P2: a second idle query pings again; the ping hangs and times out but stays in flight
+		// (its grace has not passed yet).
+		now = 70_000
+		const p2 = db.exec('SELECT 2', [])
+		p2.catch(() => {})
+		await waitFor(() => armed20() >= 2, 'the P2 ping deadline timer to be armed')
+		t.mock.timers.tick(20) // P2 ping deadline fires, releasing the waiter
+		assert.equal((await settleWithin(p2, 'the query to run once the P2 deadline fires')).ok, true)
+		assert.equal(dbAny._probesInFlight, 1, 'P2 is in flight')
 
-	// P1 finally settles, late. It must not release P2's slot.
-	resolveP1()
-	await flushMicrotasks()
-	assert.equal(dbAny._probesInFlight, 1, 'P1 late settle must not release P2 flight slot')
+		// P1 finally settles, late. It must not release P2's slot.
+		resolveP1()
+		await flushMicrotasks()
+		assert.equal(dbAny._probesInFlight, 1, 'P1 late settle must not release P2 flight slot')
+	} catch (e) {
+		primaryError = e
+		failed = true
+	} finally {
+		// Open P1's barrier unconditionally even if a check above failed, so its adapter call
+		// settles (and its per-probe bookkeeping is released) before the mocks are restored.
+		// A cleanup error must not mask the primary assertion failure.
+		resolveP1()
+		try {
+			await flushMicrotasks()
+		} catch (cleanupError) {
+			if (!failed) throw cleanupError
+		}
+	}
+	if (failed) throw primaryError
 
 	// P3 must not start while P2 is still in flight: the next query runs without a ping.
 	now = 100_000
@@ -1607,15 +1678,20 @@ test('a finish followed by a reject keeps the first (successful) outcome', async
 		primaryError = e
 		failed = true
 	} finally {
-		// Release the adapter's gate even if a check failed, so its pending reject settles before
-		// the mocks are restored. A cleanup error must not mask the primary assertion failure.
+		// Release the adapter's gate even if a check failed, so its pending reject settles
+		// before the mocks are restored, and boundedly await the rejection handling (the slot
+		// release) on BOTH the success and failure paths. A cleanup error must not mask the
+		// primary assertion failure.
 		releaseReject()
+		try {
+			await waitFor(() => (db as unknown as { _active: number })._active === 0, 'the adapter rejection to be handled')
+		} catch (cleanupError) {
+			if (!failed) throw cleanupError
+		}
 	}
 	if (failed) throw primaryError
-	// Now let the adapter reject. The rejection must be handled (its slot released) without
-	// re-answering the already-published finish. Wait for the slot to go back - the
-	// observable effect of the run.then rejection handler - then assert no second finish.
-	await waitFor(() => (db as unknown as { _active: number })._active === 0, 'the adapter rejection to be handled')
+	// The adapter's reject was handled (its slot released) without re-answering the already-
+	// published finish: there is still exactly one finish.
 	assert.equal(countFinishes(events), 1, 'the late reject must not emit a second finish')
 })
 
@@ -1636,15 +1712,37 @@ test('a consumer callback that throws on finish still yields a single finish', a
 
 test('a late finish after a timeout does not re-answer the timeout outcome', async (t) => {
 	let lateFinish!: () => void
+	// The release barrier is created BEFORE the request is launched, so the adapter can be
+	// released on the error path even if the timeout check itself regresses.
+	const gate = new Promise<void>((resolve) => { lateFinish = resolve })
 	const db = quietDb(t, async (_q, _p, cb) => {
-		await new Promise<void>((resolve) => { lateFinish = () => { cb({ kind: 'finish' }); resolve() } })
+		await gate // hold the adapter; it emits its finish only once released, after the timeout
+		cb({ kind: 'finish' })
 	})
 	const events: TDbStreamEvent[] = []
-	await settleWithin(db.execStream('SELECT X', [], (e) => events.push(e), { firstDataTimeoutMs: 50 }), 'the query to time out on the first-data deadline')
-	assert.equal(countFinishes(events), 1)
-	assert.equal((events[0] as { error: TDbError }).error.kind, 'timeout')
-	lateFinish() // the adapter finally emits its finish, after the timeout already won
-	await new Promise((resolve) => setTimeout(resolve, 0))
+	let primaryError: unknown
+	let failed = false
+	try {
+		await settleWithin(db.execStream('SELECT X', [], (e) => events.push(e), { firstDataTimeoutMs: 50 }), 'the query to time out on the first-data deadline')
+		assert.equal(countFinishes(events), 1)
+		assert.equal((events[0] as { error: TDbError }).error.kind, 'timeout')
+	} catch (e) {
+		primaryError = e
+		failed = true
+	} finally {
+		// Open the adapter's barrier even if the timeout check failed, and boundedly await the
+		// late finish handling (the slot release) before the mocks are restored. A cleanup
+		// error must not mask the primary assertion failure.
+		lateFinish()
+		try {
+			await waitFor(() => (db as unknown as { _active: number })._active === 0, 'the adapter late finish to be handled')
+		} catch (cleanupError) {
+			if (!failed) throw cleanupError
+		}
+	}
+	if (failed) throw primaryError
+	// The adapter emitted its finish after the timeout already won: it must be swallowed,
+	// not published as a second finish.
 	assert.equal(countFinishes(events), 1, 'the late finish must be swallowed, not published twice')
 })
 

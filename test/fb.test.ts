@@ -140,11 +140,16 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	let attachStarted!: () => void
 	const attachEntered = new Promise<void>((resolve) => { attachStarted = resolve })
 	const fakeConn = { _isDetach: false, _retry_connection_id: undefined, _socket: { destroy: () => { destroyed += 1 } } }
+	// Saved so an unfinished attach can be settled in the finally below (#68): if an
+	// assertion above throws before the connect timeout fires, the attach stays stuck and
+	// must be completed through its own callback before node:test restores the mocks.
+	let savedCb!: (err: unknown, db: unknown) => void
 
-	t.mock.method(fbLive, 'attach', () => {
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
 		// node-firebird assigns the in-flight Connection synchronously; never call cb so
 		// the attach stays stuck until the connect timeout tears the socket. Signal that
 		// attach() ran (arming the connectTimeout timer) before the deadline is fired.
+		savedCb = cb
 		fbLive.connection = fakeConn
 		attachStarted()
 	})
@@ -152,23 +157,38 @@ test('fb: a stuck attach is cut off by connectTimeout', async (t) => {
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 500 } as TConnFb)
 	let settled = false
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') }).then((r) => { settled = true; return r })
+	p.catch(() => {}) // handled at launch (#67): the result await comes only after the barrier waits
 
-	// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
-	// that never runs fails the test instead of hanging it), then for the connect-timeout
-	// timer to actually be armed with the 500ms delay.
-	await bounded(attachEntered, 'attach() to be called')
-	await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
-	const firstArm = timers[0]
-	assert.ok(firstArm, 'the connect-timeout timer must have been armed before the deadline fires')
-	assert.equal(firstArm.ms, 500, 'the connect timeout must be armed with 500ms')
+	let failed = false
+	let caught: unknown
+	try {
+		// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
+		// that never runs fails the test instead of hanging it), then for the connect-timeout
+		// timer to actually be armed with the 500ms delay.
+		await bounded(attachEntered, 'attach() to be called')
+		await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
+		const firstArm = timers[0]
+		assert.ok(firstArm, 'the connect-timeout timer must have been armed before the deadline fires')
+		assert.equal(firstArm.ms, 500, 'the connect timeout must be armed with 500ms')
 
-	// The attach must stay stuck until the deadline fires; then the timeout rips the socket.
-	assert.equal(settled, false, 'the attach must stay stuck until the deadline')
-	firstArm.fn()
-	const r = await bounded(p, 'the connect timeout to settle the call')
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'connect')
-	assert.equal(destroyed, 1, 'the connect timeout must rip the stuck socket')
+		// The attach must stay stuck until the deadline fires; then the timeout rips the socket.
+		assert.equal(settled, false, 'the attach must stay stuck until the deadline')
+		firstArm.fn()
+		const r = await bounded(p, 'the connect timeout to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'connect')
+		assert.equal(destroyed, 1, 'the connect timeout must rip the stuck socket')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		// Finish an attach an earlier assertion left stuck (never called back) and bound the
+		// wait so the attach settles before node:test restores the mocks (#68); a cleanup
+		// wait failure is secondary to the primary assertion error.
+		if (!settled && savedCb) savedCb(new Error('fb: test cleanup: attach finished without its timeout'), undefined)
+		await bounded(p, 'the stuck attach to settle on cleanup').catch(() => {})
+	}
+	if (failed) throw caught
 })
 
 // node-firebird stores the in-flight Connection on one global (exports.connection); the
@@ -231,6 +251,8 @@ test('fb: a connect timeout tears down its own socket, not a concurrent attach',
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const a = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
 	const b = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
+	a.catch(() => {}) // handled at launch (#67): the result await comes only after the barrier waits
+	b.catch(() => {})
 
 	let failed = false
 	let caught: unknown
@@ -303,30 +325,49 @@ test('fb: an attach that completes after the timeout drops the connection', asyn
 
 	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 50 } as TConnFb)
 	const p = adapter.execTxDynamic(async () => { throw new Error('body must not run') })
+	p.catch(() => {}) // handled at launch (#67): the result await comes only after the barrier waits
 
-	// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
-	// that never runs fails loudly), then confirm the connect-timeout timer was armed with
-	// the 50ms delay before firing it.
-	await bounded(attachEntered, 'attach() to be called')
-	await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
-	const firstArm = timers[0]
-	assert.ok(firstArm, 'the connect-timeout timer must be armed before the deadline fires')
-	assert.equal(firstArm.ms, 50, 'the connect timeout must be armed with 50ms')
+	let failed = false
+	let caught: unknown
+	let timeoutFired = false
+	try {
+		// Wait for the explicit signal that attach() ran (bounded by a real timer so a mock
+		// that never runs fails loudly), then confirm the connect-timeout timer was armed with
+		// the 50ms delay before firing it.
+		await bounded(attachEntered, 'attach() to be called')
+		await waitFor(() => timers.length >= 1, 'the connect-timeout timer to be armed')
+		const firstArm = timers[0]
+		assert.ok(firstArm, 'the connect-timeout timer must be armed before the deadline fires')
+		assert.equal(firstArm.ms, 50, 'the connect timeout must be armed with 50ms')
 
-	firstArm.fn() // the connect timeout fires; the attach is now settled
-	const r = await bounded(p, 'the connect timeout to settle the call')
-	assert.equal(r.ok, false)
-	if (!r.ok) assert.equal(r.error.kind, 'connect')
-	// the attach now completes late, with an open socket
-	fakeDbConn._socket = { destroy: () => { dropped += 1 } }
-	savedCb(null, { connection: fakeDbConn })
-	assert.equal(dropped, 1, 'the late connection must be dropped, not leaked')
+		firstArm.fn() // the connect timeout fires; the attach is now settled
+		timeoutFired = true
+		const r = await bounded(p, 'the connect timeout to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'connect')
+		// the attach now completes late, with an open socket
+		fakeDbConn._socket = { destroy: () => { dropped += 1 } }
+		savedCb(null, { connection: fakeDbConn })
+		assert.equal(dropped, 1, 'the late connection must be dropped, not leaked')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		// Fire the connect timeout if an earlier assertion threw before it did, so the
+		// stuck attach settles before node:test restores the mocks (#68); a cleanup wait
+		// failure is secondary to the primary assertion error.
+		if (!timeoutFired) timers[0]?.fn()
+		await bounded(p, 'the stuck attach to settle on cleanup').catch(() => {})
+	}
+	if (failed) throw caught
 })
 
-// A driver callback that answers with neither an error nor a connection (a broken/odd
-// release) must not crash inside the driver's own callback: dropConnection() would read
-// `.connection` of undefined and throw a TypeError there.
-test('fb: an attach that answers without an error and without a db does not throw', async (t) => {
+// A driver callback that answers `cb(null, undefined)` AFTER the connect timeout already
+// settled (a broken/odd release) must be ignored, not crash inside the driver's own
+// callback: the settled branch of attach() is a no-op that must not read `.connection` of
+// undefined and throw a TypeError there. The companion test below covers the same answer
+// on an ACTIVE attach (before any deadline).
+test('fb: a late attach answer without an error and without a db does not throw', async (t) => {
 	guardFbConnection(t)
 	let savedCb!: (err: unknown, db: unknown) => void
 	let attached = false
@@ -350,6 +391,25 @@ test('fb: an attach that answers without an error and without a db does not thro
 	// The late answer carries no error and no connection: the `settled` branch must
 	// simply do nothing instead of calling dropConnection(undefined).
 	assert.doesNotThrow(() => savedCb(null, undefined))
+})
+
+// A driver that answers `cb(null, undefined)` on an ACTIVE attach (before any deadline)
+// has handed back nothing to attach to: the adapter must reject with a 'connect' error at
+// once and never run the transaction body. The companion test above covers the same answer
+// arriving AFTER the timeout (the no-op settled branch).
+test('fb: an active attach that answers without an error and without a db fails as connect', async (t) => {
+	guardFbConnection(t)
+	let bodyRan = false
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		cb(null, undefined)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p', connectTimeout: 30 } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async () => { bodyRan = true; throw new Error('body must not run') }), 'the active attach to fail as connect')
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'connect')
+	assert.equal(bodyRan, false, 'the transaction body must not run when the active attach answers without a db')
 })
 
 // review3 4.20 (second half): aborting during an in-flight attach must rip the socket at
