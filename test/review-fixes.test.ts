@@ -73,7 +73,7 @@ test('withTxTimeout: an external abort before the commit phase keeps the plain A
 // --- 3. Deadlines above the setTimeout range are rejected ---------------------------------
 
 test('assertTimeoutMs rejects a deadline above the setTimeout 32-bit limit', async () => {
-	assert.throws(() => assertTimeoutMs('x', 2_147_483_648), { name: 'TypeError', message: /non-negative finite number of milliseconds/ })
+	assert.throws(() => assertTimeoutMs('x', 2_147_483_648), { name: 'TypeError', message: /non-negative integer number of milliseconds/ })
 	assert.doesNotThrow(() => assertTimeoutMs('x', 2_147_483_647))
 	const db = new DbConnection(pgConn())
 	await assert.rejects(() => db.execStream('SELECT 1', [], () => {}, { firstDataTimeoutMs: 2_147_483_648 }), TypeError)
@@ -273,7 +273,7 @@ test('pg: a COMMIT answered with the ROLLBACK tag is reported as a tx error', as
 	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
 
 	const adapter = new PgAdapter(pgConn())
-	const r = await adapter.execTxDynamic(async () => {})
+	const r = await withWatchdog(adapter.execTxDynamic(async () => {}), 2_000, 'the transaction did not settle in time')
 	assert.equal(r.ok, false)
 	if (!r.ok) {
 		assert.equal(r.error.kind, 'tx')
@@ -300,14 +300,14 @@ test('pg: a saved exec rejects after the callback returns without touching the d
 
 	const adapter = new PgAdapter(pgConn())
 	let saved: ((query: string, params: unknown[]) => Promise<unknown>) | undefined
-	const r = await adapter.execTxDynamic(async (exec) => {
+	const r = await withWatchdog(adapter.execTxDynamic(async (exec) => {
 		saved = exec as unknown as (query: string, params: unknown[]) => Promise<unknown>
-	})
+	}), 2_000, 'the transaction did not settle in time')
 	assert.equal(r.ok, true)
 	const afterCommit = queries.length // BEGIN + COMMIT already sent
 	let lateErr: unknown
 	try {
-		await saved!('SELECT 1', [])
+		await withWatchdog(saved!('SELECT 1', []), 2_000, 'a saved exec must reject in time')
 		assert.fail('a late exec must reject')
 	} catch (err) {
 		lateErr = err
@@ -364,6 +364,8 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 	// Track settlement so a transaction that completes before COMMIT is entered can be
 	// flagged as a bug: the probe below only means something while COMMIT is in flight.
 	void run.then(() => { runSettled = true }, () => { runSettled = true })
+	let bodyFailed = false
+	let bodyErr: unknown = null
 	try {
 		// Wait until COMMIT has been issued, signalled by the mock rather than polled over
 		// an arbitrary number of setImmediate() turns, and bounded so a broken adapter
@@ -380,12 +382,28 @@ test('pg: a saved exec rejects while COMMIT is in flight, without touching the d
 		}
 		assert.equal((lateErr as { kind?: string }).kind, 'tx')
 		assert.equal(queries.length, before, 'the in-commit call must not reach the driver')
+	} catch (err) {
+		// A body may throw null/undefined, so a separate flag (not bodyErr != null) tells
+		// apart a successful body from one that failed with a nullish value.
+		bodyFailed = true
+		bodyErr = err
+		throw err
 	} finally {
 		// Open the COMMIT barrier and wait for the transaction to finish, so the mock is
 		// never restored while a still-running COMMIT holds the fake client. Bounded so a
-		// stuck COMMIT fails the test instead of hanging it.
-		releaseCommit()
-		await withWatchdog(run, 2_000, 'the transaction did not finish after the COMMIT barrier was opened')
+		// stuck COMMIT fails the test instead of hanging it. A cleanup failure must not
+		// mask the body's own failure: when both fail, aggregate them like withScratchDrop.
+		let cleanupErr: unknown = null
+		try {
+			releaseCommit()
+			await withWatchdog(run, 2_000, 'the transaction did not finish after the COMMIT barrier was opened')
+		} catch (err) {
+			cleanupErr = err
+		}
+		if (cleanupErr != null) {
+			if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and transaction cleanup both failed')
+			throw cleanupErr
+		}
 	}
 	const r = await run
 	assert.equal(r.ok, true)

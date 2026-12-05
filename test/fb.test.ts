@@ -75,6 +75,7 @@ test('fb: Buffer round-trips through a BLOB column', { skip }, async () => {
 		await withScratchDrop(db, `DROP TABLE ${table}`, async () => {
 			const ins = await db.exec(`INSERT INTO ${table} (id, data) VALUES (1, :d)`, [{ name: 'd', value: Buffer.from('hello blob') }])
 			assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
+			if (!ins.ok) return
 			const sel = await db.exec(`SELECT data FROM ${table} WHERE id = 1`, [])
 			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
 			if (!sel.ok) return
@@ -93,16 +94,20 @@ test('fb: bigint round-trips exactly with numericMode string', { skip }, async (
 		const created = await db.exec(`CREATE TABLE ${table} (id INTEGER, n BIGINT)`, [])
 		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
 		if (!created.ok) return
-		await withScratchDrop(db, `DROP TABLE ${table}`, async () => {
+		const row = await withScratchDrop(db, `DROP TABLE ${table}`, async () => {
 			const big = 9007199254740993n // 2^53 + 1, not exactly representable as a Number
 			const ins = await db.exec(`INSERT INTO ${table} (id, n) VALUES (1, :n)`, [{ name: 'n', value: big }])
 			assert.equal(ins.ok, true, ins.ok ? '' : ins.error.message)
+			if (!ins.ok) return undefined
 			const sel = await db.exec(`SELECT n FROM ${table} WHERE id = 1`, [])
 			assert.equal(sel.ok, true, sel.ok ? '' : sel.error.message)
-			if (!sel.ok) return
-			const row = sel.result[0]!.rows[0] as Record<string, unknown>
-			assert.equal(Object.values(row)[0], '9007199254740993')
+			if (!sel.ok) return undefined
+			return sel.result[0]!.rows[0] as Record<string, unknown>
 		})
+		// A soft early-return (undefined) means the INSERT/SELECT never produced a row and
+		// must fail the test; a cleanup DROP error is surfaced by withScratchDrop itself.
+		assert.notEqual(row, undefined, 'the INSERT must succeed so the SELECT can read the value back')
+		assert.equal(Object.values(row!)[0], '9007199254740993')
 	} finally {
 		await db.close()
 	}

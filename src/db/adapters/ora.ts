@@ -326,11 +326,17 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 	for (const p of params) {
 		// Bind the value under every spelling the query actually uses: unquoted :V and :v
 		// (the same folded name) both resolve the param case-insensitively, while a quoted
-		// :"Name" resolves only the exact spelling. The two kinds are resolved independently
-		// so a param never binds the wrong placeholder kind.
+		// :"Name" resolves only the exact spelling and must keep its quotes - oracledb needs
+		// the quoted key to reach the case-preserved variable (a stripped key folds to upper
+		// and raises NJS-097). The two kinds are resolved independently so a param never
+		// binds the wrong placeholder kind, and a param that exactly matches a quoted name is
+		// spoken for by that quoted placeholder (it does not also bind the case-insensitive
+		// unquoted spelling).
+		const spokenFor = usedQuoted.has(p.name)
 		for (const usedName of usedQuoted) {
-			if (p.name === usedName) binds[usedName] = oraBind(p)
+			if (p.name === usedName) binds[`"${usedName.replace(/"/g, '""')}"`] = oraBind(p)
 		}
+		if (spokenFor) continue
 		for (const usedName of usedUnquoted) {
 			if (p.name.toUpperCase() === usedName.toUpperCase()) binds[usedName] = oraBind(p)
 		}

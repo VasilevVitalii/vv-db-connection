@@ -38,7 +38,12 @@ export async function loadConnections(): Promise<Record<TProvider, TConnectionPa
 		if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
 		throw err
 	}
-	const c = JSON.parse(raw) as TConnectRaw
+	const parsed: unknown = JSON.parse(raw)
+	if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		const got = parsed === null ? 'null' : Array.isArray(parsed) ? 'an array' : `a ${typeof parsed}`
+		throw new Error(`invalid .connect.json: expected a JSON object of providers, got ${got}`)
+	}
+	const c = parsed as TConnectRaw
 	// Validate the parsed shape so a malformed .connect.json fails loudly with the provider
 	// and field named, instead of surfacing later as a misleading socket error: a string port
 	// would make reachable() reject the promise rather than answer false, and a missing

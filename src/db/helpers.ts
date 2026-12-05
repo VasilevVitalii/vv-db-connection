@@ -394,13 +394,14 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 // Validates a timeout option: undefined and 0 are the "no deadline" sentinel, anything
-// else must be a finite non-negative number of milliseconds within the range setTimeout
+// else must be a non-negative integer number of milliseconds within the range setTimeout
 // actually honours. A negative value would fire the timer at once, NaN too, Infinity would
-// disable it and a value above MAX_TIMEOUT_MS is clamped to 1 ms - none is a meaningful
-// deadline. Throws a TypeError naming the option, so the caller fails as the programming
-// error it is instead of getting "instant" or "never".
+// disable it, a value above MAX_TIMEOUT_MS is clamped to 1 ms and a fractional value is
+// truncated by setTimeout to a different deadline - none is a meaningful deadline. Throws
+// a TypeError naming the option, so the caller fails as the programming error it is
+// instead of getting "instant" or "never".
 export function assertTimeoutMs(label: string, ms: number | undefined): void {
-	if (ms !== undefined && ms !== 0 && (!Number.isFinite(ms) || ms < 0 || ms > MAX_TIMEOUT_MS)) {
-		throw new TypeError(`${label} must be a non-negative finite number of milliseconds not exceeding ${MAX_TIMEOUT_MS}, got ${ms}`)
+	if (ms !== undefined && ms !== 0 && (!Number.isInteger(ms) || ms < 0 || ms > MAX_TIMEOUT_MS)) {
+		throw new TypeError(`${label} must be a non-negative integer number of milliseconds not exceeding ${MAX_TIMEOUT_MS}, got ${ms}`)
 	}
 }

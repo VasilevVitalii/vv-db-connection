@@ -243,7 +243,7 @@ A parameter's SQL type is normally inferred from its JS `value`. To pin the exac
 
 ```ts
 { name: 'at', value: new Date(), type: 'DateTime2' } // mssql: DateTime2, not the precision-losing DateTime
-{ name: 'n',  value: '0123',      type: 'NUMBER' }    // oracle: number, not a string
+{ name: 'n',  value: 123,         type: 'NUMBER' }    // oracle: number (a string value would fail the bind with NJS-011)
 ```
 
 `type` is honoured by MSSQL (`sql.TYPES` names) and Oracle (`VARCHAR2`, `NVARCHAR2`, `CHAR`, `NUMBER`, `DATE`, `TIMESTAMP`, `CLOB`, `BLOB`, `RAW`, `BOOLEAN`, `JSON`). PostgreSQL and Firebird infer from the JS value and ignore it. An unknown type name throws before the query is sent in MSSQL and Oracle (the adapters that map `type`); PostgreSQL and Firebird never read it, so nothing is thrown there.

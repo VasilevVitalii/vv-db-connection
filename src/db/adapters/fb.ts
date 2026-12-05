@@ -196,11 +196,16 @@ export function execBlockBodyAt(query: string, skip?: (s: string, i: number) => 
 	let depth = 0
 	let i = 0
 	while (i < query.length) {
+		// Skip a SQL atom BEFORE reading parentheses: a '(' or ')' inside a string literal,
+		// quoted identifier, comment or masked-comment token in the header must not move the
+		// depth, or a ')' inside a literal would close the header's own parenthesis and the
+		// body AS would be misread as still inside the header (its :name then rewritten as a
+		// parameter). Only parentheses in real code change the depth.
+		const j = skipSqlAtom(query, i, skip)
+		if (j >= 0) { i = j; continue }
 		const c = query[i]
 		if (c === '(') { depth++; i++; continue }
 		if (c === ')') { depth--; i++; continue }
-		const j = skipSqlAtom(query, i, skip)
-		if (j >= 0) { i = j; continue }
 		if (depth === 0 && (c === 'A' || c === 'a') && !/[\w]/.test(query[i - 1] ?? '') && /^as\b/i.test(query.slice(i))) return i
 		i++
 	}

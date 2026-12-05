@@ -414,12 +414,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// settle is guarded by `done`, so a later 'error'/'done' cannot double-fire.
 			// Mocks using the callback-only shape return undefined - guard the chain.
 			try {
-				request.query(q)?.catch((err: unknown) => settle(toDbError(err, 'query')))
+				request.query(q)?.catch((err: unknown) => {
+					settle(toDbError(err, 'query'))
+					// A rejection with no 'error'/'done' event leaves the borrowed connection
+					// held (the driver never releases it), stranding the pool slot; hard-stop it
+					// through the same path as the 'error' handler. `done` is already set by
+					// settle(), so a re-emitted 'error' from conn.close() cannot loop back here.
+					hardStop()
+				})
 			} catch (err) {
 				// query() can throw synchronously (not just return a rejecting promise); the
 				// catch chain above would miss that. Route it through settle() so the abort
-				// listener is removed and a later abort cannot double-finish the stream.
+				// listener is removed and a later abort cannot double-finish the stream. The
+				// request may already have borrowed a connection before throwing - hard-stop it
+				// so the slot is released, same as the rejecting-promise path.
 				settle(toDbError(err, 'query'))
+				hardStop()
 			}
 		})
 	}

@@ -114,6 +114,7 @@ export function dbUser(c: TConnectionParam): string {
 		// so adding a kind without a case above becomes a compile error.
 		default: {
 			const _never: never = c
+			void _never
 			return ''
 		}
 	}

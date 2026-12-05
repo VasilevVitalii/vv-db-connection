@@ -67,8 +67,9 @@ export type TDbError = {
 	kind: TDbErrorKind
 	// The underlying Error's stack, when the failure came from a real Error object (a
 	// driver throw). Synthetic errors (a deadline, a missing driver) carry none, so the
-	// field stays optional - but a consumer's `catch (e) { e.stack }` now works for a
-	// query failure inside a transaction.
+	// field stays optional. Read it from a narrowed error: `if (!res.ok) res.error.stack`.
+	// A bare `catch (e) { e.stack }` does not compile under useUnknownInCatchVariables,
+	// where the caught value is `unknown` until narrowed.
 	stack?: string
 }
 
@@ -129,9 +130,10 @@ export type TDbTxCb<T = void> = (exec: TDbTxExec, signal: AbortSignal) => Promis
 // consumer event handler). The adapter itself contains only the finish handler's throw -
 // row/schema/rowsAffected/outParams handlers are not contained, see execStream below. An adapter may be
 // built directly only for tests/mocks or by code that re-implements those guarantees
-// itself. Validation (connectTimeout, Oracle pool sizing) is deliberately duplicated in
-// each adapter's constructor so a directly-constructed adapter rejects bad config before
-// its driver is loaded, exactly as DbConnection does.
+// itself. Validation of the connection settings (connect timeout, Oracle pool sizing,
+// Firebird numericMode, and any other driver-specific knob) is deliberately duplicated
+// in each adapter's constructor so a directly-constructed adapter rejects bad config
+// before its driver is loaded, exactly as DbConnection does.
 export interface IDbAdapter {
 	versionQuery(): string
 	// A second query to try when versionQuery() is not reachable (Oracle: v$version is

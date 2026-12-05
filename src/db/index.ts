@@ -653,10 +653,12 @@ export class DbConnection {
 						// A finish error landing after onCommitting (the COMMIT may already have
 						// been applied) must not surface as a plain query/timeout/abort a retry
 						// loop would re-run: remap it to the ambiguous commit outcome, symmetric
-						// with the promise-rejection path. The adapter's own classified commit
-						// outcomes stay as-is: kind 'tx' (a confirmed rollback or
-						// COMMIT_ABORTED/COMMIT_TIMEOUT) and any COMMIT_* code.
-						if (committing && endError && endError.kind !== 'tx' && !endError.code?.startsWith('COMMIT_')) {
+						// with the promise-rejection path. Only an explicitly classified COMMIT
+						// outcome stays as-is (COMMIT_ABORTED/COMMIT_TIMEOUT/COMMIT_ROLLED_BACK):
+						// a bare kind 'tx' is not enough, since a non-COMMIT tx error (e.g. a lost
+						// connection the adapter labels "not committed") is still an unknown
+						// outcome once COMMIT has started.
+						if (committing && endError && !endError.code?.startsWith('COMMIT_')) {
 							endError = commitFailedError(endError)
 						}
 						endMark = endError && { kind: endError.kind, code: endError.code }
@@ -674,7 +676,7 @@ export class DbConnection {
 					// fb sequentially). A throw here would otherwise reach the driver's
 					// EventEmitter and become an uncaughtException or corrupt the driver, so it
 					// is caught and turned into the error of the final finish.
-					invokeConsumer(callback, event, (err) => {
+					invokeConsumer(callback, event.kind === 'finish' ? { kind: 'finish', error: endError } : event, (err) => {
 						// A late rejection - a consumer returning a thenable despite the sync-observer
 						// contract - must not abort a query already inside COMMIT: the COMMIT outcome is
 						// the adapter's to report, and a consumer error here is not evidence the COMMIT

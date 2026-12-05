@@ -588,7 +588,10 @@ export class PgAdapter implements IDbAdapterInternal {
 				client.release(false)
 				return { ok: false, error: abortError(signal.reason) }
 			}
-			signal.addEventListener('abort', teardown, { once: true })
+			// addAbortListener (not addEventListener): a previously-registered listener on the
+			// same signal can call stopImmediatePropagation() and silently cancel this one. The
+			// returned disposer releases the subscription in the finally below.
+			const disposeTeardown = addAbortListener(signal, teardown)
 			try {
 				await client.query('BEGIN')
 				// BEGIN may have resolved after the deadline fired mid-await: teardown already
@@ -829,7 +832,7 @@ export class PgAdapter implements IDbAdapterInternal {
 				await rollback()
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {
-				signal.removeEventListener('abort', teardown)
+				disposeTeardown()
 				disposeLink()
 				client.removeListener('error', onError)
 				// Same as execStream: a client whose socket was ripped emits 'error' later,
