@@ -1479,3 +1479,138 @@ test('execTxDynamic cuts a statement silent from the start (watchdog armed at se
 	}
 	if (cleanupFailed) throw cleanupErr
 })
+
+// scan-20261205-0012 #12: forceReleaseTx marked the borrow "handled" (releasedConn)
+// BEFORE the socket teardown succeeded. When both socket.destroy() and close() threw, the
+// connection was never torn down yet the mark was already set, so the begin() settle
+// re-release skipped it and pool.close() could wait forever on a connection that was never
+// returned. The mark must be set only after exclusion succeeds, and each teardown step must
+// be retried, so a later force-release still tears the connection down.
+test('forceReleaseTx retries a refused teardown on the begin() settle re-release', async (t) => {
+	let destroyed = 0
+	let closed = 0
+	let released = 0
+	// destroy() refuses the first two attempts (both retries of the first force-release
+	// during teardown), then succeeds on the re-release; close() always refuses.
+	const connObj = {
+		socket: { destroy: () => { destroyed += 1; if (destroyed <= 2) throw new Error('destroy refused') } },
+		close: () => { closed += 1; throw new Error('close refused') },
+	}
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.ConnectionPool.prototype as unknown as { release(c: unknown): void }, 'release', () => { released += 1 })
+	// begin() acquires its connection and then hangs (BEGIN sent, no answer): the fallback
+	// BEGIN watchdog fires and tears the connection down; when begin() later settles, its
+	// re-release is the SECOND forceReleaseTx on the same connection.
+	let beginResolve!: () => void
+	const beginGate = new Promise<void>((resolve) => { beginResolve = resolve })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = connObj
+		return beginGate.then(() => this)
+	})
+
+	// Bare execTxDynamic (no deadline): the only timer is the fallback BEGIN watchdog.
+	let watchdog!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { watchdog = fn; return { fn } })
+	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async () => {})
+	p.catch(() => {})
+
+	let caught: unknown
+	let failed = false
+	try {
+		await waitFor(() => watchdog !== undefined, 'the BEGIN fallback watchdog to be armed')
+		watchdog() // fire it while begin() is still pending
+		const r = await bounded(p, 'the hung BEGIN to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'tx')
+
+		// The first force-release (teardown) already refused destroy twice and close twice.
+		// The begin() settle re-release must retry instead of skipping the marked borrow.
+		beginResolve()
+		await waitFor(() => released > 0, 'the re-release to hand the borrow back')
+		assert.equal(destroyed, 3, 'the re-release must retry destroy after the first two attempts refused')
+		assert.equal(closed, 2, 'close() must be retried once when it refuses')
+		assert.equal(released, 1, 'the borrow must be released exactly once once the teardown succeeds')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		beginResolve()
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})
+
+// scan-20261205-0012 #13: the fallback BEGIN watchdog (no deadline) did not gate a late
+// connection issuance. If it fired while begin() was still waiting to borrow its connection,
+// teardown() could not see the borrow, and the acquire wrapper only checked signal.aborted —
+// so the late borrow was handed to begin() and BEGIN was sent after the caller already held
+// the error. The watchdog expiry must be flagged before teardown() and re-checked with the
+// signal when the connection is issued, so the late borrow is returned without sending BEGIN.
+test('the BEGIN watchdog returns a late borrow without sending BEGIN', async (t) => {
+	let begun = 0
+	let released = 0
+	// acquire() captures its callback and stays pending, simulating a pool with no free slot:
+	// begin() is still waiting to borrow when the fallback watchdog fires.
+	let lateAcquire!: (err: unknown, connection?: unknown, config?: unknown) => void
+	t.mock.method(
+		sql.ConnectionPool.prototype as unknown as { acquire(req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void): unknown },
+		'acquire',
+		(_req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void): unknown => {
+			lateAcquire = cb
+			return undefined
+		},
+	)
+	t.mock.method(sql.ConnectionPool.prototype as unknown as { release(c: unknown): void }, 'release', () => { released += 1 })
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	// begin() routes through the adapter's wrapped acquire (installed on the pool instance):
+	// only a successful borrow sets _acquiredConnection and "sends" BEGIN (counted by begun).
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		return new Promise<sql.Transaction>((resolve, reject) => {
+			const parent = (this as unknown as { parent: { acquire(req: unknown, cb: (err: unknown, c?: unknown) => void): unknown } }).parent
+			parent.acquire(this, (err, connection) => {
+				if (err) return reject(err)
+				;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = connection
+				begun += 1
+				resolve(this)
+			})
+		})
+	})
+
+	// Bare execTxDynamic (no deadline): the only timer is the fallback BEGIN watchdog.
+	let watchdog!: () => void
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { watchdog = fn; return { fn } })
+	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async () => {})
+	p.catch(() => {})
+
+	let caught: unknown
+	let failed = false
+	try {
+		await waitFor(() => watchdog !== undefined, 'the BEGIN fallback watchdog to be armed')
+		watchdog() // fire it while the borrow is still pending
+		const r = await bounded(p, 'the watchdog to settle the call')
+		assert.equal(r.ok, false)
+		if (!r.ok) assert.equal(r.error.kind, 'tx')
+
+		// The late borrow arrives after the caller already holds the error: the wrapper must
+		// hand it back and reject begin() WITHOUT sending BEGIN.
+		lateAcquire(null, { socket: { destroy() {} } })
+		assert.equal(begun, 0, 'BEGIN must not be sent on a late borrow after the watchdog fired')
+		assert.equal(released, 1, 'the late borrow must be released back to the pool')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})

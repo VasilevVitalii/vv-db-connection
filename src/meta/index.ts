@@ -90,12 +90,12 @@ function getCatalog(kind: TDbKind): CatalogAdapter {
 	return catalog ?? unsupportedCatalog(kind)
 }
 
-// Детерминированный порядок вывода: имя (для типов без схемы) и схема → имя (для
-// остальных). SQL адаптеров местами не сортирует списки, а Firebird строит их из Map
-// в порядке вставки — без сортировки фасада порядок зависел бы от драйвера.
-const byName = <T extends { name: string }>(a: T, b: T): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-// Одноимённые индексы по голому имени неразличимы — tie-break по schema (null/undefined
-// трактуются одинаково), как у bySchemaName.
+// Детерминированный порядок вывода: схема → имя либо имя → схема, где имя — основной
+// ключ, а schema разрешает совпадения. SQL адаптеров местами не сортирует списки, а
+// Firebird строит их из Map в порядке вставки — без сортировки фасада порядок зависел
+// бы от драйвера.
+// Одноимённые индексы и ограничения по голому имени неразличимы — tie-break по schema
+// (null/undefined трактуются одинаково), как у bySchemaName.
 const byNameSchema = <T extends { name: string; schema?: string | null }>(a: T, b: T): number => {
 	if (a.name !== b.name) return a.name < b.name ? -1 : 1
 	const sa = a.schema ?? ''
@@ -210,7 +210,7 @@ export class DbMeta {
 			table,
 			type: o.type,
 		})
-		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(byNameSchema) } : r
 	}
 
 	async listRoutines(

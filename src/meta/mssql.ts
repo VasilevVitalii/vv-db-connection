@@ -4,6 +4,7 @@ import type {
 	ColumnInfo,
 	ConstraintInfo,
 	ForeignKey,
+	IndexColumn,
 	IndexInfo,
 	ReferentialAction,
 	RoutineRef,
@@ -467,7 +468,14 @@ export const mssqlCatalog: CatalogAdapter = {
 				}
 				return a.columnId - b.columnId
 			})
-			e.info.columns = e.rows.map((r) => ({ name: r.name, descending: r.descending }))
+			e.info.columns = e.rows.map((r) => {
+				const col: IndexColumn = { name: r.name, descending: r.descending }
+				// Упорядоченный columnstore (ORDER (...)): порядковый номер ключевой колонки
+				// сохраняем в результате — иначе упорядоченный и неупорядоченный columnstore
+				// неразличимы (csOrder раньше использовался только для сортировки).
+				if (isColumnstore && r.csOrder > 0) col.orderOrdinal = r.csOrder
+				return col
+			})
 			out.push(e.info)
 		}
 		return { ok: true, result: out }
@@ -481,7 +489,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'primary_key' || want === 'unique') {
 			const rows = await queryRows(
 				db,
-				`SELECT kc.name AS name, kc.type AS type, c.name AS column_name
+				`SELECT kc.name AS name, kc.type AS type, c.name AS column_name, s.name AS schema_name
 				 FROM sys.key_constraints kc
 				 JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id
 				 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
@@ -501,7 +509,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				if (want !== undefined && want !== type) continue
 				let c = map.get(name)
 				if (!c) {
-					c = { name, type, columns: [], expression: null, schema }
+					c = { name, type, columns: [], expression: null, schema: S(r, 'schema_name') }
 					map.set(name, c)
 				}
 				c.columns.push(String(r.column_name))
@@ -512,7 +520,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT cc.name AS name, cc.definition AS expression, col.name AS column_name
+				`SELECT cc.name AS name, cc.definition AS expression, col.name AS column_name, s.name AS schema_name
 				 FROM sys.check_constraints cc
 				 JOIN sys.objects o ON o.object_id = cc.parent_object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
@@ -530,7 +538,7 @@ export const mssqlCatalog: CatalogAdapter = {
 					type: 'check',
 					columns: colName != null ? [colName] : [],
 					expression: S(r, 'expression'),
-					schema,
+					schema: S(r, 'schema_name'),
 				})
 			}
 		}

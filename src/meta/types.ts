@@ -61,11 +61,24 @@ export interface ForeignKey {
 	referencedColumns: string[]
 	onDelete: ReferentialAction
 	onUpdate: ReferentialAction
+	/**
+	 * Имена дочерних колонок в списке правила ON DELETE SET NULL (col) / SET DEFAULT (col).
+	 * Список колонок в referential action поддерживает только PostgreSQL
+	 * (pg_constraint.confdelsetcols); у остальных СУБД поле отсутствует (undefined).
+	 * `null` — правило без списка колонок (обычный SET NULL/SET DEFAULT, CASCADE и т.п.).
+	 */
+	onDeleteColumns?: string[] | null
 }
 
 export interface IndexColumn {
 	name: string | null
 	descending: boolean
+	/**
+	 * Порядковый номер (1-based) колонки в ORDER(...) упорядоченного columnstore-индекса
+	 * (SQL Server). Присутствует только у колонок, входящих в ORDER(...); у остальных
+	 * колонок columnstore и у колонок прочих типов индексов — undefined.
+	 */
+	orderOrdinal?: number
 }
 
 export interface IndexInfo {

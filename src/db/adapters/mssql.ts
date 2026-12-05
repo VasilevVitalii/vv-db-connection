@@ -585,26 +585,32 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			const forceReleaseTx = (): void => {
 				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
 				if (conn === undefined || conn === releasedConn) return
-				releasedConn = conn
 				const c = conn as { socket?: { destroy(): void }; close?: () => void }
 				// Exclude the connection from re-issuance FIRST: rip the socket (falling back to
-				// close() when there is no socket, or when destroy() throws) so a waiting borrower
-				// never receives a live session still carrying the unfinished transaction. Only a
-				// connection that is no longer live is handed back; one that could not be torn down
-				// at all is left busy so the background pool.close() destroys it instead of
-				// re-issuing it. release() runs in its own try so a throwing close never skips it
-				// on an already-excluded connection.
+				// close() when there is no socket) so a waiting borrower never receives a live
+				// session still carrying the unfinished transaction. Each teardown step is retried
+				// once on a throw — a half-torn connection must never be handed back — and the
+				// borrow is only marked handled (releasedConn) once exclusion actually SUCCEEDED.
+				// A failed teardown leaves the mark unset, so the next call retries instead of
+				// skipping it and letting pool.close() wait forever on a connection that was never
+				// torn down. release() runs in its own try on the already-excluded connection; its
+				// failure is harmless because a culled connection is never re-issued.
 				let excluded = false
 				if (c.socket) {
-					try { c.socket.destroy(); excluded = true } catch { /* fall through to close() */ }
+					try { c.socket.destroy(); excluded = true } catch {
+						try { c.socket.destroy(); excluded = true } catch { /* fall through to close() */ }
+					}
 				}
 				if (!excluded && c.close) {
-					try { c.close(); excluded = true } catch { /* best effort */ }
+					try { c.close(); excluded = true } catch {
+						try { c.close(); excluded = true } catch { /* best effort */ }
+					}
 				}
 				if (!excluded) return
+				releasedConn = conn
 				try {
 					;(pool as unknown as { release(c: unknown): void }).release(conn)
-				} catch { /* best effort */ }
+				} catch { /* best effort: the culled connection is already out of re-issuance */ }
 			}
 			const teardown = (): void => {
 				forceReleaseTx()
@@ -655,25 +661,32 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			let beginPromise: Promise<sql.Transaction> | undefined
 			try {
 				tx = new sql.Transaction(pool)
-				// A cancel that lands while begin() is still waiting to borrow its connection
-				// is invisible to teardown(): it fires once at abort time, before the
-				// connection exists, so forceReleaseTx() is a no-op and the re-release in the
-				// catch is tied to begin() settling — which never happens if the driver then
-				// hangs waiting for a BEGIN response. Wrap the pool's acquire so the cancel is
-				// re-checked at the exact moment the connection is issued, BEFORE BEGIN is
-				// sent: a still-idle connection is released at once and begin() rejects, so
-				// the background pool.close() never waits on a connection the caller has
-				// already abandoned.
+				// Set when the fallback BEGIN watchdog fires (no deadline, no answer) while
+				// begin() is still waiting to borrow its connection. teardown() cannot see the
+				// borrow yet (tx._acquiredConnection is unset), so the acquire wrapper below
+				// checks this flag together with the signal and returns the late borrow WITHOUT
+				// sending BEGIN — the caller already holds the error.
+				let beginTimedOut: TDbError | undefined
+				// A cancel (or the fallback BEGIN watchdog) that lands while begin() is still
+				// waiting to borrow its connection is invisible to teardown(): it fires once at
+				// abort/timeout time, before the connection exists, so forceReleaseTx() is a
+				// no-op and the re-release in the catch is tied to begin() settling — which
+				// never happens if the driver then hangs waiting for a BEGIN response. Wrap the
+				// pool's acquire so the cancel/timeout is re-checked at the exact moment the
+				// connection is issued, BEFORE BEGIN is sent: a still-idle connection is
+				// released at once and begin() rejects, so the background pool.close() never
+				// waits on a connection the caller has already abandoned.
 				const poolAcquire = (pool as unknown as { acquire(req: unknown, cb: (err: unknown, connection?: unknown, config?: unknown) => void): unknown }).acquire.bind(pool)
 				;(pool as unknown as { acquire: unknown }).acquire = (requester: unknown, callback: (err: unknown, connection?: unknown, config?: unknown) => void): unknown => {
 					return poolAcquire(requester, (err, connection, config) => {
 						if (err) return callback(err)
-						if (signal.aborted) {
+						if (signal.aborted || beginTimedOut !== undefined) {
 							// The connection is still idle (BEGIN has not been sent): hand it
 							// back so the closing pool does not wait on it, and fail begin()
-							// with the abort error instead of sending a BEGIN nobody wants.
+							// with the abort/watchdog error instead of sending a BEGIN nobody
+							// wants.
 							try { (pool as unknown as { release(c: unknown): void }).release(connection) } catch { /* best effort */ }
-							return callback(abortError(signal.reason))
+							return callback(signal.aborted ? abortError(signal.reason) : beginTimedOut)
 						}
 						callback(null, connection, config)
 					})
@@ -708,6 +721,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// owns the release for it.
 					if (!signal.aborted) {
 						tornDown = toDbError(err instanceof Error ? err : new Error(String(err)), 'tx')
+						// Flag the watchdog expiry BEFORE teardown(): a late acquire must see it
+						// and return the borrow without sending BEGIN (see the wrapper above).
+						beginTimedOut = tornDown
 						teardown()
 						// begin() keeps running: when it settles (the hung BEGIN fails or the
 						// torn-down socket rejects it), force-release the connection it acquired so

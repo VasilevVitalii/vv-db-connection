@@ -314,6 +314,144 @@ test('meta ora: listConstraints возвращает schema владельца �
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #22–#27 (scan-20261205-0012).
+// ---------------------------------------------------------------------------
+
+// #22: ALL_TABLES.DROPPED не заполняется (NULL) для секционированных таблиц — фильтр
+// `t.dropped = 'NO'` исключал бы их. Исключаем только DROPPED='YES', NULL сохраняем.
+test('meta ora: фильтр dropped исключает только YES, сохраняя NULL', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+	], sqlLog)
+	const r = await oraCatalog.listTables(db, { schema: 'APP' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[1]!.includes("(t.dropped IS NULL OR t.dropped = 'NO')"))
+	assert.ok(!sqlLog[1]!.includes("t.dropped = 'NO' AND"))
+})
+
+// #22 (describeTable): обе ветки resolveOraObject тоже исключают только DROPPED='YES'.
+test('meta ora: describeTable не исключает секционированную таблицу по dropped', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[{ position: 1, name: 'ID', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: null, num_scale: null, nullable: 'N', default_value: null, virtual_column: 'NO', obj_comment: null }],
+		[{ name: 'ID' }],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[1]!.includes("(t.dropped IS NULL OR t.dropped = 'NO')"))
+	assert.ok(sqlLog[2]!.includes("(t.dropped IS NULL OR t.dropped = 'NO')"))
+})
+
+// #23: сравнение relname/nspname с параметром без явного типа приводит параметр к
+// каталожному типу name (обрезание до 63 байт) — сравнение должно идти как text.
+test('meta pg: relname/nspname сравниваются как text (без обрезания до 63 байт)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ relkind: 'r', comment: null }],
+		[{ position: 1, name: 'id', data_type: 'integer', base_oid: 23, char_len: null, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	for (const sql of sqlLog) {
+		assert.ok(sql.includes('c.relname::text = :table'), `relname must be compared as text: ${sql}`)
+		assert.ok(sql.includes('n.nspname::text = :schema'), `nspname must be compared as text: ${sql}`)
+		assert.ok(!sql.includes('c.relname = :table'), `relname must not be compared as name: ${sql}`)
+		assert.ok(!sql.includes('n.nspname = :schema'), `nspname must not be compared as name: ${sql}`)
+	}
+})
+
+// #23 (listForeignKeys): стороны FK сравниваются как text.
+test('meta pg: listForeignKeys сравнивает имена сторон как text', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[], []], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, { schema: 's', table: 't' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[0]!.includes('n1.nspname::text = :schema'))
+	assert.ok(sqlLog[0]!.includes('c1.relname::text = :table'))
+	assert.ok(sqlLog[0]!.includes('n2.nspname::text = :schema'))
+	assert.ok(sqlLog[0]!.includes('c2.relname::text = :table'))
+	assert.ok(!sqlLog[0]!.includes('n1.nspname = :schema'))
+	assert.ok(!sqlLog[0]!.includes('c1.relname = :table'))
+})
+
+// #24: ON DELETE SET NULL (col)/SET DEFAULT (col) хранит список колонок в
+// pg_constraint.confdelsetcols — список терять нельзя.
+test('meta pg: FK с ON DELETE SET NULL (col) возвращает список колонок', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[
+			{ name: 'fk_set', schema_name: 'public', table_name: 'child', referenced_schema: 'public', referenced_table: 'parent', on_delete: 'n', on_update: 'a', on_delete_cols: ['x', 'y'] },
+			{ name: 'fk_plain', schema_name: 'public', table_name: 'child', referenced_schema: 'public', referenced_table: 'parent', on_delete: 'c', on_update: 'a', on_delete_cols: null },
+		],
+		[
+			{ name: 'fk_set', schema_name: 'public', table_name: 'child', column_name: 'pid', referenced_column: 'id' },
+			{ name: 'fk_plain', schema_name: 'public', table_name: 'child', column_name: 'pid', referenced_column: 'id' },
+		],
+	], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, {})
+	assert.ok(r.ok)
+	assert.ok(sqlLog[0]!.includes('confdelsetcols'))
+	assert.deepEqual(r.result.find((f) => f.name === 'fk_set')!.onDeleteColumns, ['x', 'y'])
+	assert.equal(r.result.find((f) => f.name === 'fk_plain')!.onDeleteColumns, null)
+})
+
+// #25: порядок ORDER(...) упорядоченного columnstore используется для сортировки, но
+// раньше не попадал в результат — упорядоченный и неупорядоченный columnstore были
+// неразличимы. orderOrdinal сохраняет порядковый номер ORDER для каждой ключевой колонки.
+test('meta mssql: упорядоченный columnstore сохраняет orderOrdinal', async () => {
+	const db = metaDb('mssql', [[{ has_cs: 1 }], [
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c1', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 1, cs_order_ordinal: 2 },
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c2', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 2, cs_order_ordinal: 1 },
+		{ schema_name: 'dbo', name: 'CCI', is_unique: false, is_primary: false, column_name: 'c3', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 3, cs_order_ordinal: 0 },
+		{ schema_name: 'dbo', name: 'CCI_UN', is_unique: false, is_primary: false, column_name: 'u1', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 1, cs_order_ordinal: 0 },
+		{ schema_name: 'dbo', name: 'CCI_UN', is_unique: false, is_primary: false, column_name: 'u2', is_descending: false, index_type: 6, key_ordinal: 0, index_column_id: 2, cs_order_ordinal: 0 },
+	]])
+	const r = await mssqlCatalog.listIndexes(db, { schema: 'dbo', table: 't' })
+	assert.ok(r.ok)
+	const cci = r.result.find((x) => x.name === 'CCI')!
+	assert.deepEqual(cci.columns.map((c) => c.name), ['c2', 'c1', 'c3'])
+	assert.deepEqual(cci.columns.map((c) => c.orderOrdinal), [1, 2, undefined])
+	const cciUn = r.result.find((x) => x.name === 'CCI_UN')!
+	assert.deepEqual(cciUn.columns.map((c) => c.orderOrdinal), [undefined, undefined])
+})
+
+// #26: listConstraints возвращал schema из аргумента, а не из каталога — при CI-сортировке
+// запрос со схемой sales находил таблицу в схеме Sales, но возвращал sales.
+test('meta mssql: listConstraints возвращает schema из каталога', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ name: 'T_PK', type: 'PK', column_name: 'ID', schema_name: 'Sales' }],
+		[{ name: 'CK', expression: 'x > 0', column_name: null, schema_name: 'Sales' }],
+	], sqlLog)
+	const r = await mssqlCatalog.listConstraints(db, { schema: 'sales', table: 't' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.schema, 'Sales')
+	assert.equal(r.result[1]!.schema, 'Sales')
+	assert.ok(sqlLog[0]!.includes('s.name AS schema_name'))
+	assert.ok(sqlLog[1]!.includes('s.name AS schema_name'))
+})
+
+// #27: DbMeta.listConstraints сортировал ограничения только по имени — без схемы
+// одноимённые ограничения из разных схем шли в порядке драйвера. Используем byNameSchema.
+test('meta DbMeta: listConstraints сортирует по имени, затем по схеме', async () => {
+	const db = metaDb('mssql', [[
+		{ name: 'CK_SAME', expression: 'x > 0', column_name: null, schema_name: 'ZETA' },
+		{ name: 'CK_SAME', expression: 'x > 0', column_name: null, schema_name: 'ALPHA' },
+		{ name: 'CK_OTHER', expression: 'x > 0', column_name: null, schema_name: 'ALPHA' },
+	]])
+	const m = new DbMeta(db)
+	const r = await m.listConstraints({ schema: 'dbo', table: 't', type: 'check' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((c) => `${c.schema}:${c.name}`), ['ALPHA:CK_OTHER', 'ALPHA:CK_SAME', 'ZETA:CK_SAME'])
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

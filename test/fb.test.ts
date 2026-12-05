@@ -935,3 +935,53 @@ test('fb: an exec still in flight when the callback returns rejects instead of h
 	assert.notEqual(abandonedOutcome, 'PENDING', 'the abandoned exec() must settle, not hang')
 	assert.equal((abandonedOutcome as { code?: string }).code, 'UNFINISHED_EXEC')
 })
+
+// scan-20261205-0012 #10: a fire-and-forget exec() with NO handler attached (not awaited, not
+// .then()'d) must not leave the returned race promise rejecting unhandled. The transaction
+// tears down around it, rejectInFlight() rejects inFlightAbort, so the race rejects while the
+// raw driver op stays pending - and if nobody observes the race, Node crashes on
+// unhandledRejection. The adapter must observe the race's own rejection (an awaiting caller
+// still receives it), so a dropped exec() stays silent.
+test('fb: a fire-and-forget exec with no handler does not reject unhandled', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => new Promise<never>(() => {}),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	// Capture any unhandledRejection (and keep it from crashing the process) so the test can
+	// assert none fired for the dropped exec() promise.
+	const unhandled: unknown[] = []
+	const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+	process.on('unhandledRejection', onUnhandled)
+	t.after(() => { process.off('unhandledRejection', onUnhandled) })
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		// Fire-and-forget with NO .then/.catch/await: the returned promise is dropped.
+		void exec('SELECT 1 FROM rdb$database', [])
+		return undefined
+	}), 'the transaction to fail with UNFINISHED_EXEC')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.code, 'UNFINISHED_EXEC')
+
+	// unhandledRejection fires on a later macrotask; give it a few turns to surface.
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => realSetTimeout(resolve, 20))
+
+	assert.deepEqual(unhandled, [], 'no unhandledRejection may fire for the dropped exec() promise')
+})

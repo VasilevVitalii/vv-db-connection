@@ -994,12 +994,13 @@ test('ora: :NEW/:OLD are correlation names only inside CREATE TRIGGER', async ()
 	assert.ok('new' in v.binds)
 })
 
-// review7 §2.5: Oracle bind names are case-insensitive, so a query writing one param in
-// two cases (:V ... :v) must bind both spellings, not just the first - the server would
-// answer ORA-01008 for the unbound spelling.
-test('ora: a param written in two cases binds under both spellings', () => {
+// scan-0012 #15 (corrects review7 §2.5): Oracle folds unquoted bind names to upper case, so
+// :V and :v are the SAME variable. review7 bound both spellings, handing the driver two
+// entries for one logical bind (it normalizes both keys to the folded name), which the
+// server could reject. One canonical entry per folded name is built; the first spelling wins.
+test('ora: a param written in two cases binds a single canonical entry (scan-0012 #15)', () => {
 	const q = buildQuery('SELECT :V AS a, :v AS b FROM dual', [{ name: 'v', value: 1 }])
-	assert.deepEqual({ ...q.binds }, { V: 1, v: 1 })
+	assert.deepEqual({ ...q.binds }, { V: 1 }, ':V and :v are one folded variable and must produce exactly one bind')
 })
 
 // review8 §2.7: two params differing only by case (:V vs :v) are the same Oracle bind,
@@ -3214,4 +3215,158 @@ test('ora: an abort during resultSet getRows skips row materialization and close
 	assert.equal(r.ok, false)
 	assert.equal(lobReads, 0, 'the fetched Lob must not be read after the abort')
 	assert.equal(cursorClosed, 1, 'the cursor must be closed')
+})
+
+// --- scan-20261205-0012 regression tests (#14–#18) ---
+
+// scan-0012 #14 (re-flag of scan-0011 #18, now INSIDE the materialization loop): the abort was
+// checked BETWEEN stages (between rows / between Lobs) but not before each getData(), so a
+// signal fired while reading the FIRST Lob still launched getData() for every remaining Lob
+// after a single break(). The signal is now threaded through every materialize function and
+// checked before each getData(); on abort the remaining Lob descriptors are destroyed WITHOUT
+// reading them.
+test('ora: an abort during the first Lob read destroys the remaining Lobs without reading them (scan-0012 #14)', async () => {
+	const calls: string[] = []
+	const controller = new AbortController()
+	const lob = (name: string): FakeLob => {
+		const l = fakeLob({
+			getData: async () => {
+				calls.push(`read:${name}`)
+				controller.abort(new Error('cancel')) // fires DURING the first read
+				return `data-${name}`
+			},
+		})
+		l.destroy = () => { calls.push(`destroy:${name}`); l.emitClose() }
+		return l
+	}
+	const row = { a: lob('a'), b: lob('b'), c: lob('c') }
+	let code: unknown
+	try {
+		await materializeRow(row, controller.signal)
+	} catch (err) {
+		code = (err as { code?: unknown }).code
+	}
+	assert.equal(code, 'ABORTED', 'the row materialization must reject with the abort instead of continuing to read')
+	assert.deepEqual(calls, ['read:a', 'destroy:a', 'destroy:b', 'destroy:c'], 'after the abort, every remaining Lob must be destroyed WITHOUT getData()')
+})
+
+// scan-0012 #15 (second half): separate entries remain for genuinely distinct quoted names -
+// :"foo" is a different variable from the folded unquoted :foo, so it must still bind
+// separately, not be swallowed by the unquoted-name dedup.
+test('ora: a quoted name distinct from the folded spelling still binds separately (scan-0012 #15)', () => {
+	const q = buildQuery('SELECT :foo AS a, :"foo" AS b FROM dual', [
+		{ name: 'foo', value: 1 },
+		{ name: 'FOO', value: 2 },
+	])
+	assert.deepEqual({ ...q.binds }, { foo: 2, '"foo"': 1 }, ':foo and :"foo" are distinct variables and each keeps its own bind')
+})
+
+// scan-0012 #16: if a leftover cursor's close() did not finish before the shared deadline, the
+// adapter dropped the connection AT ONCE over the still-running close. When the driver refused
+// that drop as busy, the error was swallowed and the pool slot leaked even after the cursor
+// close settled. The pending close promise is now kept and the drop retried after it settles.
+test('ora: a drop refused while a leftover cursor close is in flight is retried after it settles (scan-0012 #16)', async (t) => {
+	let dropCalls = 0
+	let resolveCursorClose!: () => void
+	const cursor = {
+		metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+		getRows: async () => [{ A: 1 }],
+		close: () => new Promise<void>((resolve) => { resolveCursorClose = resolve }),
+	}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: (opts?: { drop?: boolean }) => {
+			if (!opts?.drop) return Promise.resolve()
+			dropCalls += 1
+			if (dropCalls === 1) {
+				resolveCursorClose() // the driver finishes the pending cursor close now
+				return Promise.reject(new Error('NJS-041: connection is busy'))
+			}
+			return Promise.resolve()
+		},
+		execute: () => Promise.resolve({ resultSet: undefined, rows: undefined, rowsAffected: 0, implicitResults: [cursor], outBinds: undefined }),
+		queryStream: () => { throw new Error('not a row query') },
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	// The DML/PL-SQL path surfaces the block's own empty schema first; aborting there leaves the
+	// implicit cursor open, so the outer finally must clean it up (close + drop).
+	const p = adapter.execStream('BEGIN RETURN_RESULT; END;', [], (event) => {
+		if (event.kind === 'schema') controller.abort(new Error('cancel'))
+	}, controller.signal)
+	await p
+	await waitUntil(() => dropCalls >= 2, 5000, 'the refused drop to be retried after the cursor close settles')
+	assert.equal(dropCalls, 2, 'the refused drop must be retried once the pending cursor close settles')
+})
+
+// scan-0012 #17 (re-flag of scan-0011 #17, now on the ROLLBACK path): rollback() removed its
+// mirror from inFlightExecs on exit even while the driver rollback was still running, so a drop
+// refused as busy after the rollback's own deadline had no snapshot of the operation that
+// actually blocked it, and no retry. The retry is now tied to the actual rejection of the close
+// promise, and the blocking operations are snapshotted until they settle.
+test('ora: a drop refused after a rollback timeout is retried once the rollback settles (scan-0012 #17)', async (t) => {
+	let breakCalls = 0
+	let dropCalls = 0
+	let closedCalls = 0
+	let rejectRollback!: (e: unknown) => void
+	const fakeConn = {
+		break: () => { breakCalls += 1; return Promise.resolve() },
+		close: (opts?: { drop?: boolean }) => {
+			if (!opts?.drop) { closedCalls += 1; return Promise.resolve() }
+			dropCalls += 1
+			if (dropCalls === 1) {
+				rejectRollback(new Error('ORA-01013')) // the interrupted rollback settles now
+				return Promise.reject(new Error('NJS-041: connection is busy'))
+			}
+			return Promise.resolve()
+		},
+		rollback: () => new Promise((_, reject) => { rejectRollback = reject }),
+		commit: () => Promise.resolve(),
+		execute: () => Promise.resolve({ resultSet: undefined, rows: [], rowsAffected: undefined, implicitResults: undefined, outBinds: undefined }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1 FROM dual', [])
+		throw new Error('boom')
+	})
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	await waitUntil(() => dropCalls >= 2, 5000, 'the refused drop to be retried after the rollback settles')
+	assert.equal(breakCalls, 1, 'break() must be issued exactly once')
+	assert.equal(dropCalls, 2, 'the refused drop must be retried once the rollback settles')
+	assert.equal(closedCalls, 0, 'a dropped session must never be gracefully closed')
+})
+
+// scan-0012 #18: exec() handed the caller the raw driver promise (including cursor and Lob
+// reads), so once the transaction aborted the outer call could already report an error while the
+// exec() promise handed to the callback stayed unresolved forever. exec() now returns a promise
+// that rejects on abort (the raw promise is still tracked for release and late rejection).
+test('ora: the transaction exec() promise rejects on abort even when its driver promise is stuck (scan-0012 #18)', async (t) => {
+	let execOutcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+	let executeStarted = false
+	const controller = new AbortController()
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: (opts?: { drop?: boolean }) => Promise.resolve(),
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => { executeStarted = true; return new Promise(() => {}) },
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const p = adapter.execTxDynamic(async (exec) => {
+		const e = exec('SELECT 1 FROM dual', [])
+		e.then(() => { execOutcome = 'resolved' }, () => { execOutcome = 'rejected' })
+		return e // the transaction awaits the exec promise
+	}, undefined, controller.signal)
+	await waitUntil(() => executeStarted, 5000, 'the execute() to start')
+	controller.abort(new Error('cancel'))
+	await waitUntil(() => execOutcome === 'rejected', 5000, 'the exec() promise to reject on abort')
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'aborted')
 })

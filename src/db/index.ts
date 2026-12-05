@@ -103,6 +103,19 @@ function consumerError(err: unknown): TDbError {
 	}
 }
 
+// Whether a ping's error condemns the socket. A connection-level failure (timeout, connect,
+// abort) or a connection loss the driver surfaced under a query/tx kind (FB_CONN_LOST,
+// CONNECTION_LOST) means the socket is not to be re-issued: the adapter must tear it down
+// before the waiting query proceeds, or that query would grab exactly the half-open socket
+// the probe just caught. This is the internal contract the facade relies on - a connection
+// failure excludes the socket from re-issue before the finish/rejection is published. A
+// plain SQL error is NOT a connection failure: the server answered, so the socket is
+// healthy and must not be condemned (a SQL error alone never drops a connection).
+function isConnectionFailure(error: { kind?: TDbErrorKind; code?: string }): boolean {
+	if (error.kind === 'timeout' || error.kind === 'connect' || error.kind === 'aborted') return true
+	return error.code === 'FB_CONN_LOST' || error.code === 'CONNECTION_LOST'
+}
+
 export class DbConnection {
 	private readonly _connection: TConnectionParam
 	private _adapterPromise: Promise<IDbAdapterInternal> | undefined
@@ -350,6 +363,15 @@ export class DbConnection {
 					clearTimeout(abortTimer)
 					giveUp()
 					startProbeGrace()
+					// A connection-failure finish condemns the socket: abort the probe so the
+					// adapter tears the connection down before the waiting query proceeds (the
+					// abort handler runs synchronously, the waiter resumes only on the next
+					// microtask). A plain SQL error is not a connection failure - the server
+					// answered, so the socket is healthy and must stay in the pool. Wrapping in
+					// StreamAbort keeps the adapter's abortError() from relabelling the failure.
+					if (event.error !== undefined && isConnectionFailure(event.error)) {
+						ctrl.abort(new StreamAbort(event.error))
+					}
 				}, ctrl.signal)
 			})()
 			// Settling (either side) ends the probe's terminal state if nothing else has,
@@ -359,7 +381,19 @@ export class DbConnection {
 			// later reject (after the race settled) never becomes an unhandledRejection.
 			run.then(
 				() => { if (!settled) { settled = true; alive = false }; releaseProbe() },
-				() => { if (!settled) { settled = true; alive = false }; releaseProbe() },
+				(reason) => {
+					if (!settled) {
+						settled = true
+						alive = false
+						// A rejection is an adapter crash the caller did not cause: the
+						// connection state is unknown, so condemn the socket the same way the
+						// timeout path does, before the waiter is released - not merely raise
+						// suspicion for the next query. The rejection reason is folded into a
+						// 'tx' error so the abort carries a structured reason, not the raw throw.
+						ctrl.abort(new StreamAbort(toDbError(reason, 'tx')))
+					}
+					releaseProbe()
+				},
 			)
 			await Promise.race([run, gaveUp])
 		} catch {
@@ -951,6 +985,16 @@ export class DbConnection {
 	/** @deprecated Pass { timeoutMs } instead of a bare number of milliseconds. */
 	public async execTxDynamic<T = void>(cb: TDbTxCb<T>, timeoutMs?: number): Promise<TResult<T, TDbError>>
 	public async execTxDynamic<T = void>(cb: TDbTxCb<T>, options?: number | TTxOptions): Promise<TResult<T, TDbError>> {
+		// Validate the SHAPE of the second argument before reading any field off it: a value
+		// in the positional slot that is neither a number nor a settings object (a JSON string
+		// like "5000" parsed from a settings file) would silently read options?.timeoutMs ===
+		// undefined and start the transaction without the requested deadline. Accept undefined
+		// (absent), a number (the legacy positional timeout) or a non-null, non-array settings
+		// object; reject everything else with a TypeError before any driver is loaded.
+		if (options !== undefined && typeof options !== 'number' && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+			const got = options === null ? 'null' : Array.isArray(options) ? 'array' : typeof options
+			throw new TypeError(`execTxDynamic: options must be a number of milliseconds, a settings object { timeoutMs, signal }, or undefined, got ${got}`)
+		}
 		const timeoutMs = typeof options === 'number' ? options : options?.timeoutMs
 		const signal = typeof options === 'number' ? undefined : options?.signal
 		// Validate the deadline before touching any driver: an invalid timeoutMs is a

@@ -18,6 +18,17 @@ export function onAbort(signal: AbortSignal, handler: () => void): () => void {
 	return () => { dispose?.() }
 }
 
+// Reads a signal's reason exactly once, under guard. A subclass/wrapper whose `reason`
+// getter throws must not propagate that throw into the abort path: a waiter would be
+// removed from its set without its promise being settled, or an internal abort would be
+// skipped after the call was already marked settled and its timer cleared - a hang. The
+// fallback (undefined) flows through abortError/abortedError into a generic 'aborted'
+// error. The single snapshot is reused for both the reported error and any cancellation
+// forwarding, so a re-entrant getter cannot flip the outcome between the two uses.
+function safeReason(signal: AbortSignal): unknown {
+	try { return signal.reason } catch { return undefined }
+}
+
 // Builds a TDbError from whatever a driver throws. Each driver reports its own code in a
 // different field, and the most specific one must win: mssql's `number` (1205, 2627) is
 // the real SQL Server number while its `code` is only the driver class ('EREQUEST' /
@@ -181,7 +192,7 @@ export function withTxTimeout<T>(
 	// An already-aborted external signal settles the race at once without running the
 	// body - its abort event has already fired and will not fire again.
 	if (external?.aborted) {
-		return Promise.resolve({ ok: false, error: abortedError(external.reason) })
+		return Promise.resolve({ ok: false, error: abortedError(safeReason(external)) })
 	}
 
 	return new Promise<TResult<T, TDbError>>((resolve) => {
@@ -255,13 +266,17 @@ export function withTxTimeout<T>(
 			// user getter that synchronously calls commitConfirmed(), which must not flip a
 			// COMMIT_ABORTED into success (or downgrade it to a plain ABORTED).
 			const wasCommitPhase = commitPhase
+			// Read the reason once under guard: a throwing `reason` getter must not leave the
+			// call settled-without-resolving (settled/cleanup already ran) nor skip the
+			// internal abort below. The snapshot feeds both the error and the forwarding.
+			const reason = safeReason(external!)
 			settled = true
 			cleanup()
 			resolve({
 				ok: false,
-				error: wasCommitPhase ? commitAbortedError(external!.reason) : abortedError(external!.reason),
+				error: wasCommitPhase ? commitAbortedError(reason) : abortedError(reason),
 			})
-			controller.abort(external!.reason)
+			controller.abort(reason)
 		}
 		// The external signal is forwarded through onAbort (addAbortListener), so a previously
 		// registered listener on the same signal cannot block this handler with
@@ -457,7 +472,7 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 	const s = state
 	// An already-aborted signal settles at once without registering a waiter or a signal
 	// subscription, and without attaching anything else to p.
-	if (signal.aborted) return Promise.reject(abortError(signal.reason))
+	if (signal.aborted) return Promise.reject(abortError(safeReason(signal)))
 	// p has already settled: hand its outcome straight back, again without touching the signal.
 	if (s.result !== undefined) {
 		return s.result.ok ? Promise.resolve(s.result.value as T) : Promise.reject(s.result.error)
@@ -468,12 +483,14 @@ export function awaitWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefine
 			// onAbort (addAbortListener), so a previously-registered listener cannot block this
 			// cancellation with stopImmediatePropagation(). The handler removes the waiter from
 			// the shared set before rejecting, so p's later settlement finds no waiter and skips
-			// it; the single pair stays attached and keeps p handled.
+			// it; the single pair stays attached and keeps p handled. The reason is read once
+			// under guard: a throwing `reason` getter must still reject the waiter (otherwise its
+			// promise hangs after being removed from the set), never throw out of the handler.
 			off: onAbort(signal, () => {
 				if (waiter === undefined) return
 				s.waiters.delete(waiter)
 				waiter = undefined
-				reject(abortError(signal.reason))
+				reject(abortError(safeReason(signal)))
 			}),
 			resolve: (value) => resolve(value as T),
 			reject,

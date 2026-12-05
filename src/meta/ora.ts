@@ -65,6 +65,10 @@ const qid = (id: string): string => `"${id.replace(/"/g, '""')}"`
 // (IOT_TYPE = 'IOT') остаются.
 const ORA_TABLE_FILTER = `(t.iot_type IS NULL OR t.iot_type NOT IN ('IOT_OVERFLOW','IOT_MAPPING')) AND (t.nested IS NULL OR t.nested = 'NO') AND (t.secondary IS NULL OR t.secondary = 'N')`
 
+// ALL_TABLES.DROPPED не заполняется (NULL) для секционированных таблиц: фильтр
+// `t.dropped = 'NO'` исключал бы их. Исключаем только явно DROPPED='YES', NULL сохраняем.
+const ORA_DROPPED = `(t.dropped IS NULL OR t.dropped = 'NO')`
+
 // Resolves a schema+table (or table-only) request to exactly ONE catalog object. An
 // explicitly passed schema is resolved first (exact name, case-insensitive only when
 // unambiguous), and both the exact and case-insensitive table searches are restricted to
@@ -100,7 +104,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		 WHERE ${ownerPred} AND ${bin('o.object_name', ':table_name')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE ${bin('u.username', 'o.owner')} AND u.oracle_maintained = 'Y')
 		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
-		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO' AND ${ORA_TABLE_FILTER}))`,
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND ${ORA_DROPPED} AND ${ORA_TABLE_FILTER}))`,
 		[ownerParam, p('table_name', o.table)],
 		o,
 	)
@@ -115,7 +119,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 			 WHERE ${ownerPred} AND ${bin('UPPER(o.object_name)', 'UPPER(:table_name)')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE ${bin('u.username', 'o.owner')} AND u.oracle_maintained = 'Y')
 		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
-		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND t.dropped = 'NO' AND ${ORA_TABLE_FILTER}))`,
+		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND ${ORA_DROPPED} AND ${ORA_TABLE_FILTER}))`,
 			[ownerParam, p('table_name', o.table)],
 			o,
 		)
@@ -216,7 +220,7 @@ export const oraCatalog: CatalogAdapter = {
 			 JOIN all_users u ON ${bin('u.username', 't.owner')} AND u.oracle_maintained = 'N'
 			 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 't.owner')} AND ${bin('c.table_name', 't.table_name')}
 			 WHERE 1=1 ${schemaClause}
-			   AND t.dropped = 'NO'
+			   AND ${ORA_DROPPED}
 			   AND ${ORA_TABLE_FILTER}
 			   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 't.owner')} AND ${bin('m.mview_name', 't.table_name')})`,
 			params,

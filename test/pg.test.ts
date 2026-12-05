@@ -1320,3 +1320,213 @@ test("pg: a fresh pool built after close() is not gated by the closed pool's slo
 	connectCalls[10]!.resolve(fakeClient as unknown as PoolClient)
 	await boundedReal(fresh, 'the fresh execStream to settle', 5_000)
 })
+
+// scan-20261205-0012 #19: the boundary scanner matched a keyword only on its right side, so an
+// identifier that merely ENDS in the keyword was misread: `weekend` closed the body early (and
+// the real END was then isolated as a transaction END), while `atbegin atomic` opened a phantom
+// body that swallowed every later ';'. Identifiers must be read whole, so the DDL parses as ONE
+// statement and a trailing COMMIT still surfaces as tx control.
+test('pg: an identifier ending in END inside a body is not its closing END (#19)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	// `weekend` must not close the BEGIN ATOMIC body early: the closing END is the body's, not a
+	// transaction END, so the whole DDL is one statement and reaches the driver.
+	const ddl = 'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT weekend; SELECT 2; END'
+	const r = await adapter.execTxDynamic(async (exec) => {
+		await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	assert.ok(sent.includes(ddl), 'the DDL reached the driver as one statement')
+})
+
+// scan-20261205-0012 #19 (reverse error): `atbegin atomic` was read as BEGIN ATOMIC, so the
+// scanner left a phantom body open and never checked the following COMMIT - the managed
+// transaction would end early. With a whole-token read, the COMMIT surfaces and is rejected.
+test('pg: an identifier ending in BEGIN followed by ATOMIC does not hide a later COMMIT (#19)', async (t) => {
+	let commitSent = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitSent += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') return { rows: [], rowCount: null, command: 'ROLLBACK' }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	let caught: { kind?: string; message?: string } | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		try {
+			await exec('SELECT * FROM atbegin atomic; COMMIT', [])
+		} catch (err) {
+			caught = err as { kind?: string; message?: string }
+		}
+		return undefined
+	})
+
+	assert.ok(caught, 'exec() must reject the batch whose COMMIT follows a phantom body')
+	assert.equal(caught!.kind, 'tx')
+	assert.match(caught!.message ?? '', /transaction-control statement \(COMMIT\)/)
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx', 'the transaction reports the tx-control rejection')
+	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
+})
+
+// scan-20261205-0012 #20: the quoted-name branches compared SET/SESSION/LOCAL/RESET case-
+// sensitively (PostgreSQL accepts any casing of those keywords), so `set "standard_conforming_
+// strings" = off` slipped through and flipped the mode. The keywords must match case-
+// insensitively while the quoted name stays exact: a differently-cased quoted identifier is a
+// different parameter and must NOT be rejected.
+test('pg: SET/RESET keywords are case-insensitive around a quoted name (#20)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'set "standard_conforming_strings" = off',
+		'sEt session "standard_conforming_strings" = off',
+		'SET local "standard_conforming_strings" TO off',
+		'rEsEt "standard_conforming_strings"',
+		'RESET session "standard_conforming_strings"',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
+
+	// A differently-cased QUOTED identifier is a different parameter (quoted identifiers are
+	// case-sensitive), so it must NOT be rejected - it reaches connect() like any other query.
+	{
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream('SET "STANDARD_CONFORMING_STRINGS" = off', [], (e) => events.push(e))
+		assert.equal(events.length, 1)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /pinned/, 'a differently-cased quoted name is a different parameter')
+	}
+	assert.equal(connected, 1, 'only the differently-cased quoted name reached connect()')
+})
+
+// scan-20261205-0012 #21: connectTimeout was passed to pg-pool as connectionTimeoutMillis, which
+// only starts when a NEW client is created - a call queued behind a full pool waited forever.
+// connectTimeout is now a total budget from connect() entry: the queued entry is removed on
+// expiry and never reaches pool.connect().
+test('pg: connectTimeout bounds the admission wait and removes the queued connect (#21)', { timeout: 20_000 }, async (t) => {
+	const timers = captureTimers(t)
+	const connectCalls: Array<{ resolve: (c: PoolClient) => void }> = []
+	t.mock.method(Pool.prototype, 'connect', () => new Promise<PoolClient>((resolve) => { connectCalls.push({ resolve }) }))
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p', connectTimeout: 500 } as TConnPg)
+
+	// Hold the only slot.
+	const holdEvents: { kind: string }[] = []
+	const hold = adapter.execStream('SELECT 1', [], (e) => { holdEvents.push(e) })
+
+	// Shrink the (now-existing) pool's max to 1 so the held connect saturates it and the next
+	// connect() queues in the adapter's admission gate instead of reaching the pool.
+	const pool = (adapter as unknown as { _pool?: Pool })._pool
+	assert.ok(pool, 'the pool must exist after the first connect()')
+	;(pool as unknown as { options: { max?: number } }).options.max = 1
+
+	// The held call armed its own budget timer; the queued call arms a second one.
+	const timersBeforeQueued = timers.length
+	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+	const queued = adapter.execStream('SELECT 1', [], (e) => { events.push(e) })
+
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(connectCalls.length, 1, 'the second call waits in admission, not the pool')
+
+	// The connectTimeout budget is armed when connect() is entered, while the call is queued.
+	const deadline = timers[timersBeforeQueued]
+	assert.ok(deadline, 'the connectTimeout timer must be armed while the call is queued')
+	assert.equal(deadline.ms, 500)
+	deadline.fn() // the budget expires while the call is still queued
+
+	await boundedReal(queued, 'the queued call to settle on its connectTimeout', 5_000)
+	assert.equal(connectCalls.length, 1, 'the timed-out queued call never reached pool.connect()')
+	assert.deepEqual(events.map((e) => e.kind), ['finish'])
+	assert.equal(events[0]!.error?.kind, 'connect', 'the budget expiry reports a connect error')
+	assert.match(events[0]!.error?.message ?? '', /timed out/, 'the connectTimeout message')
+
+	// Free the held slot: the held call finishes on its own client, and the removed queued call
+	// must not consume a slot in its place.
+	const fakeClient = Object.assign(new EventEmitter(), {
+		release: (): void => {},
+		getTransactionStatus: (): 'I' => 'I',
+		query: (arg: unknown): unknown => {
+			if (arg instanceof Query) {
+				queueMicrotask(() => arg.emit('end', { fields: [], rowCount: null, command: 'SELECT' }))
+				return arg
+			}
+			return Promise.resolve({ fields: [], rows: [], rowCount: null })
+		},
+	})
+	connectCalls[0]!.resolve(fakeClient as unknown as PoolClient)
+	await boundedReal(hold, 'the held call to finish after its client arrives', 5_000)
+	assert.equal(connectCalls.length, 1, 'the held call is the only pool.connect() ever made')
+	assert.equal(holdEvents.filter((e) => e.kind === 'finish').length, 1)
+})
+
+// scan-20261205-0012 #21: after admission, pool.connect() must also be bounded by the budget,
+// and a client that arrives after the timeout is returned to the pool (it is healthy - no query
+// ran), not handed out or dropped.
+test('pg: connectTimeout bounds an admitted connect and returns the late client (#21)', { timeout: 20_000 }, async (t) => {
+	const timers = captureTimers(t)
+	let releaseGate!: () => void
+	const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+	let released = 0
+	let releasedArg: unknown
+	let releasedSig!: () => void
+	const releasedP = new Promise<void>((resolve) => { releasedSig = resolve })
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(arg?: unknown): void { releasedArg = arg; released += 1; releasedSig() },
+		connection: { stream: { destroy(): void {} } },
+	}
+	t.mock.method(Pool.prototype, 'connect', () => gate.then(() => fakeClient as unknown as PoolClient))
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p', connectTimeout: 500 } as TConnPg)
+
+	const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+	const run = adapter.execStream('SELECT 1', [], (e) => events.push(e))
+
+	// The connect is admitted immediately (default max 10), so pool.connect() is in flight and
+	// the budget timer is armed for the connect phase itself.
+	const deadline = timers.find((arm) => arm.ms === 500)
+	assert.ok(deadline, 'the connectTimeout timer is armed once the connect is admitted')
+	deadline!.fn() // the budget expires while pool.connect() hangs
+
+	await boundedReal(run, 'the admitted call to settle on its connectTimeout', 5_000)
+	assert.deepEqual(events.map((e) => e.kind), ['finish'])
+	assert.equal(events[0]!.error?.kind, 'connect', 'the budget expiry reports a connect error')
+	assert.match(events[0]!.error?.message ?? '', /timed out/, 'the connectTimeout message')
+
+	// The client arrives late: it is healthy (no query ran), so it is returned to the pool,
+	// not handed out and not dropped.
+	releaseGate()
+	await boundedReal(releasedP, 'the late client to be released', 5_000)
+	assert.equal(released, 1)
+	assert.equal(releasedArg, false, 'release(false) returns the client to the pool, not dropped')
+})

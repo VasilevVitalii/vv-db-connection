@@ -1159,8 +1159,8 @@ test('mssql: the real tedious Request exposes the borrowed connection once sent'
 })
 
 // #10: destroy() throwing must not skip the release of an already-excluded connection —
-// forceReleaseTx falls back to close() and then releases, so the borrow is still handed
-// back once the connection is no longer live.
+// forceReleaseTx retries destroy() once, then falls back to close() and releases, so the
+// borrow is still handed back once the connection is no longer live.
 test('mssql: force-release falls back to close() and still releases when destroy() throws', async () => {
 	const origPool = sql.ConnectionPool
 	const origTx = sql.Transaction
@@ -1196,16 +1196,16 @@ test('mssql: force-release falls back to close() and still releases when destroy
 		await startedP
 		ac.abort()
 		await within(run, 5_000, 'execTxDynamic to settle after the abort')
-		assert.deepEqual(order, ['destroy', 'close', 'release'], 'destroy first, close() as the fallback, then release')
+		assert.deepEqual(order, ['destroy', 'destroy', 'close', 'release'], 'destroy retried once, then close() as the fallback, then release')
 	} finally {
 		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = origPool
 		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = origTx
 	}
 })
 
-// #10: when neither destroy() nor close() can tear the connection down, forceReleaseTx must
-// NOT hand the still-live session back — release() is skipped and the background pool.close()
-// destroys it instead.
+// #10: when neither destroy() (retried once) nor close() can tear the connection down,
+// forceReleaseTx must NOT hand the still-live session back — release() is skipped and the
+// background pool.close() destroys it instead.
 test('mssql: force-release skips release() when the connection cannot be torn down', async () => {
 	const origPool = sql.ConnectionPool
 	const origTx = sql.Transaction
@@ -1238,7 +1238,7 @@ test('mssql: force-release skips release() when the connection cannot be torn do
 		await startedP
 		ac.abort()
 		await within(run, 5_000, 'execTxDynamic to settle after the abort')
-		assert.deepEqual(order, ['destroy', 'close'], 'destroy attempted, then the pool closed; release() must not run on a still-live connection')
+		assert.deepEqual(order, ['destroy', 'destroy', 'close'], 'destroy retried once, then the pool closed; release() must not run on a still-live connection')
 	} finally {
 		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = origPool
 		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = origTx

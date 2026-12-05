@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { withTxTimeout } from '../src/db/helpers'
+import { withTxTimeout, awaitWithSignal } from '../src/db/helpers'
 
 // Regression guards for review2 2.2: a rejected transaction body used to be labelled
 // TIMEOUT (hiding the real error), and invalid deadlines were accepted silently - a
@@ -451,4 +451,59 @@ test('withTxTimeout: a synchronously throwing body with a deadline reports tx an
 	})
 	assert.equal(r.ok, false)
 	if (!r.ok) assert.equal(r.error.kind, 'tx')
+})
+
+// scan-20261205-0012 #5: a hostile signal whose `reason` getter throws must not leave the
+// call settled-without-resolving (settled/cleanup ran before the throw, so the promise would
+// hang) nor skip the internal abort. The reason is read once under guard and its snapshot is
+// used for both the reported error and the internal cancellation forwarding.
+test('withTxTimeout settles as aborted even when the external signal reason getter throws', { timeout: 5_000 }, async () => {
+	const controller = new AbortController()
+	// Shadow the prototype getter with an own property that throws; controller.abort() still
+	// fires the event (it stores the reason in an internal slot, not through this getter).
+	Object.defineProperty(controller.signal, 'reason', {
+		get() { throw new Error('hostile reason getter') },
+		configurable: true,
+	})
+	let bodyRan = false
+	let internalFired = false
+	const rPromise = withTxTimeout(undefined, async (signal) => {
+		bodyRan = true
+		signal.addEventListener('abort', () => { internalFired = true }, { once: true })
+		await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+		return { ok: true as const, result: 1 }
+	}, controller.signal)
+	await flushMicrotasks()
+	controller.abort(new Error('cancelled by caller'))
+	const r = await rPromise
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'aborted')
+	assert.equal(bodyRan, true, 'the body must have started before the abort')
+	assert.equal(internalFired, true, 'the internal signal must still fire despite the throwing reason getter')
+})
+
+// scan-20261205-0012 #5 (awaitWithSignal): the waiter must still be rejected when the signal
+// fires with a throwing `reason` getter - the handler removes the waiter from the shared set
+// before reading the reason, so a throw there would reject the promise only if guarded;
+// otherwise the waiter's promise hangs (removed from the set, never rejected).
+test('awaitWithSignal rejects the waiter even when the signal reason getter throws', { timeout: 5_000 }, async () => {
+	// Abort fires after awaitWithSignal has registered its waiter.
+	const live = new AbortController()
+	Object.defineProperty(live.signal, 'reason', {
+		get() { throw new Error('hostile reason getter') },
+		configurable: true,
+	})
+	const liveP = awaitWithSignal(new Promise<number>(() => {}), live.signal)
+	live.abort(new Error('cancelled by caller'))
+	await assert.rejects(liveP, (err: unknown) => (err as { kind?: string }).kind === 'aborted')
+
+	// Already-aborted signal: awaitWithSignal must reject (not throw) even when reading the
+	// reason would throw.
+	const dead = new AbortController()
+	Object.defineProperty(dead.signal, 'reason', {
+		get() { throw new Error('hostile reason getter') },
+		configurable: true,
+	})
+	dead.abort(new Error('cancelled by caller'))
+	await assert.rejects(awaitWithSignal(new Promise<number>(() => {}), dead.signal), (err: unknown) => (err as { kind?: string }).kind === 'aborted')
 })

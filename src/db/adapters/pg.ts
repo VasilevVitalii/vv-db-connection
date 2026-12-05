@@ -154,9 +154,19 @@ function splitStatements(boundary: string): string[] {
 	const parts: string[] = []
 	const stack: Array<'atomic' | 'case'> = []
 	let start = 0
-	// Alternation order matters: BEGIN ATOMIC must win over a bare BEGIN. The identifier-boundary
-	// lookahead matches the WHOLE token (not a prefix), so BEGINNING/CASES/ENDING are not hits.
-	const re = /BEGIN[ \t\r\n]+ATOMIC(?![A-Za-z0-9_$\x80-\u{10FFFF}])|BEGIN(?![A-Za-z0-9_$\x80-\u{10FFFF}])|CASE(?![A-Za-z0-9_$\x80-\u{10FFFF}])|END(?![A-Za-z0-9_$\x80-\u{10FFFF}])|;/giu
+	// Alternation order matters: BEGIN ATOMIC must win over a bare BEGIN. A keyword is matched
+	// as a WHOLE token on BOTH sides - the lookahead stops a prefix (BEGINNING/CASES/ENDING),
+	// and the lookbehind stops an identifier that merely ends in the keyword (weekend, atbegin):
+	// `weekend` must not close a body early and `atbegin atomic` must not open a phantom one.
+	const ident = String.raw`[A-Za-z0-9_$\x80-\u{10FFFF}]`
+	const re = new RegExp(
+		`(?<!${ident})BEGIN[ \	\\r\\n]+ATOMIC(?!${ident})` +
+		`|(?<!${ident})BEGIN(?!${ident})` +
+		`|(?<!${ident})CASE(?!${ident})` +
+		`|(?<!${ident})END(?!${ident})` +
+		`|;`,
+		'giu',
+	)
 	let m: RegExpExecArray | null
 	while ((m = re.exec(boundary)) !== null) {
 		const tok = m[0].toUpperCase()
@@ -166,7 +176,11 @@ function splitStatements(boundary: string): string[] {
 				start = m.index + 1
 			}
 		} else if (tok.startsWith('BEGIN') && tok.includes('ATOMIC')) {
-			stack.push('atomic')
+			// A routine body's BEGIN ATOMIC always follows the routine header, so it is never the
+			// leading token of its statement. A statement that BEGINS with BEGIN (a transaction,
+			// possibly with a stray ATOMIC after it) must surface as tx control, not swallow every
+			// later statement into a phantom body. Only the former opens an atomic body.
+			if (boundary.slice(start, m.index).trim() !== '') stack.push('atomic')
 		} else if (tok === 'CASE') {
 			stack.push('case')
 		} else if (tok === 'END') {
@@ -230,11 +244,14 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// SET [ SESSION | LOCAL ] <name> [ = | TO ] ... (any value: the mode is pinned to on,
 		// so even a redundant = on is rejected as unsupported)
 		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
-		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// SET/SESSION/LOCAL are matched case-insensitively (PostgreSQL accepts any casing of the
+		// keyword); only the quoted name stays exact, because a quoted identifier is case-sensitive.
+		if (/^(?i:SET(?:\s+(?:SESSION|LOCAL))?\s+)"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
 		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
 		// role/database default, which may be off even though the session started with on.
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
+		// RESET/SESSION/LOCAL are matched case-insensitively; only the quoted name stays exact.
+		if (/^(?i:RESET(?:\s+(?:SESSION|LOCAL))?\s+)"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/u.test(stmt)) return true
 		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
 		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
 		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
@@ -309,7 +326,7 @@ const WRAPPED_RELEASE = Symbol('vvWrappedRelease')
 // here until a client of the SAME pool is returned, so an old pool being torn down can never
 // gate a fresh pool built by a concurrent connect().
 type TAdmissionEntry = {
-	waiter: { pool: Pool; reject: (err: Error) => void }
+	waiter: { pool: Pool; reject: (err: Error) => void; cancel?: () => void }
 	start: () => void
 	dispose: (() => void) | undefined
 }
@@ -383,7 +400,7 @@ export class PgAdapter implements IDbAdapterInternal {
 	// waits on. pg-pool's end() tears down idle and checked-out clients but leaves queued
 	// borrowers hanging forever, so close() must reject the waiters bound to the pool it is
 	// ending - otherwise an exec()/execStream() that is queued when close() runs never settles.
-	private _pendingConnects = new Set<{ pool: Pool; reject: (err: Error) => void }>()
+	private _pendingConnects = new Set<{ pool: Pool; reject: (err: Error) => void; cancel?: () => void }>()
 	// Admission serialized in front of pool.connect(): pg-pool keeps its own FIFO of connect()
 	// waiters with no cancellation, so an aborted call left queued there would accumulate
 	// without bound (connectTimeout is off) and take a slot ahead of live ones. At most `max`
@@ -414,26 +431,59 @@ export class PgAdapter implements IDbAdapterInternal {
 	// this connect() is still queued rejects it instead of leaving it pending forever. Admission
 	// is serialized in front of pool.connect() (see _poolAdmission): a cancel removes a queued
 	// request before it ever reaches pg-pool's uncancellable wait queue, and each returned or
-	// dropped client frees one admission slot.
+	// dropped client frees one admission slot. connectTimeout is a total budget from the moment
+	// connect() is entered - pg-pool's own connectionTimeoutMillis only starts when a NEW client
+	// is created, so it cannot bound a wait for an idle slot - one timer covers both the
+	// admission wait and pool.connect() itself.
 	private connect(signal?: AbortSignal): Promise<PoolClient> {
 		const pool = this.pool()
 		const max = (pool as unknown as { options?: { max?: number } }).options?.max ?? 10
 		const admission = this._admissionFor(pool)
+		const timeoutMs = this.p.connectTimeout
+		const hasTimeout = timeoutMs !== undefined && timeoutMs !== 0
 		return new Promise<PoolClient>((resolve, reject) => {
-			const waiter = { pool, reject }
+			const waiter: { pool: Pool; reject: (err: Error) => void; cancel?: () => void } = { pool, reject }
 			this._pendingConnects.add(waiter)
 			const entry: TAdmissionEntry = { waiter, start: (): void => {}, dispose: undefined }
+			// The first settle wins; every later one is a no-op, so a client that arrives after
+			// the timeout (or a rejection that lands after close()/abort) is not handed out twice.
+			let timer: ReturnType<typeof setTimeout> | undefined
+			const clearTimer = (): void => { if (timer !== undefined) { clearTimeout(timer); timer = undefined } }
+			const settle = (fn: () => void): boolean => {
+				if (!this._pendingConnects.delete(waiter)) return false // close()/timeout/abort already settled
+				clearTimer()
+				fn()
+				return true
+			}
+			if (hasTimeout) {
+				timer = setTimeout(() => {
+					timer = undefined
+					// Remove the entry while it is still queued, so a slot freed later never starts
+					// a connect() for an already-timed-out call, and drop its abort listener.
+					const i = admission.queue.indexOf(entry)
+					if (i >= 0) {
+						admission.queue.splice(i, 1)
+						entry.dispose?.()
+					}
+					settle(() => reject(new Error(`pg: connect timed out after ${timeoutMs} ms`)))
+				}, timeoutMs)
+				waiter.cancel = clearTimer
+			}
 			entry.start = (): void => {
 				pool.connect().then(
 					(c) => {
-						// If the waiter is no longer registered, close() already rejected this
-						// connect and settled the promise: resolve(c) would be a no-op and the
+						// If the waiter is no longer registered, close()/timeout already rejected
+						// this connect and settled the promise: resolve(c) would be a no-op and the
 						// client would stay checked out, hanging pool.end(). Hand the healthy
 						// client back to the pool instead.
-						if (this._pendingConnects.delete(waiter)) resolve(this._track(c, pool))
-						else { c.release(false); this._slotFreed(pool) }
+						if (settle(() => resolve(this._track(c, pool)))) return
+						c.release(false)
+						this._slotFreed(pool)
 					},
-					(err) => { this._pendingConnects.delete(waiter); this._slotFreed(pool); reject(err) },
+					(err) => {
+						this._slotFreed(pool)
+						settle(() => reject(err))
+					},
 				)
 			}
 			if (admission.outstanding < max) {
@@ -448,8 +498,7 @@ export class PgAdapter implements IDbAdapterInternal {
 						const i = admission.queue.indexOf(entry)
 						if (i < 0) return
 						admission.queue.splice(i, 1)
-						this._pendingConnects.delete(waiter)
-						reject(abortError(signal.reason))
+						settle(() => reject(abortError(signal.reason)))
 					})
 					: undefined
 				admission.queue.push(entry)
@@ -525,6 +574,7 @@ export class PgAdapter implements IDbAdapterInternal {
 			for (const w of [...this._pendingConnects]) {
 				if (w.pool === pool) {
 					this._pendingConnects.delete(w)
+					w.cancel?.() // drop the connectTimeout timer, so it cannot fire after close() settled the waiter
 					w.reject(new Error('pg: the connection pool was closed'))
 				}
 			}

@@ -62,7 +62,7 @@ export const pgCatalog: CatalogAdapter = {
 	},
 
 	async listTables(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, c.relname AS name, obj_description(c.oid, 'pg_class') AS comment
@@ -79,7 +79,7 @@ export const pgCatalog: CatalogAdapter = {
 	},
 
 	async listViews(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, c.relname AS name, obj_description(c.oid, 'pg_class') AS comment
@@ -107,7 +107,7 @@ export const pgCatalog: CatalogAdapter = {
 				`SELECT c.relkind AS relkind, obj_description(c.oid, 'pg_class') AS comment
 				 FROM pg_class c
 				 JOIN pg_namespace n ON n.oid = c.relnamespace
-				 WHERE c.relname = :table AND n.nspname = :schema AND c.relkind IN ('r','p','f','v','m')`,
+				 WHERE c.relname::text = :table AND n.nspname::text = :schema AND c.relkind IN ('r','p','f','v','m')`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			),
@@ -185,7 +185,7 @@ export const pgCatalog: CatalogAdapter = {
 				          (SELECT pg_get_expr(m.typdefaultbin, 0) FROM bt m WHERE m.lvl = 0 AND m.typtype = 'd' AND m.typdefaultbin IS NOT NULL) AS dom_default
 				   FROM bt b WHERE b.typtype <> 'd' LIMIT 1
 				 ) bt ON true
-				 WHERE c.relname = :table AND n.nspname = :schema AND a.attnum > 0 AND NOT a.attisdropped
+				 WHERE c.relname::text = :table AND n.nspname::text = :schema AND a.attnum > 0 AND NOT a.attisdropped
 				 ORDER BY a.attnum`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -198,7 +198,7 @@ export const pgCatalog: CatalogAdapter = {
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
 			 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
 			 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
-			 WHERE c.relname = :table AND n.nspname = :schema AND i.indisprimary AND u.ord <= i.indnkeyatts
+			 WHERE c.relname::text = :table AND n.nspname::text = :schema AND i.indisprimary AND u.ord <= i.indnkeyatts
 			 ORDER BY u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -258,13 +258,13 @@ export const pgCatalog: CatalogAdapter = {
 		const params: TDbParam[] = []
 		if (o.schema !== undefined && o.table !== undefined) {
 			// Пара сторон: иначе FK для A.X вернёт и FK между B.X и A.Y (кросс-схемное ложное срабатывание).
-			filters.push('((n1.nspname = :schema AND c1.relname = :table) OR (n2.nspname = :schema AND c2.relname = :table))')
+			filters.push('((n1.nspname::text = :schema AND c1.relname::text = :table) OR (n2.nspname::text = :schema AND c2.relname::text = :table))')
 			params.push(p('schema', o.schema), p('table', o.table))
 		} else if (o.schema !== undefined) {
-			filters.push('(n1.nspname = :schema OR n2.nspname = :schema)')
+			filters.push('(n1.nspname::text = :schema OR n2.nspname::text = :schema)')
 			params.push(p('schema', o.schema))
 		} else if (o.table !== undefined) {
-			filters.push('(c1.relname = :table OR c2.relname = :table)')
+			filters.push('(c1.relname::text = :table OR c2.relname::text = :table)')
 			params.push(p('table', o.table))
 		}
 		// A partitioned referencing table clones the FK onto each child partition
@@ -285,13 +285,19 @@ export const pgCatalog: CatalogAdapter = {
 				`SELECT con.conname AS name,
 				        n1.nspname AS schema_name, c1.relname AS table_name,
 				        n2.nspname AS referenced_schema, c2.relname AS referenced_table,
-				        con.confdeltype AS on_delete, con.confupdtype AS on_update
-				 FROM pg_constraint con
-				 JOIN pg_class c1 ON c1.oid = con.conrelid
-				 JOIN pg_namespace n1 ON n1.oid = c1.relnamespace
-				 JOIN pg_class c2 ON c2.oid = con.confrelid
-				 JOIN pg_namespace n2 ON n2.oid = c2.relnamespace
-				 WHERE ${fkWhere}`,
+				        con.confdeltype AS on_delete, con.confupdtype AS on_update,
+				        dcols.del_cols AS on_delete_cols
+				        FROM pg_constraint con
+				        JOIN pg_class c1 ON c1.oid = con.conrelid
+				        JOIN pg_namespace n1 ON n1.oid = c1.relnamespace
+				        JOIN pg_class c2 ON c2.oid = con.confrelid
+				        JOIN pg_namespace n2 ON n2.oid = c2.relnamespace
+				        LEFT JOIN LATERAL (
+				        SELECT array_agg(a.attname ORDER BY u.ord) AS del_cols
+				        FROM unnest(con.confdelsetcols) WITH ORDINALITY AS u(attnum, ord)
+				        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
+				        ) dcols ON true
+				        WHERE ${fkWhere}`,
 				params,
 				o,
 			),
@@ -333,6 +339,10 @@ export const pgCatalog: CatalogAdapter = {
 			const name = String(r.name)
 			const key = gkey(S(r, 'schema_name'), S(r, 'table_name'), name)
 			const c = colMap.get(key) ?? { columns: [], referencedColumns: [] }
+			// ON DELETE SET NULL (col)/SET DEFAULT (col): список дочерних колонок из
+			// pg_constraint.confdelsetcols (номера атрибутов разрешены в имена в SQL).
+			// null — правило без списка колонок; у остальных СУБД поля нет вовсе.
+			const delCols = r.on_delete_cols
 			out.push({
 				name,
 				schema: S(r, 'schema_name'),
@@ -343,6 +353,7 @@ export const pgCatalog: CatalogAdapter = {
 				referencedColumns: c.referencedColumns,
 				onDelete: refAction(S(r, 'on_delete')),
 				onUpdate: refAction(S(r, 'on_update')),
+				onDeleteColumns: delCols == null ? null : Array.isArray(delCols) ? delCols.map((x) => String(x)) : null,
 			})
 		}
 		return { ok: true, result: out }
@@ -361,7 +372,7 @@ export const pgCatalog: CatalogAdapter = {
 			 JOIN pg_namespace n ON n.oid = t.relnamespace
 			 CROSS JOIN LATERAL unnest(ix.indkey::int2[], ix.indoption::int2[]) WITH ORDINALITY AS u(attnum, opt, ord)
 			 LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
-			 WHERE t.relname = :table AND n.nspname = :schema AND ix.indisvalid AND u.ord <= ix.indnkeyatts
+			 WHERE t.relname::text = :table AND n.nspname::text = :schema AND ix.indisvalid AND u.ord <= ix.indnkeyatts
 			 ORDER BY i.relname, u.ord`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -396,7 +407,7 @@ export const pgCatalog: CatalogAdapter = {
 				 JOIN pg_index i ON i.indexrelid = con.conindid
 				 CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(col, ord)
 				 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.col
-				 WHERE t.relname = :table AND n.nspname = :schema AND con.contype IN ('p','u')
+				 WHERE t.relname::text = :table AND n.nspname::text = :schema AND con.contype IN ('p','u')
 				   AND u.ord <= i.indnkeyatts
 				 ORDER BY con.conname, u.ord`,
 				[p('table', o.table), p('schema', schema)],
@@ -429,7 +440,7 @@ export const pgCatalog: CatalogAdapter = {
 				 JOIN pg_namespace n ON n.oid = t.relnamespace
 				 LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
 				 LEFT JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
-				 WHERE t.relname = :table AND n.nspname = :schema AND con.contype = 'c'
+				 WHERE t.relname::text = :table AND n.nspname::text = :schema AND con.contype = 'c'
 				 ORDER BY con.conname, u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -461,7 +472,7 @@ export const pgCatalog: CatalogAdapter = {
 				: o.kind === 'function'
 					? "AND p.prokind IN ('f','w')"
 					: "AND p.prokind IN ('p','f','w')"
-		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, p.proname AS name, p.prokind AS prokind,
@@ -513,8 +524,8 @@ export const pgCatalog: CatalogAdapter = {
 	},
 
 	async listTriggers(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : ''
-		const tableClause = o.table !== undefined ? 'AND c.relname = :table' : ''
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : ''
+		const tableClause = o.table !== undefined ? 'AND c.relname::text = :table' : ''
 		const params: TDbParam[] = []
 		if (o.schema !== undefined) params.push(p('schema', o.schema))
 		if (o.table !== undefined) params.push(p('table', o.table))
@@ -555,7 +566,7 @@ export const pgCatalog: CatalogAdapter = {
 	},
 
 	async listSequences(db, o) {
-		const schemaClause = o.schema !== undefined ? 'AND n.nspname = :schema' : `AND ${NON_SYSTEM}`
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, c.relname AS name

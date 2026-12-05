@@ -99,7 +99,15 @@ function formatAddress(host: string, port: number): string {
 
 export function dbTitle(c: TConnectionParam): string {
 	switch (c.kind) {
-		case 'mssql': return `${formatAddress(c.server, c.port ?? 1433)} [${c.database ?? 'default'}]`
+		// A named instance (host\instance) resolves its port through SQL Browser, so appending
+		// :1433 would misreport the endpoint (the instance may listen elsewhere). Print the
+		// server verbatim for a named instance; a plain host keeps the host:port format.
+		case 'mssql': {
+			const named = c.server.includes('\\')
+			return named
+				? `${c.server} [${c.database ?? 'default'}]`
+				: `${formatAddress(c.server, c.port ?? 1433)} [${c.database ?? 'default'}]`
+		}
 		case 'pg':    return `${formatAddress(c.host, c.port ?? 5432)} [${c.database}]`
 		case 'ora':   return `${formatAddress(c.host, c.port ?? 1521)} [${c.service}]`
 		case 'fb':    return `${formatAddress(c.host, c.port ?? 3050)} [${c.database}]`

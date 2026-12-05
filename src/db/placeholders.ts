@@ -63,11 +63,14 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // escaped quote, not the end). PG_STRING_GAP is shared with the comment-masking pass below so
 // the two passes agree on what separates a continuation.
 const PG_GAP_COMMENT = String.raw`--[^\r\n]*(?:\r\n|\n|\r)`
-// Whitespace in a pg string-continuation gap: `\s` plus a -- line comment, which pg treats
-// as a single whitespace character there (its terminating newline satisfies the concatenation
-// rule). Both the substitution atom and the comment-masking pass must skip it, or they close
-// the E-string at the comment and re-scan the continuation part as a fresh literal.
-const PG_GAP_WS = String.raw`\s`
+// Whitespace in a pg string-continuation gap: the explicit ASCII set the comment-masking pass
+// below skips, plus a -- line comment, which pg treats as a single whitespace character there
+// (its terminating newline satisfies the concatenation rule). The set is written out - NOT JS
+// `\s`, which also matches a non-breaking space and other Unicode whitespace pg does not treat
+// as whitespace - so the substitution atom and the comment-masking pass agree on what
+// separates a continuation; otherwise the E-string would glue to the next literal across a
+// char the masker reads as code and swallow a :name after it.
+const PG_GAP_WS = String.raw`[ \t\n\r\f\v]`
 // The gap between two concatenated string constants: whitespace and/or -- line comments, with
 // at least one newline (a comment's terminator counts). The leading run is lazy so it does not
 // eat the newline that the middle alternative must find.
@@ -192,15 +195,34 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	return scan
 }
 
-// Inside [ ... ], whether the previous significant code character leaves the next token in
+// Inside [ ... ], whether the previous significant code token leaves the next token in
 // operand position (a :name there is a bind) rather than after a value (a colon there is the
 // slice separator, arr[lo:hi], and the name is a column reference). `[` and `,` start a
-// subscript, `(` and the operators are followed by an operand; anything else - identifier,
-// number, string, `)`, `]` - is a completed value.
+// subscript, `(` and the operators are followed by an operand, and a standalone `:` is the
+// slice separator whose upper bound is an operand (arr[1: :hi] binds :hi); anything else -
+// identifier, number, string, `)`, `]` - is a completed value. Multi-character operators are
+// handled by their last character: every char of `::`, `<=`, `->>` etc. expects an operand,
+// and the identifier that follows (a cast type, for `::`) resets the flag to "value".
 function expectsOperand(ch: string): boolean {
 	return ch === '[' || ch === ',' || ch === '(' || ch === '+' || ch === '-' || ch === '*' ||
 		ch === '/' || ch === '%' || ch === '=' || ch === '<' || ch === '>' || ch === '|' ||
-		ch === '&' || ch === '^' || ch === '~' || ch === '!' || ch === '?'
+		ch === '&' || ch === '^' || ch === '~' || ch === '!' || ch === '?' || ch === ':'
+}
+
+// Keywords that precede an expression: after one, the next :name inside [ ... ] is in operand
+// position (a bind) - ARRAY[CASE WHEN x THEN :v END] binds :v. Matched case-insensitively
+// because pg folds unquoted identifiers, and every word here is reserved, so a bare
+// identifier can never collide with one. `CASE` precedes the case operand (simple CASE) or
+// the first WHEN.
+const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'IS'])
+// An identifier-continuation code unit for the token scan in mapPlaceholders: ASCII letters,
+// digits, `_` and `$`, plus any non-ASCII code unit (pg continues an identifier on every byte
+// >= 0x80). Used only to read one word at a time so a keyword (THEN/ELSE/...) is told apart
+// from an identifier (a value) - a word carrying a non-ASCII unit never equals an ASCII
+// keyword, which is exactly right.
+function isIdentCont(code: number): boolean {
+	return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) ||
+		(code >= 0x61 && code <= 0x7a) || code === 0x5f || code === 0x24 || code >= 0x80
 }
 
 // End index (exclusive) of a masked-comment token at s[i], or -1. A token is
@@ -208,7 +230,11 @@ function expectsOperand(ch: string): boolean {
 // control range; the private-use fallback only covers a degenerate all-control input). A
 // control character is not legal SQL, so a `<sep>digits<sep>` run in the code between matches
 // can only be a mask token. The trailing space the masker appends is included, so the run is
-// swallowed as whitespace whole.
+// swallowed as whitespace whole. This is the FALLBACK for callers that do not thread the
+// masker's own `skip` closure into mapPlaceholders: its private-use branch can misfire on a
+// pg identifier that happens to read as `<private-use><digits><private-use>`, which is exactly
+// why the caller-side `skip` (closed over the real separator AND the recorded comments) is
+// preferred.
 function maskTokenEnd(s: string, i: number): number {
 	const sep = s.charCodeAt(i)
 	const isControl = sep < 0x20 && sep !== 0x09 && sep !== 0x0a && sep !== 0x0d
@@ -225,7 +251,7 @@ function maskTokenEnd(s: string, i: number): number {
 	return j + 2 // past the token and the ASCII space the masker appends
 }
 
-export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false, standardConformingStrings = true): string {
+export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false, standardConformingStrings = true, skip?: (s: string, i: number) => number): string {
 	// A plain '...' literal is scanned with standard_conforming_strings = on rules (a
 	// backslash is an ordinary character). The off mode would need a different string atom, so
 	// a caller on such a server must be rejected here rather than have its query silently
@@ -253,17 +279,31 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		const groups = args[args.length - 1] as { ph?: string }
 		const offset = args[args.length - 3] as number
 		// Advance depth over the code since the previous match and remember whether the last
-		// significant code character expects an operand. A masked-comment token
+		// significant code token expects an operand. A masked-comment token
 		// (`<sep><idx><sep> `) is skipped as whitespace, so a comment inside brackets does not
-		// move the bind position.
+		// move the bind position. `skip` is the masker's own closure: it jumps only the tokens
+		// this maskBlockComments call recorded (with its exact separator), never an identifier
+		// that merely resembles one; the maskTokenEnd fallback serves callers that mask
+		// without threading the closure through.
 		const between = query.slice(last, offset)
-		for (let k = 0; k < between.length; k++) {
-			const tokenEnd = maskTokenEnd(between, k)
-			if (tokenEnd !== -1) { k = tokenEnd - 1; continue }
+		const skipMask = skip ?? maskTokenEnd
+		for (let k = 0; k < between.length; ) {
+			const tokenEnd = skipMask(between, k)
+			if (tokenEnd !== -1) { k = tokenEnd; continue }
 			const ch = between.charAt(k)
-			if (ch === '[') depth++
-			else if (ch === ']' && depth > 0) depth--
-			if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\f' && ch !== '\v') operandExpected = expectsOperand(ch)
+			if (ch === ' ' || ch === '	' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') { k++; continue }
+			if (ch === '[') { depth++; operandExpected = true; k++; continue }
+			if (ch === ']') { if (depth > 0) depth--; operandExpected = false; k++; continue }
+			const code = between.charCodeAt(k)
+			if (isIdentCont(code)) {
+				let end = k
+				while (end < between.length && isIdentCont(between.charCodeAt(end))) end++
+				operandExpected = OPERAND_KEYWORDS.has(between.slice(k, end).toUpperCase())
+				k = end
+				continue
+			}
+			operandExpected = expectsOperand(ch)
+			k++
 		}
 		last = offset + match.length
 		if (groups.ph === undefined) {
@@ -542,7 +582,8 @@ export function maskBlockComments(
 }
 
 // pg-specific wrapper: pg nests block comments and adds E'' strings and $tag$ dollar quotes
-// on top of the common literals.
-export function maskPgBlockComments(sql: string, standardConformingStrings = true): { masked: string; restore: (s: string) => string } {
+// on top of the common literals. `skip` is forwarded so the substitution pass can skip only
+// the tokens this run actually recorded (see mapPlaceholders' `skip` parameter).
+export function maskPgBlockComments(sql: string, standardConformingStrings = true): { masked: string; restore: (s: string) => string; skip: (s: string, i: number) => number } {
 	return maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true, standardConformingStrings })
 }

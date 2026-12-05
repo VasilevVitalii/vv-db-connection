@@ -281,7 +281,7 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; va
 		if (found.direction !== undefined && found.direction !== 'in') throw new Error(`fb: ${found.direction} parameters are not supported`)
 		values.push(found.value)
 		return '?'
-	}, bodyAt < 0 ? undefined : bodyAt, SQL_ATOM_FB))
+	}, bodyAt < 0 ? undefined : bodyAt, SQL_ATOM_FB, false, true, skip))
 	return { sql, values }
 }
 
@@ -1020,7 +1020,9 @@ export class FbAdapter implements IDbAdapterInternal {
 					inFlightExecs.add(p)
 					// Observe the driver operation's own rejection so a late failure after the
 					// transaction is torn down is not unhandled, and remember the first error for
-					// the COMMIT-time gate below.
+					// the COMMIT-time gate below. This handler lives on p, not on the race result,
+					// because p can still reject long after the race has settled on a teardown
+					// signal - once the race loses, it no longer forwards p's rejection.
 					p.then(
 						() => { inFlightExecs.delete(p) },
 						(err) => {
@@ -1033,12 +1035,20 @@ export class FbAdapter implements IDbAdapterInternal {
 					// pending forever when the transaction ends around it (abort / connection
 					// loss / the callback exiting without awaiting it). A late driver rejection
 					// is still observed by the handler above.
-					return Promise.race([
+					const r = Promise.race([
 						p,
 						abortPromise,
 						connLostPromise.then((error: TDbError): never => { throw error }),
 						inFlightAbort,
 					])
+					// Observe the race's OWN rejection too: a fire-and-forget exec() (called but
+					// not awaited, not .then()'d) leaves r without a handler, and when the
+					// transaction tears down around it rejectInFlight rejects inFlightAbort, so r
+					// rejects - unhandled, Node would crash on unhandledRejection. This no-op
+					// handler keeps r observed while an awaiting caller still receives the same
+					// rejection from the returned r.
+					r.catch(() => {})
+					return r
 				}
 				let result!: T
 				try {

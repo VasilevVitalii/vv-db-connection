@@ -355,3 +355,41 @@ test('pg: a bind in operand position inside brackets is not a slice separator', 
 	// Regression guard: a colon after a value is still the slice separator, not a bind.
 	assert.equal(mapPlaceholders('SELECT arr[lo:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[lo:hi]')
 })
+
+// scan-20261205-0012 #6: JS \s also matches a non-breaking space, which pg does NOT treat as
+// whitespace. The old gap regex read `\n\u00A0` as a string-continuation gap, glued E'foo' to
+// the next literal and applied E-rules to it, swallowing :x as text. With an explicit pg
+// whitespace set the E-string ends at E'foo', the continuation is re-scanned as a plain
+// string, and :x is a bind again.
+test('pg: a non-breaking space is not whitespace in a string-continuation gap', () => {
+	const q = "SELECT E'foo'\n\u00A0'it\\'s :x' , :a"
+	assert.equal(mapPlaceholders(q, toAt, undefined, SQL_ATOM_PG), "SELECT E'foo'\n\u00A0'it\\'s @x' , @a")
+})
+
+// scan-20261205-0012 #8: operand position was read off the last significant CHARACTER, so a
+// standalone slice separator (arr[1: :hi]) left the upper bound in "after a value" state and
+// :hi was skipped. The separator is now an operator: after it the upper bound is an operand
+// and :hi binds, while arr[lo:hi] (a column upper bound) still does not.
+test('pg: a standalone slice separator leaves the upper bound in operand position', () => {
+	assert.equal(mapPlaceholders('SELECT arr[1: :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[1: @hi]')
+	assert.equal(mapPlaceholders('SELECT arr[lo:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[lo:hi]')
+})
+
+// scan-20261205-0012 #8: keywords that precede an expression (THEN/ELSE/WHEN/AND/...) were
+// read as ordinary identifiers, so a bind right after them inside ARRAY[...] stayed in "after
+// a value" state and was skipped. They are operators now.
+test('pg: a bind after THEN/ELSE/AND inside an array expression binds', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[CASE WHEN x THEN :v ELSE :w END]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[CASE WHEN x THEN @v ELSE @w END]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[:a AND :b]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[@a AND @b]')
+})
+
+// scan-20261205-0012 #9: mapPlaceholders skipped any `<sep><digits><sep>` run as a mask
+// token, but a private-use char is a legal pg identifier byte, so `\uE00012\uE000` as a slice
+// lower bound was swallowed and the upper-bound :hi wrongly bound. With the masker's own
+// `skip` closure (closed over its real separator AND the recorded comments) only the tokens it
+// actually recorded are skipped, and the identifier stays a slice lower bound.
+test('pg: a private-use identifier that resembles a mask token is not skipped', () => {
+	const sql = 'SELECT arr[\uE00012\uE000:hi] , :a'
+	const { masked, restore, skip } = maskPgBlockComments(sql)
+	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), 'SELECT arr[\uE00012\uE000:hi] , @a')
+})

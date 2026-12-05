@@ -1,9 +1,10 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { DbConnection } from '../src/db/index'
-import type { TConnectionParam, TConnOra, TConnPg } from '../src/db/connection'
+import { dbTitle, type TConnectionParam, type TConnOra, type TConnPg } from '../src/db/connection'
 import type { IDbAdapter, TDbError, TDbParam, TDbRes, TDbStreamEvent, TExecOptions } from '../src/db/types'
 import type { TResult } from '../src/tresult'
+import { StreamAbort } from '../src/db/helpers'
 
 const unknown = { kind: 'unknown' } as unknown as TConnectionParam
 
@@ -1956,4 +1957,108 @@ test('an external abort during COMMIT reports COMMIT_ABORTED', async (t) => {
 	assert.ok(finish, 'the stream must end with a finish event')
 	assert.equal(finish.error.kind, 'aborted')
 	assert.equal(finish.error.code, 'COMMIT_ABORTED', 'an abort inside COMMIT is ambiguous, never a plain ABORTED')
+})
+
+// scan-20261205-0012 #1: a ping answered with a CONNECTION failure must abort the probe's
+// signal so the adapter tears the socket down before the waiting query proceeds - otherwise
+// the query that follows would grab exactly the half-open socket the probe just caught. The
+// abort reason wraps the original error (StreamAbort) so the adapter's abortError() keeps the
+// failure kind instead of relabelling it as a plain external abort.
+test('a connection-failure ping aborts the probe signal', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	const calls: string[] = []
+	let probeSignal: AbortSignal | undefined
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void, signal?: AbortSignal) => {
+			calls.push(query)
+			if (query === 'SELECT 1 AS p') {
+				probeSignal = signal
+				cb({ kind: 'finish', error: { message: 'dead socket', kind: 'connect', code: 'ECONNRESET' } })
+				return
+			}
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	now = 31_000
+	const r = await db.exec('SELECT 2', [])
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'])
+	assert.ok(probeSignal, 'the ping must pass its signal to the adapter')
+	assert.equal(probeSignal?.aborted, true, 'a connection-failure ping must abort the probe signal')
+	assert.ok(probeSignal?.reason instanceof StreamAbort, 'the abort reason must wrap the failure, not a bare throw')
+	assert.equal((probeSignal?.reason as StreamAbort).error.kind, 'connect')
+})
+
+// scan-20261205-0012 #1 (counterpart): a plain SQL error is NOT a connection failure - the
+// server answered, so the socket is healthy and must not be condemned. Only the timeout path
+// and a genuine connection failure abort the probe.
+test('a plain SQL error ping does not abort the probe signal', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	const calls: string[] = []
+	let probeSignal: AbortSignal | undefined
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void, signal?: AbortSignal) => {
+			calls.push(query)
+			if (query === 'SELECT 1 AS p') {
+				probeSignal = signal
+				cb({ kind: 'finish', error: { message: 'permission denied', kind: 'query', code: '42501' } })
+				return
+			}
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+	now = 31_000
+	const r = await db.exec('SELECT 2', [])
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	assert.deepEqual(calls, ['SELECT 1 AS p', 'SELECT 2'])
+	assert.ok(probeSignal, 'the ping must pass its signal to the adapter')
+	assert.equal(probeSignal?.aborted, false, 'a plain SQL error is not a connection failure, so the socket must not be condemned')
+})
+
+// scan-20261205-0012 #2: a value in the positional slot that is neither a number nor a
+// settings object (a JSON string like "5000") used to read options?.timeoutMs === undefined
+// and start the transaction with no deadline. It must be rejected as a TypeError before any
+// driver is loaded.
+test('execTxDynamic rejects a malformed options shape before loading a driver', async () => {
+	const db = new DbConnection(unknown)
+	let factoryRan = false
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => {
+		factoryRan = true
+		throw new Error('the adapter must not be loaded for a malformed options shape')
+	}
+	await assert.rejects(db.execTxDynamic(async () => {}, '5000' as unknown as number), typeErrorWith(/options must be a number/))
+	await assert.rejects(db.execTxDynamic(async () => {}, true as unknown as number), typeErrorWith(/options must be a number/))
+	await assert.rejects(db.execTxDynamic(async () => {}, null as unknown as number), typeErrorWith(/options must be a number/))
+	await assert.rejects(db.execTxDynamic(async () => {}, [] as unknown as number), typeErrorWith(/options must be a number/))
+	assert.equal(factoryRan, false, 'the malformed options must fail before the adapter is loaded')
+})
+
+// scan-20261205-0012 #4: dbTitle() used to append :1433 to a named instance (host\instance),
+// misreporting the endpoint - the instance's port is resolved via SQL Browser and may differ.
+// A named instance is printed verbatim (no port); a plain host keeps the host:port format.
+test('dbTitle prints a named mssql instance without a port', () => {
+	assert.equal(
+		dbTitle({ kind: 'mssql', server: 'dbsrv\\SQLEXPRESS', auth: { kind: 'mssql', user: 'u', password: 'p' } }),
+		'dbsrv\\SQLEXPRESS [default]',
+	)
+	assert.equal(
+		dbTitle({ kind: 'mssql', server: 'dbsrv', auth: { kind: 'mssql', user: 'u', password: 'p' } }),
+		'dbsrv:1433 [default]',
+	)
+	assert.equal(
+		dbTitle({ kind: 'mssql', server: 'dbsrv', port: 1499, auth: { kind: 'mssql', user: 'u', password: 'p' } }),
+		'dbsrv:1499 [default]',
+	)
 })
