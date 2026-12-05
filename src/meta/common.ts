@@ -102,7 +102,7 @@ function oraCategory(t: string, scale?: number | null): TypeCategory {
 function fbCategory(t: string): TypeCategory {
 	if (['smallint', 'integer', 'bigint', 'int128'].includes(t)) return 'integer'
 	if (['numeric', 'decimal'].includes(t)) return 'decimal'
-	if (['float', 'double precision', 'decfloat16', 'decfloat34'].includes(t)) return 'float'
+	if (['float', 'double precision', 'decfloat16', 'decfloat34', 'decfloat(16)', 'decfloat(34)'].includes(t)) return 'float'
 	if (['char', 'varchar', 'blob sub_type text'].includes(t)) return 'string'
 	if (t === 'blob sub_type binary') return 'binary'
 	if (t === 'boolean') return 'boolean'
@@ -114,8 +114,11 @@ function fbCategory(t: string): TypeCategory {
 
 // Классификация pg-типа по OID базового типа (после разворачивания домена). Имя из
 // format_type() зависит от search_path и может выдать встроенное имя (text) для
-// пользовательского типа (app.text); OID встроенных типов фиксирован в каталоге,
-// а пользовательские всегда >= 16384, поэтому классификация по OID однозначна.
+// пользовательского типа (app.text), поэтому классификация по имени неоднозначна.
+// Реализация сопоставляет конкретные фиксированные OID встроенных типов, а НЕ
+// определяет встроенность по диапазону: пользовательские OID могут оказаться ниже
+// 16384 (например, после pg_upgrade), и граница 16384 не является признаком
+// встроенности.
 const PG_TYPE_OID: Readonly<Partial<Record<number, TypeCategory>>> = {
 	16: 'boolean', // bool
 	17: 'binary', // bytea

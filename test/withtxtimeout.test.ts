@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { withTxTimeout } from '../src/db/helpers'
 
@@ -14,14 +15,40 @@ const flushMicrotasks = async (): Promise<void> => {
 	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => process.nextTick(resolve))
 }
 
-test('withTxTimeout returns the body result when there is no deadline', async () => {
-	const r = await withTxTimeout(undefined, async () => ({ ok: true as const, result: 42 }))
-	assert.deepEqual(r, { ok: true, result: 42 })
+// The two "no deadline" tests hold the body on a barrier and assert that withTxTimeout
+// arms no deadline timer while the body is waiting: setTimeout is replaced with a recorder
+// (a stray timer would never fire it and would outlive the call). Only once that holds is
+// the body released and its returned result checked - a body that finishes at once would
+// prove nothing about the timer, since a deadline fired before the body settled would not
+// be observable.
+async function assertNoDeadlineArmsTimer(t: TestContext, timeoutMs: number | undefined, result: number): Promise<void> {
+	const setTimeoutMock = t.mock.method(globalThis, 'setTimeout', () => ({} as unknown as ReturnType<typeof setTimeout>))
+	try {
+		let releaseBody!: () => void
+		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
+		let bodyRan = false
+		const rPromise = withTxTimeout(timeoutMs, async () => {
+			await bodyGate
+			bodyRan = true
+			return { ok: true as const, result }
+		})
+		await flushMicrotasks() // run the body up to the barrier
+		assert.equal(setTimeoutMock.mock.callCount(), 0, 'no deadline must not arm a timer')
+		releaseBody()
+		const r = await rPromise
+		assert.deepEqual(r, { ok: true, result })
+		assert.equal(bodyRan, true, 'the body must run and deliver its result')
+	} finally {
+		setTimeoutMock.mock.restore()
+	}
+}
+
+test('withTxTimeout returns the body result when there is no deadline', async (t) => {
+	await assertNoDeadlineArmsTimer(t, undefined, 42)
 })
 
-test('withTxTimeout treats 0 as no deadline (as before)', async () => {
-	const r = await withTxTimeout(0, async () => ({ ok: true as const, result: 1 }))
-	assert.deepEqual(r, { ok: true, result: 1 })
+test('withTxTimeout treats 0 as no deadline (as before)', async (t) => {
+	await assertNoDeadlineArmsTimer(t, 0, 1)
 })
 
 test('withTxTimeout rejects a negative deadline', () => {
@@ -76,7 +103,7 @@ test('an external signal aborts the transaction with kind aborted', async () => 
 // that a body already running receives the cancel. Here the body starts, registers its own
 // listener on the internal signal, and only then is the external signal aborted - the body
 // must observe the internal signal fire, not merely be skipped.
-test('an external abort reaches an already-running body through the internal signal', async () => {
+test('an external abort reaches an already-running body through the internal signal', { timeout: 5_000 }, async () => {
 	const controller = new AbortController()
 	let releaseRegistered!: () => void
 	const registered = new Promise<void>((resolve) => { releaseRegistered = resolve })
@@ -128,7 +155,7 @@ test('withTxTimeout without a deadline reports a throwing body as tx', async () 
 // review8 §1.1 (variant A): a commit that hangs longer than the deadline is bounded by a
 // separate "hard" timer reporting an ambiguous outcome (kind 'tx', code 'COMMIT_TIMEOUT')
 // - the server may already have committed, so a retry must be idempotent.
-test('withTxTimeout: a hanging commit is bounded by the hard timer', async (t) => {
+test('withTxTimeout: a hanging commit is bounded by the hard timer', { timeout: 5_000 }, async (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] })
 	try {
 		let settled = false
@@ -184,7 +211,7 @@ test('an already-aborted external signal settles at once without running the bod
 // review9 §2.2: armCommitDeadline() called after the race already settled (the deadline
 // fired while the body ignored the signal) must not arm a fresh timer - cleanup() has
 // already run, so a new timer would outlive the call and keep the event loop alive.
-test('withTxTimeout: armCommitDeadline after the deadline is a no-op', async (t) => {
+test('withTxTimeout: armCommitDeadline after the deadline is a no-op', { timeout: 5_000 }, async (t) => {
 	// Track active timer handles across BOTH APIs. The mock setTimeout returns an object
 	// that the real clearTimeout cannot associate with the saved callback, so deadlineFn()
 	// stayed callable even after the timer had been cleared - a premature cancellation in

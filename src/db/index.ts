@@ -159,8 +159,11 @@ export class DbConnection {
 				const { FbAdapter } = await import('./adapters/fb')
 				return new FbAdapter(connection)
 			}
-			default:
-				throw new Error(`unsupported db kind: ${JSON.stringify((connection as { kind: unknown }).kind)}`)
+			default: {
+				const kind = (connection as { kind: unknown }).kind
+				const kindDesc = typeof kind === 'string' ? kind : Object.prototype.toString.call(kind)
+				throw new Error(`unsupported db kind: ${kindDesc}`)
+			}
 		}
 	}
 
@@ -692,10 +695,6 @@ export class DbConnection {
 					})
 				}, abort.signal, onCommitting)
 				runStarted = true
-				// The adapter promise is raced against the timeout; when the timeout wins it is no
-				// longer awaited, so a rejection it produces later must not become a
-				// unhandledRejection that takes the process down on Node >= 15.
-				run.catch(() => {})
 				// The reserved slot is released only after the adapter call settles (either side)
 				// AND the outcome is published in the finally below - see releaseSlot. Settling
 				// here only records the fact; the finally decides when both halves are done. Both

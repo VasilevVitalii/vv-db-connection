@@ -61,6 +61,46 @@ const SECOND_DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', { create: string; drop: 
 	fb: { create: `CREATE TABLE ${secondTable} (id INTEGER NOT NULL PRIMARY KEY, email VARCHAR(50) UNIQUE)`, drop: `DROP TABLE ${secondTable}` },
 }
 
+// Триггер на основной scratch-таблице для listTriggers: создаём его и проверяем, что
+// каталог возвращает его с ожидаемой таблицей, фазой и событиями. pg требует отдельную
+// trigger-функцию, поэтому create/drop — массивы в порядке создания и обратном порядке
+// удаления (у pg DROP TRIGGER должен идти раньше DROP FUNCTION).
+const triggerName = scratchName('vv_meta_trg')
+const pgTriggerFn = scratchName('vv_meta_trgf')
+type TTriggerDdl = { create: string[]; drop: string[]; timing: 'before' | 'after'; events: Array<'insert' | 'update' | 'delete'> }
+const TRIGGER_DDL: Record<'mssql' | 'pg' | 'ora' | 'fb', TTriggerDdl> = {
+	mssql: {
+		create: [`CREATE TRIGGER ${triggerName} ON ${table} AFTER INSERT AS BEGIN SET NOCOUNT ON; END`],
+		drop: [`DROP TRIGGER ${triggerName}`],
+		timing: 'after',
+		events: ['insert'],
+	},
+	pg: {
+		create: [
+			`CREATE FUNCTION ${pgTriggerFn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`,
+			`CREATE TRIGGER ${triggerName} BEFORE INSERT OR UPDATE ON ${table} EXECUTE FUNCTION ${pgTriggerFn}()`,
+		],
+		drop: [
+			`DROP TRIGGER ${triggerName} ON ${table}`,
+			`DROP FUNCTION ${pgTriggerFn}()`,
+		],
+		timing: 'before',
+		events: ['insert', 'update'],
+	},
+	ora: {
+		create: [`CREATE TRIGGER ${triggerName} AFTER INSERT ON ${table} BEGIN NULL; END;`],
+		drop: [`DROP TRIGGER ${triggerName}`],
+		timing: 'after',
+		events: ['insert'],
+	},
+	fb: {
+		create: [`CREATE TRIGGER ${triggerName} FOR ${table} ACTIVE AFTER INSERT POSITION 0 AS BEGIN END`],
+		drop: [`DROP TRIGGER ${triggerName}`],
+		timing: 'after',
+		events: ['insert'],
+	},
+}
+
 // Отдельная пара scratch-таблиц для listForeignKeys: дочерняя ссылается на id родителя
 // инлайновым REFERENCES (имя ограничения СУБД генерирует сама), поэтому в ответе должны
 // появиться обе стороны (table → child, referencedTable → parent) и колонки
@@ -144,10 +184,65 @@ for (const name of providers) {
 		if (r.ok) assert.ok(Array.isArray(r.result))
 	})
 
-	test(`${name} meta: listTriggers`, { skip }, async () => {
-		const r = await db.meta.listTriggers()
-		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
-		if (r.ok) assert.ok(Array.isArray(r.result))
+	test(`${name} meta: listTriggers возвращает созданный триггер (таблица/фаза/события)`, { skip }, async () => {
+		const created = await db.exec(DDL[name].create, [])
+		assert.equal(created.ok, true, created.ok ? '' : created.error.message)
+		if (!created.ok) return
+		await withScratchDrop(db, DDL[name].drop, async () => {
+			const ddl = TRIGGER_DDL[name]
+			// Запоминаем, сколько объектов create реально создано: если один из них упадёт,
+			// удаляем только созданное (pg: функция есть, триггер нет → дропаем функцию).
+			let made = 0
+			let bodyFailed = false
+			let bodyErr: unknown = null
+			try {
+				for (const sql of ddl.create) {
+					const c = await db.exec(sql, [])
+					assert.equal(c.ok, true, c.ok ? '' : c.error.message)
+					if (!c.ok) return
+					made += 1
+				}
+				// Дефолтную схему (dbo/public) берём из listTables — тот же источник истины,
+				// что и в тесте describeTable выше.
+				const tables = await db.meta.listTables()
+				assert.equal(tables.ok, true, tables.ok ? '' : tables.error.message)
+				if (!tables.ok) return
+				const found = tables.result.find((t) => t.name.toLowerCase() === table.toLowerCase())
+				assert.ok(found, 'scratch table not listed by listTables')
+				const trgFilter = { schema: found.schema ?? undefined, table: found.name }
+
+				const r = await db.meta.listTriggers(trgFilter)
+				assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+				if (!r.ok) return
+				const trg = r.result.find((t) => t.name.toLowerCase() === triggerName.toLowerCase())
+				assert.ok(trg, `created trigger ${triggerName} not reported by listTriggers`)
+				if (!trg) return
+				assert.equal(trg.table.toLowerCase(), table.toLowerCase(), 'the trigger must reference the scratch table')
+				assert.equal(trg.timing, ddl.timing, 'the trigger phase must match the DDL')
+				assert.deepEqual(trg.events, ddl.events, 'the trigger events must match the DDL')
+				assert.equal(trg.enabled, true, 'the created trigger must be enabled')
+			} catch (err) {
+				bodyFailed = true
+				bodyErr = err
+				throw err
+			} finally {
+				// Удаляем созданные объекты в обратном порядке создания (DROP TRIGGER у pg
+				// раньше DROP FUNCTION), не давая сбою очистки подменить сбой тела теста.
+				let cleanupErr: unknown = null
+				for (const sql of ddl.drop.slice(ddl.drop.length - made)) {
+					try {
+						const d = await db.exec(sql, [])
+						if (!d.ok) cleanupErr = cleanupErr ?? new Error(`trigger cleanup failed: ${d.error.message}`)
+					} catch (err) {
+						cleanupErr = cleanupErr ?? (err instanceof Error ? err : new Error('trigger cleanup threw', { cause: err }))
+					}
+				}
+				if (cleanupErr != null) {
+					if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'trigger test body and trigger cleanup both failed')
+					throw cleanupErr
+				}
+			}
+		})
 	})
 
 	test(`${name} meta: describeTable/listIndexes/listConstraints на scratch-таблице`, { skip }, async () => {
@@ -172,6 +267,13 @@ for (const name of providers) {
 				// (found?.name ?? table) недостижимы, а фактические schema/name из listTables —
 				// источник истины для всех трёх вызовов.
 				const filter = { schema: found.schema ?? null, table: found.name }
+				// Вторая таблица тоже должна быть видна каталогу — иначе отрицательная
+				// проверка утечки ниже ничего не доказывает: если listIndexes/listConstraints
+				// по ней вернут пусто, отсутствие email в ответе по первой таблице прошло бы
+				// вхолостую. Источник истины — та же запись из listTables.
+				const foundSecond = tables.result.find((t) => t.name.toLowerCase() === secondTable.toLowerCase())
+				assert.ok(foundSecond, 'second scratch table not listed by listTables')
+				const filterSecond = { schema: foundSecond.schema ?? null, table: foundSecond.name }
 
 				const desc = await db.meta.describeTable(filter)
 				assert.equal(desc.ok, true, desc.ok ? '' : desc.error.message)
@@ -189,6 +291,14 @@ for (const name of providers) {
 					assert.deepEqual(pkCols, ['id'], 'the PK index must cover the id column')
 					const leaked = idx.result.some((i) => i.columns.some((c) => (c.name ?? '').toLowerCase() === 'email'))
 					assert.equal(leaked, false, 'listIndexes must not return indexes of another table (email column leaked)')
+					// Позитивная проверка: email-индекс второй таблицы реально виден по ней,
+					// иначе отрицательная проверка выше прошла бы вхолостую.
+					const idx2 = await db.meta.listIndexes(filterSecond)
+					assert.equal(idx2.ok, true, idx2.ok ? '' : idx2.error.message)
+					if (idx2.ok) {
+						const emailIdx = idx2.result.some((i) => i.columns.some((c) => (c.name ?? '').toLowerCase() === 'email'))
+						assert.equal(emailIdx, true, 'listIndexes must report the email index of the second table')
+					}
 				}
 
 				const cons = await db.meta.listConstraints(filter)
@@ -199,6 +309,13 @@ for (const name of providers) {
 					assert.deepEqual(pk.columns.map((c) => c.toLowerCase()), ['id'], 'the PK constraint must cover the id column')
 					const leaked = cons.result.some((c) => c.columns.some((col) => col.toLowerCase() === 'email'))
 					assert.equal(leaked, false, 'listConstraints must not return constraints of another table (email column leaked)')
+					// Позитивная проверка: email-ограничение второй таблицы реально видно по ней.
+					const cons2 = await db.meta.listConstraints(filterSecond)
+					assert.equal(cons2.ok, true, cons2.ok ? '' : cons2.error.message)
+					if (cons2.ok) {
+						const emailCons = cons2.result.some((c) => c.columns.some((col) => col.toLowerCase() === 'email'))
+						assert.equal(emailCons, true, 'listConstraints must report the email constraint of the second table')
+					}
 				}
 			})
 		})

@@ -114,11 +114,12 @@ test('concurrent queries share one pool (createPool is called once)', async (t) 
 	} finally {
 		// Force-open both gates and bounded-wait the launched calls on every path
 		// (including a failed/timed-out wait above), so no acquire is left blocked while
-		// node:test restores the mocks. A cleanup timeout is secondary to the primary
-		// failure.
+		// node:test restores the mocks. allSettled (not all) waits for BOTH: all() would
+		// reject at the first failure and leave the second operation in flight. A cleanup
+		// timeout is secondary to the primary failure.
 		releasePool()
 		bothAcquiring()
-		await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
+		await withTimeout(Promise.allSettled([p1, p2]), 5000, 'concurrent queries cleanup').catch(() => {})
 	}
 	if (caught !== undefined) throw caught
 	await withTimeout(Promise.all([p1, p2]), 5000, 'concurrent queries')
@@ -160,10 +161,19 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	// close(), so close() genuinely races an in-flight createPool rather than a
 	// not-yet-started one (which close() would skip and later leak).
 	let closing: Promise<void> | undefined
+	let closeOutcome: { ok: boolean; err?: unknown } | undefined
 	let caught: unknown
 	try {
 		await withTimeout(createPoolEnteredP, 5000, 'createPool to start during execStream')
 		closing = adapter.close().then(() => { closeResolved = true })
+		// Attach a rejection handler the moment closing is created: it stays pending on
+		// the in-flight createPool (the gate is still closed), and the setImmediate +
+		// waits below give it a window to reject before any handler is attached — which
+		// would surface as an unhandledRejection. Record the outcome for the final check.
+		closing.then(
+			() => { closeOutcome = { ok: true } },
+			(err: unknown) => { closeOutcome = { ok: false, err } },
+		)
 		// Let the promise handlers run while the gate is still closed: the check below must
 		// be false because close() is genuinely pending on the in-flight createPool, not
 		// because the .then() callback has not run yet in this same synchronous stack.
@@ -192,4 +202,5 @@ test('close() during pool creation closes the eventual pool', async (t) => {
 	assert.equal(closeResolved, true, 'close() must settle once the pool is issued')
 	assert.equal(closed, 1, 'the pool created after close() began must still be closed')
 	assert.equal(pOutcome?.ok, true, `execStream must not reject: ${String(pOutcome?.err)}`)
+	assert.equal(closeOutcome?.ok, true, `close() must not reject: ${String(closeOutcome?.err)}`)
 })

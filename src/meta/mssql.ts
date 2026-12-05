@@ -186,8 +186,11 @@ export const mssqlCatalog: CatalogAdapter = {
 				 LEFT JOIN sys.types bt ON bt.user_type_id = ty.system_type_id
 				 JOIN sys.objects o ON o.object_id = c.object_id
 				 JOIN sys.schemas s ON s.schema_id = o.schema_id
-				 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
-				 LEFT JOIN sys.sql_modules sm ON sm.object_id = c.default_object_id
+				 -- Standalone DEFAULT (sp_bindefault) может быть привязан не к столбцу, а к его
+				 -- пользовательскому alias-типу (sys.types.default_object_id). Столбцовый default
+				 -- имеет приоритет; при его отсутствии берём default типа, иначе он теряется.
+				 LEFT JOIN sys.default_constraints dc ON dc.object_id = COALESCE(NULLIF(c.default_object_id, 0), NULLIF(ty.default_object_id, 0))
+				 LEFT JOIN sys.sql_modules sm ON sm.object_id = COALESCE(NULLIF(c.default_object_id, 0), NULLIF(ty.default_object_id, 0))
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
 				 WHERE o.name = :table AND s.name = :schema
@@ -447,8 +450,8 @@ export const mssqlCatalog: CatalogAdapter = {
 			o.kind === 'procedure'
 				? "AND o.type IN ('P','PC')"
 				: o.kind === 'function'
-					? "AND o.type IN ('FN','IF','TF','FS','FT')"
-					: "AND o.type IN ('P','PC','FN','IF','TF','FS','FT')"
+					? "AND o.type IN ('FN','IF','TF','FS','FT','AF')"
+					: "AND o.type IN ('P','PC','FN','IF','TF','FS','FT','AF')"
 		const schemaClause = o.schema !== undefined ? 'AND s.name = :schema' : `AND ${NON_SYSTEM}`
 		const rows = await queryRows(
 			db,

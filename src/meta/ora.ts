@@ -457,7 +457,7 @@ export const oraCatalog: CatalogAdapter = {
 				 JOIN all_ind_columns ic ON ${bin('ic.index_owner', 'i.owner')} AND ${bin('ic.index_name', 'i.index_name')}
 				 LEFT JOIN all_ind_expressions ie
 				   ON ${bin('ie.index_owner', 'i.owner')} AND ${bin('ie.index_name', 'i.index_name')} AND ie.column_position = ic.column_position
-				 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')}
+				 WHERE ${bin('i.table_owner', ':owner')} AND ${bin('i.table_name', ':table_name')} AND i.table_type = 'TABLE'
 				 ORDER BY i.index_name, ic.column_position`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
@@ -575,17 +575,29 @@ export const oraCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT con.constraint_name AS name, con.search_condition AS expression
+				`SELECT con.constraint_name AS name, con.search_condition AS expression, col.column_name AS column_name
 				 FROM all_constraints con
+				 LEFT JOIN all_cons_columns col ON ${bin('col.owner', 'con.owner')} AND ${bin('col.constraint_name', 'con.constraint_name')}
 				 WHERE ${bin('con.owner', ':owner')} AND ${bin('con.table_name', ':table_name')} AND con.constraint_type = 'C'
-				 ORDER BY con.constraint_name`,
+				 ORDER BY con.constraint_name, col.position`,
 				[p('owner', owner), p('table_name', tableName)],
 				o,
 			)
 			if (!rows.ok) return rows
+			// CHECK-ограничение группируется по имени: зависимые колонки берём из
+			// all_cons_columns; пустой columns остаётся, только когда каталог не указал колонок.
+			const map = new Map<string, ConstraintInfo>()
 			for (const r of rows.result) {
-				out.push({ name: S(r, 'name')!, type: 'check', columns: [], expression: S(r, 'expression') })
+				const name = S(r, 'name')!
+				let c = map.get(name)
+				if (!c) {
+					c = { name, type: 'check', columns: [], expression: S(r, 'expression') }
+					map.set(name, c)
+				}
+				const col = S(r, 'column_name')
+				if (col != null) c.columns.push(col)
 			}
+			out.push(...map.values())
 		}
 
 		return { ok: true, result: out }
@@ -624,7 +636,9 @@ export const oraCatalog: CatalogAdapter = {
 				name: S(r, 'name')!,
 				kind: S(r, 'object_type')! === 'PROCEDURE' ? 'procedure' : 'function',
 				// standalone-рутины Oracle не перегружаются (перегрузка возможна только
-				// внутри пакетов, которых в all_objects нет) — сигнатура не нужна.
+				// внутри пакетов) — сигнатура не нужна. Запрос выбирает только самостоятельные
+				// PROCEDURE/FUNCTION из all_objects (объекты PACKAGE/PACKAGE BODY там есть,
+				// но подпрограммы внутри пакетов он не перечисляет).
 				argTypes: null,
 			})
 		}

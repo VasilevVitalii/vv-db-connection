@@ -20,12 +20,13 @@ const MSSQL_ROLLBACK_TIMEOUT_MS = 15_000
 
 // Server error numbers that unambiguously mean SQL Server refused the COMMIT: it evaluated
 // the COMMIT and answered "no", so nothing was applied and a rollback is safe. A positive
-// `number` NOT in this set does not prove the COMMIT itself was refused — a session kill or
-// a shutdown is also a positive server error — so its outcome stays unknown and is reported
-// COMMIT_ABORTED with a force-release instead.
+// `number` NOT in this set does not prove the COMMIT itself was refused. That includes 266
+// (transaction count mismatch) and 3902 (COMMIT has no matching BEGIN TRANSACTION): those
+// may mean the transaction already finished inside an earlier batch or procedure, so the
+// changes may already be applied — a rollback would not undo them and a retry could apply
+// them twice. Their outcome stays unknown and is reported COMMIT_ABORTED with a
+// force-release, exactly like a session kill or a shutdown.
 const MSSQL_COMMIT_REFUSED_CODES = new Set<number>([
-	266, // transaction count mismatch — the transaction was already finished by an earlier statement
-	3902, // COMMIT has no matching BEGIN TRANSACTION — nothing was applied
 	3930, // the transaction log cannot be written (read-only DB) — COMMIT refused
 ])
 
@@ -224,16 +225,18 @@ export class MssqlAdapter implements IDbAdapterInternal {
 	async close(): Promise<void> {
 		const pool = this._pool
 		if (!pool) return
-		// mssql rejects pool.close() while connect() is still in flight; swallowing that
-		// rejection and clearing the reference would orphan a pool that finishes
-		// connecting afterwards. Wait for the connect to settle, then close.
-		await this._poolPromise?.catch(() => {})
-		if (this._pool !== pool) return
-		try { await pool.close() } catch {}
-		// Clear the reference only if it still points at the pool just closed: a
-		// concurrent query may have created a fresh pool while close() was awaited,
-		// and that new pool must not be orphaned (its borrowed slots would leak).
+		// Detach the closing pair synchronously, BEFORE the first await: a concurrent
+		// query must not reconnect on this pool (whose close() would then cut a connect
+		// still in flight, swallow the rejection and orphan the finishing pool) nor see
+		// a half-closed pool through _pool. New queries build a fresh pool instead, and
+		// close() below waits on exactly the connect attempt it captured.
+		const connecting = this._poolPromise
 		if (this._pool === pool) { this._pool = undefined; this._poolPromise = undefined }
+		// mssql rejects pool.close() while connect() is still in flight; wait for the
+		// captured attempt to settle first, so a still-connecting pool is closed only
+		// once its connect has resolved.
+		await connecting?.catch(() => {})
+		try { await pool.close() } catch {}
 	}
 
 	versionQuery(): string { return 'SELECT @@VERSION AS ver' }
@@ -415,6 +418,11 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// Mocks using the callback-only shape return undefined - guard the chain.
 			try {
 				request.query(q)?.catch((err: unknown) => {
+					// The request may already have finished via 'error'/'done'/abort before this
+					// rejection landed: settle() alone guards the finish publication, but
+					// hardStop() would re-touch a connection that is already torn down (or
+					// released back to the pool). Skip the whole tail once settled.
+					if (done) return
 					settle(toDbError(err, 'query'))
 					// A rejection with no 'error'/'done' event leaves the borrowed connection
 					// held (the driver never releases it), stranding the pool slot; hard-stop it
@@ -515,19 +523,29 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				if (signal.aborted || tornDown) return
 				let timer: ReturnType<typeof setTimeout> | undefined
 				try {
-					await Promise.race([
+					// Race the rollback against its hard timer, and make that wait itself
+					// abort-interruptible: on cancel the teardown listener has already ripped
+					// the socket and handed pool.close() to the background, so this branch must
+					// not also wait out the rollback or its 15s timer. awaitWithSignal lets go
+					// at once and the finally below clears the timer.
+					await awaitWithSignal(Promise.race([
 						rollback(),
 						new Promise<never>((_, reject) => {
 							timer = setTimeout(() => reject(new Error(`mssql: rollback did not finish within ${MSSQL_ROLLBACK_TIMEOUT_MS}ms`)), MSSQL_ROLLBACK_TIMEOUT_MS)
 							timer.unref?.()
 						}),
-					])
+					]), signal)
 				} catch {
+					// An abort wins over a rollback hang/refusal: the caller cancelled and the
+					// teardown handler already owns the release, so do not force-release again
+					// nor overwrite the abort outcome.
+					if (signal.aborted) return
 					tornDown = toDbError(new Error('mssql: forced release after rollback refused or hung on a busy connection'), 'tx')
 					teardown()
 				} finally {
-					// Clear the timer on every exit: a rejected rollback() must not leave the
-					// timeout alive until it fires and keep the process waiting on it.
+					// Clear the timer on every exit: a rejected rollback() (or an abort that
+					// interrupted the wait) must not leave the timeout alive until it fires and
+					// keep the process waiting on it.
 					if (timer !== undefined) clearTimeout(timer)
 				}
 			}
@@ -785,6 +803,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 					if (tornDown) return { ok: false, error: tornDown }
 					await rollbackSafe()
+					// An abort landing during rollbackSafe() (which is now abort-interruptible)
+					// must not fall through to UNFINISHED_EXEC: the caller already holds the
+					// abort outcome and the teardown handler owns the connection release.
+					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
 					return { ok: false, error: { message: 'mssql: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }
 				}
 				// A tracked exec() rejected and the callback returned without surfacing it
@@ -852,7 +874,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			} catch (err) {
 				// begin() failing is the only thing that reaches here now. If the abort fired
 				// mid-acquire and begin() rejected on the torn-down socket, the abort wins.
-				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+				if (signal.aborted) {
+					// The connection may have been acquired only after teardown ran, so teardown
+					// could not see it and its background pool.close() would wait forever on the
+					// still-borrowed connection. Release it now through the same idempotent path
+					// (destroy the socket AND hand the borrow back to tarn); the pool is closing
+					// anyway, so do not start a second pool.close().
+					forceReleaseTx()
+					return { ok: false, error: abortError(signal.reason) }
+				}
 				if (tx) { await boundedRollback(tx.rollback.bind(tx)) }
 				return { ok: false, error: toDbError(err, 'tx') }
 			} finally {

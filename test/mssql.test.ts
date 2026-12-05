@@ -367,11 +367,12 @@ test('mssql: a NOCOUNT SELECT whose row count equals the following DML resolves 
 	const pool = { request: () => req }
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
-	const events: { kind: string; count?: number }[] = []
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
 	await within(adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the equal-count NOCOUNT done')
 	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
 	assert.deepEqual(affected, [], 'the colliding count resolves to the SELECT, not a DML result')
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'])
+	assert.equal(events[2]!.error, undefined, 'the finish event must not report an error')
 })
 
 // review3 §2.5: a lone SELECT must not emit a spurious empty-schema DML result - its
@@ -393,9 +394,10 @@ test('mssql: a lone SELECT emits no DML result', async () => {
 	const pool = { request: () => req }
 	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
-	const events: { kind: string; count?: number }[] = []
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
 	await within(adapter.execStream('SELECT v FROM t', [], (e) => events.push(e)), 5_000, 'execStream to settle after the lone SELECT done')
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'finish'])
+	assert.equal(events[2]!.error, undefined, 'the finish event must not report an error')
 })
 
 // review4 §2.1: the old code matched `done.rowsAffected` entries to SELECT row counts by
@@ -518,7 +520,7 @@ test('mssql: a :name inside a nested block comment is not a placeholder', async 
 	assert.equal(req.sqlText, 'SELECT @x AS a /* outer /* inner */ :ghost */ FROM t', 'the final SQL leaves :ghost verbatim')
 	assert.equal(events.length, 1)
 	assert.equal(events[0]!.kind, 'finish')
-	assert.doesNotMatch(events[0]!.error?.message ?? '', /param not found/)
+	assert.equal(events[0]!.error, undefined, 'the finish event must not report an error')
 })
 
 test('mssql: an out param fails before connecting', async () => {
@@ -638,8 +640,16 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 
 	// Warm the pool once so its tarn pool exists before the rounds, then hook tarn's
 	// acquireSuccess to record each borrowed connection and observe the hard-close on
-	// exactly that connection (its close() is wrapped at acquisition time).
-	await within(adapter.execStream('SELECT 1 AS p', [], () => {}), 30_000, 'pool warm-up')
+	// exactly that connection (its close() is wrapped at acquisition time). The deadline
+	// only bounds the wait, so a warm-up that hangs is aborted via its own signal, exactly
+	// like the rounds below.
+	const warmup = new AbortController()
+	try {
+		await within(adapter.execStream('SELECT 1 AS p', [], () => {}, warmup.signal), 30_000, 'pool warm-up')
+	} catch (err) {
+		warmup.abort()
+		throw err
+	}
 	const tarn = (adapter as unknown as { _pool?: { pool?: { on(event: 'acquireSuccess', cb: (eventId: number, resource: { close(): void }) => void): void } } })._pool?.pool
 	assert.ok(tarn, 'the adapter must expose its tarn pool after the warm-up connect')
 	const rounds: Array<() => boolean> = []
@@ -706,16 +716,24 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 	}
 
 	// After 12 hard-closes (more than pool.max = 10) the pool must still hand out a live
-	// connection - proof the dead connections were discarded, not recycled into tarn.
+	// connection - proof the dead connections were discarded, not recycled into tarn. The
+	// deadline only bounds the wait, so a final query that hangs is aborted via its own
+	// signal, exactly like the rounds.
 	const out: { row?: unknown; error?: string } = {}
-	await within(
-		adapter.execStream('SELECT 1 AS p', [], (e) => {
-			if (e.kind === 'row') out.row = e.row
-			if (e.kind === 'finish' && e.error) out.error = e.error.message
-		}),
-		30_000,
-		'final query after hard-closes',
-	)
+	const finalController = new AbortController()
+	try {
+		await within(
+			adapter.execStream('SELECT 1 AS p', [], (e) => {
+				if (e.kind === 'row') out.row = e.row
+				if (e.kind === 'finish' && e.error) out.error = e.error.message
+			}, finalController.signal),
+			30_000,
+			'final query after hard-closes',
+		)
+	} catch (err) {
+		finalController.abort()
+		throw err
+	}
 	assert.equal(out.error, undefined, `query after hard-closes failed: ${out.error}`)
 	assert.deepEqual(out.row, { p: 1 })
 })
@@ -725,23 +743,40 @@ test('mssql: pool survives repeated hard-closes (dead slots are discarded)', { s
 // connection). If a future mssql upgrade renames/removes it, an abort silently degrades
 // into a commit after the deadline (review9 §1.1). Pin the shape against the installed
 // driver so an upgrade breaks this test loudly instead of silently.
-test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown', { skip }, async (t) => {
+test('mssql: a begun transaction exposes _acquiredConnection.socket for teardown', { skip }, async () => {
 	const pool = new sql.ConnectionPool(buildPoolConfig(conn as TConnMssql))
-	// Register cleanup before the connect await: a connect() that never settles must still
-	// leave a closeable pool behind, and pool.close() itself is bounded so a busy connection
-	// cannot hang the run.
-	t.after(async () => { await within(pool.close().catch(() => {}), 15_000, 'pool.close()') })
-	await within(pool.connect(), 30_000, 'pool.connect()')
-	const tx = new sql.Transaction(pool)
-	await within(tx.begin(), 30_000, 'tx.begin()')
+	// Close the pool in a finally so a connect() that never settles still leaves a closeable
+	// pool behind; pool.close() itself is bounded so a busy connection cannot hang the run.
+	// A close() failure is a real teardown failure and is never swallowed: if the body also
+	// failed, both errors are reported together via AggregateError.
+	let bodyError: unknown
 	try {
-		const acquired = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
-		assert.ok(acquired, 'mssql Transaction must expose _acquiredConnection (teardown depends on it)')
-		assert.ok(acquired?.socket, '_acquiredConnection must expose a socket to destroy')
-		assert.equal(typeof acquired?.socket?.destroy, 'function')
+		await within(pool.connect(), 30_000, 'pool.connect()')
+		const tx = new sql.Transaction(pool)
+		await within(tx.begin(), 30_000, 'tx.begin()')
+		try {
+			const acquired = (tx as unknown as { _acquiredConnection?: { socket?: { destroy(): void } } })._acquiredConnection
+			assert.ok(acquired, 'mssql Transaction must expose _acquiredConnection (teardown depends on it)')
+			assert.ok(acquired?.socket, '_acquiredConnection must expose a socket to destroy')
+			assert.equal(typeof acquired?.socket?.destroy, 'function')
+		} finally {
+			// Bound so a rollback that never finishes (or leaves the connection busy) fails the
+			// test instead of blocking the run.
+			await within(tx.rollback(), 15_000, 'tx.rollback()')
+		}
+	} catch (err) {
+		bodyError = err
 	} finally {
-		// Bound so a rollback that never finishes (or leaves the connection busy) fails the
-		// test instead of blocking the run.
-		await within(tx.rollback(), 15_000, 'tx.rollback()')
+		try {
+			await within(pool.close(), 15_000, 'pool.close()')
+		} catch (closeError) {
+			if (bodyError !== undefined) {
+				throw new AggregateError([bodyError, closeError], 'both the transaction verification and pool.close() failed')
+			}
+			throw closeError
+		}
+	}
+	if (bodyError !== undefined) {
+		throw bodyError
 	}
 })

@@ -81,12 +81,22 @@ export type TDbKind = TConnectionParam['kind']
 // Static connection metadata, computed straight from the connection settings. DbConnection
 // serves these synchronously without loading a driver module, so they must not depend on
 // the adapter.
+// Formats a host:port endpoint for display. An IPv6 literal needs brackets around it
+// so the address/port boundary stays unambiguous (`[::1]:5432`, not `::1:5432`). A host
+// that already carries brackets is left as-is, and an IPv4 address or a hostname is used
+// unchanged.
+function formatAddress(host: string, port: number): string {
+	const endpoint = host.startsWith('[') && host.endsWith(']') ? host
+		: host.includes(':') ? `[${host}]` : host
+	return `${endpoint}:${port}`
+}
+
 export function dbTitle(c: TConnectionParam): string {
 	switch (c.kind) {
-		case 'mssql': return `${c.server}:${c.port ?? 1433} [${c.database ?? 'default'}]`
-		case 'pg':    return `${c.host}:${c.port ?? 5432} [${c.database}]`
-		case 'ora':   return `${c.host}:${c.port ?? 1521} [${c.service}]`
-		case 'fb':    return `${c.host}:${c.port ?? 3050} [${c.database}]`
+		case 'mssql': return `${formatAddress(c.server, c.port ?? 1433)} [${c.database ?? 'default'}]`
+		case 'pg':    return `${formatAddress(c.host, c.port ?? 5432)} [${c.database}]`
+		case 'ora':   return `${formatAddress(c.host, c.port ?? 1521)} [${c.service}]`
+		case 'fb':    return `${formatAddress(c.host, c.port ?? 3050)} [${c.database}]`
 		// An unknown kind must still yield a string, not undefined: DbConnection accepts such
 		// an object at runtime (the fallback is pinned by test/connection-fallback.test.ts).
 		// Only the kind is known here - an endpoint cannot be derived for an unsupported

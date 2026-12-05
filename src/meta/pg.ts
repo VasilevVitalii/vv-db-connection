@@ -97,6 +97,8 @@ export const pgCatalog: CatalogAdapter = {
 
 	async describeTable(db, o) {
 		const schema = o.schema ?? 'public'
+		// Описание читается несколькими запросами без общего снимка каталога: конкурентный
+		// DDL между ними может «порвать» описание (чтение не атомарно).
 		const [head, cols, pk] = await Promise.all([
 			queryRows(
 				db,
@@ -118,7 +120,7 @@ export const pgCatalog: CatalogAdapter = {
 				          WHEN t.typtype IN ('d', 'e') OR t.typcategory = 'C' THEN 'USER-DEFINED'
 				          ELSE CASE t.typname
 				                 WHEN 'varchar' THEN 'character varying'
-				                 WHEN 'bpchar' THEN 'character'
+				                 WHEN 'bpchar' THEN CASE WHEN a.atttypmod = -1 THEN 'bpchar' ELSE 'character' END
 				                 WHEN 'int2' THEN 'smallint'
 				                 WHEN 'int4' THEN 'integer'
 				                 WHEN 'int8' THEN 'bigint'
@@ -267,6 +269,8 @@ export const pgCatalog: CatalogAdapter = {
 		// partition and would then be wrongly dropped.
 		const fkWhere = `con.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.confrelid <> con.confrelid)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
 
+		// FK читаются двумя запросами без общего снимка каталога: конкурентный DDL между
+		// ними может «порвать» описание (чтение не атомарно).
 		const [meta, cols] = await Promise.all([
 			queryRows(
 				db,
@@ -410,24 +414,33 @@ export const pgCatalog: CatalogAdapter = {
 		if (want === undefined || want === 'check') {
 			const rows = await queryRows(
 				db,
-				`SELECT con.conname AS name, pg_get_expr(con.conbin, con.conrelid) AS expression
+				`SELECT con.conname AS name, pg_get_expr(con.conbin, con.conrelid) AS expression,
+				        a.attname AS column_name
 				 FROM pg_constraint con
 				 JOIN pg_class t ON t.oid = con.conrelid
 				 JOIN pg_namespace n ON n.oid = t.relnamespace
+				 LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+				 LEFT JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
 				 WHERE t.relname = :table AND n.nspname = :schema AND con.contype = 'c'
-				 ORDER BY con.conname`,
+				 ORDER BY con.conname, u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			)
 			if (!rows.ok) return rows
+			const map = new Map<string, ConstraintInfo>()
 			for (const r of rows.result) {
-				out.push({
-					name: String(r.name),
-					type: 'check',
-					columns: [],
-					expression: S(r, 'expression'),
-				})
+				const name = String(r.name)
+				let c = map.get(name)
+				if (!c) {
+					c = { name, type: 'check', columns: [], expression: S(r, 'expression') }
+					map.set(name, c)
+				}
+				// conkey пуст для CHECK без ссылки на колонки (напр. CHECK (true)):
+				// тогда column_name = NULL и массив колонок остаётся пустым.
+				const col = S(r, 'column_name')
+				if (col != null) c.columns.push(col)
 			}
+			out.push(...map.values())
 		}
 
 		return { ok: true, result: out }

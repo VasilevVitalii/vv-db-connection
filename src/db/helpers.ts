@@ -39,29 +39,39 @@ export function toDbError(err: unknown, kind: TDbErrorKind): TDbError {
 	} catch {
 		message = 'unknown error'
 	}
-	let code: unknown
-	try {
-		// mssql's `number` (1205, 2627) is the real SQL Server number while its `code` is
-		// only the driver class; Firebird's `gdscode` is its own code; pg's `code` is the
-		// SQLSTATE; Oracle's `code` is 'ORA-xxxxx' / 'NJS-xxxx'. `number`/`gdscode` therefore
-		// come before the generic `code`, with `sqlState` as the last fallback.
-		code = e?.number ?? e?.gdscode ?? e?.code ?? e?.sqlState
-	} catch {
-		code = undefined
+	// mssql's `number` (1205, 2627) is the real SQL Server number while its `code` is
+	// only the driver class; Firebird's `gdscode` is its own code; pg's `code` is the
+	// SQLSTATE; Oracle's `code` is 'ORA-xxxxx' / 'NJS-xxxx'. `number`/`gdscode` therefore
+	// come before the generic `code`, with `sqlState` as the last fallback. Each candidate
+	// is read AND stringified in its own guarded step: a hostile getter or a throwing
+	// String()/toString() on one field must not discard the code a lower-priority field
+	// still carries, so a failure moves on to the next candidate instead of aborting the
+	// whole lookup.
+	let codeStr: string | undefined
+	for (const read of [() => e?.number, () => e?.gdscode, () => e?.code, () => e?.sqlState]) {
+		let raw: unknown
+		try {
+			raw = read()
+		} catch {
+			continue
+		}
+		if (raw == null) continue
+		try {
+			codeStr = String(raw)
+			break
+		} catch {
+			// String()/toString() threw on this candidate; the next one may still carry a code.
+		}
 	}
 	let stack: string | undefined
 	try {
-		stack = err instanceof Error ? err.stack : (typeof e?.stack === 'string' ? e.stack : undefined)
+		// Read the stack once (a hostile getter must not run twice) and type-check it on its
+		// own: an Error whose `stack` slot was overwritten with a number/object, or a plain
+		// object with a non-string `stack`, must not surface a value isDbError() rejects.
+		const rawStack = err instanceof Error ? err.stack : e?.stack
+		stack = typeof rawStack === 'string' ? rawStack : undefined
 	} catch {
 		stack = undefined
-	}
-	let codeStr: string | undefined
-	if (code != null) {
-		try {
-			codeStr = String(code)
-		} catch {
-			codeStr = undefined
-		}
 	}
 	return {
 		message,
@@ -181,7 +191,7 @@ export function withTxTimeout<T>(
 		// called). From that point on an external abort can no longer promise the server
 		// did not commit (see onExternalAbort).
 		let commitPhase = false
-		// Whether the server ACKNOWLEDGED the COMMIT (commitResolved(true)). From then on
+		// Whether the server ACKNOWLEDGED the COMMIT (commitConfirmed(result)). From then on
 		// the transaction is committed and a later external abort cannot undo it, so it is
 		// ignored (the body delivers success).
 		let commitSucceeded = false
@@ -278,7 +288,16 @@ export function withTxTimeout<T>(
 				return body(controller.signal, armCommitDeadline, commitConfirmed)
 			})
 			.then(
-				(r) => { if (r !== undefined) settle(r) },
+				(r) => {
+					if (r !== undefined) settle(r)
+					// A body that ran (it was not skipped by the `if (settled) return` above)
+					// and resolved undefined is an adapter bug - the body contract is to resolve
+					// TResult. Tell it apart from "the body never ran" by the settled flag: when
+					// the body was skipped, something already settled the race (and this late
+					// undefined must not overwrite it); when it ran and resolved undefined,
+					// nothing did, so report 'tx' exactly like a rejecting body.
+					else if (!settled) settle({ ok: false, error: { message: 'transaction body resolved without a result', kind: 'tx', code: 'UNKNOWN' } })
+				},
 				// The body itself rejected - an adapter bug (the body contract is to resolve
 				// TResult), not a deadline and not a query to retry. Report 'tx' so it is not
 				// mistaken for a retryable query error and the underlying cause stays visible.

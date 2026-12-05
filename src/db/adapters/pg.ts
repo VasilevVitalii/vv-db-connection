@@ -2,7 +2,7 @@ import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult }
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG } from '../placeholders'
+import { mapPlaceholders, maskPgBlockComments, maskBlockComments, SQL_ATOM_PG } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, awaitWithSignal, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
 
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
@@ -20,13 +20,13 @@ const PG_TYPE_NAME: Record<number, string> = {
 	2205: 'regclass', 2206: 'regtype', 2950: 'uuid', 3220: 'pg_lsn', 3614: 'tsvector',
 	3615: 'tsquery', 3642: 'gtsvector', 3734: 'regconfig', 3769: 'regdictionary', 3802: 'jsonb',
 	3904: 'int4range', 3906: 'numrange', 3908: 'tsrange', 3910: 'tstzrange', 3912: 'daterange',
-	3926: 'int8range', 4088: 'regnamespace', 4095: 'regrole',
+	3926: 'int8range', 4089: 'regnamespace', 4096: 'regrole',
 	// built-in array types (fixed OIDs)
 	199: 'json[]', 651: 'cidr[]', 775: 'macaddr8[]', 1000: 'bool[]', 1001: 'bytea[]', 1002: 'char[]', 1003: 'name[]',
 	1005: 'int2[]', 1007: 'int4[]', 1009: 'text[]', 1014: 'bpchar[]', 1015: 'varchar[]',
 	1016: 'int8[]', 1021: 'float4[]', 1022: 'float8[]', 1040: 'macaddr[]', 1041: 'inet[]',
 	1115: 'timestamp[]', 1182: 'date[]', 1183: 'time[]', 1185: 'timestamptz[]', 1187: 'interval[]',
-	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]', 4089: 'regnamespace[]', 4096: 'regrole[]',
+	1231: 'numeric[]', 2951: 'uuid[]', 3807: 'jsonb[]', 4090: 'regnamespace[]', 4097: 'regrole[]',
 }
 
 // RowDescription carries the type OID plus a dataTypeModifier (the catalog's atttypmod)
@@ -69,27 +69,42 @@ export function toSchema(fields: FieldDef[]): TDbCol[] {
 // multi-statement batch has no dependable set boundary in the simple-protocol row stream, so
 // it keeps the buffered path, while a single statement may stream like a parameterized one.
 const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
-function isSingleStatement(sql: string): boolean {
-	// pg nests block comments: mask them first (as buildQuery does) so a ';' that sits
-	// inside an outer comment - after an inner comment closed - is not mistaken for a
-	// statement boundary in the raw text. The masked text keeps every non-comment byte, so
-	// a ';' that survives the atom scan is real code.
-	const { masked } = maskPgBlockComments(sql)
-	// Collect the code between atoms (strings, quoted identifiers, dollar-quotes, line
-	// and block comments). A ';' inside an atom is text; a ';' in a code segment separates
-	// statements. A single statement may end in any number of trailing ';'/whitespace, so
-	// the batch test is: strip that trailing run, and if a ';' still survives there is a
-	// second, non-empty statement after it.
+// Rebuilds `sql` so a boundary scan sees only what matters: block and line comments become a
+// single space (a comment is not statement content and never contributes a ';'), while the
+// other atoms - string literals, quoted identifiers, dollar-quotes and E-strings - become a
+// single 'x' (they ARE content, so a ';' right before one still separates two statements, but
+// their own ';' is hidden). Code stays verbatim. Built on maskBlockComments so nested block
+// comments are balanced exactly as in buildQuery, and the mask token is flattened to a space
+// instead of a control-character token that would read as a non-whitespace boundary.
+function toBoundaryText(sql: string): string {
+	const { masked, skip } = maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
+	// Flatten every block-comment token `<sep><index><sep> ` to a single space. sep is chosen
+	// to be absent from the input, so `skip` only ever jumps a real mask token (it also
+	// swallows the trailing space the masker appends).
+	let noBlockComments = ''
+	for (let i = 0; i < masked.length; ) {
+		const j = skip(masked, i)
+		if (j === -1) { noBlockComments += masked[i]; i += 1 }
+		else { noBlockComments += ' '; i = j }
+	}
+	// The remaining atoms are line comments, strings, quoted identifiers, dollar-quotes and
+	// E-strings: a line comment is not content (space), the rest are content (a single 'x').
 	PG_ATOM_SCAN.lastIndex = 0
-	const parts: string[] = []
+	let out = ''
 	let pos = 0
 	let m: RegExpExecArray | null
-	while ((m = PG_ATOM_SCAN.exec(masked)) !== null) {
-		parts.push(masked.slice(pos, m.index))
+	while ((m = PG_ATOM_SCAN.exec(noBlockComments)) !== null) {
+		out += noBlockComments.slice(pos, m.index)
+		out += m[0].startsWith('--') ? ' ' : 'x'
 		pos = m.index + m[0].length
 	}
-	parts.push(masked.slice(pos))
-	return !parts.join('').replace(/[\s;]+$/, '').includes(';')
+	out += noBlockComments.slice(pos)
+	return out
+}
+function isSingleStatement(sql: string): boolean {
+	// A single statement may end in any number of trailing ';'/whitespace, so strip that run
+	// and test whether a ';' still remains: if it does, a second, non-empty statement follows.
+	return !toBoundaryText(sql).replace(/[\s;]+$/, '').includes(';')
 }
 
 // A transaction-control statement (COMMIT, ROLLBACK, BEGIN, END, START TRANSACTION, ...)
@@ -99,22 +114,16 @@ function isSingleStatement(sql: string): boolean {
 // the offending keyword (upper-cased) or undefined when every statement is safe.
 const TX_CONTROL_KEYWORD = /^(?:COMMIT|ROLLBACK|END|ABORT|BEGIN|START\s+TRANSACTION|PREPARE\s+TRANSACTION)\b/i
 function txControlStatement(sql: string): string | undefined {
-	const { masked } = maskPgBlockComments(sql)
-	PG_ATOM_SCAN.lastIndex = 0
-	const code: string[] = []
-	let pos = 0
-	let m: RegExpExecArray | null
-	while ((m = PG_ATOM_SCAN.exec(masked)) !== null) {
-		code.push(masked.slice(pos, m.index))
-		pos = m.index + m[0].length
-	}
-	code.push(masked.slice(pos))
-	for (const rawStmt of code.join('').split(';')) {
+	const boundary = toBoundaryText(sql)
+	for (const rawStmt of boundary.split(';')) {
 		const stmt = rawStmt.replace(/^\s+/, '')
 		const m2 = TX_CONTROL_KEYWORD.exec(stmt)
 		if (m2 === null) continue
 		// ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] keeps the transaction open -
-		// not a control statement; only a bare ROLLBACK (full rollback) is.
+		// not a control statement; only a bare ROLLBACK (full rollback) is. Comments were
+		// flattened to spaces in toBoundaryText, so `ROLLBACK /* c */ TO SAVEPOINT s` (even
+		// with the comment flush against both keywords) still matches the whitespace
+		// separator and is not mistaken for a full rollback.
 		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(stmt)) continue
 		return m2[0].toUpperCase()
 	}
@@ -151,23 +160,25 @@ function isDmlCommand(command: string): boolean {
 	return DML_COMMANDS.has(command)
 }
 
-// pg's object mode collapses same-named columns into one (for `SELECT 1 AS x, 2 AS x` the
-// row carries only one `x`), so a result with duplicate column names would silently drop a
-// value. Reject it up front (before any row is delivered) instead of changing the row
-// contract (.ai/.agreed.md пункт 14 keeps the callback `(event) => void` with object rows).
-function duplicateColumnName(fields: FieldDef[]): string | undefined {
+// pg's object mode silently loses a value in two shapes: same-named columns collapse into one
+// (for `SELECT 1 AS x, 2 AS x` the row carries only one `x`), and a column named `__proto__`
+// is assigned through the plain object's prototype accessor, so it never becomes an own
+// property of the row (its value is dropped). Reject both up front (before any row is
+// delivered) instead of changing the row contract (.ai/.agreed.md пункт 14 keeps the callback
+// `(event) => void` with object rows). The error carries a synthetic code so a callback that
+// re-throws it is still classified as a query error (isDbError), not the user's own throw.
+function columnError(fields: FieldDef[]): TDbError | undefined {
 	const seen = new Set<string>()
 	for (const f of fields) {
-		if (seen.has(f.name)) return f.name
+		if (f.name === '__proto__') {
+			return toDbError(Object.assign(new Error('pg: column name "__proto__" is not representable in pg object mode; its value would be silently lost'), { code: 'UNSAFE_COLUMN' }), 'query')
+		}
+		if (seen.has(f.name)) {
+			return toDbError(Object.assign(new Error(`pg: duplicate column name "${f.name}" in the result set; pg object mode would silently overwrite one of the values`), { code: 'DUPLICATE_COLUMN' }), 'query')
+		}
 		seen.add(f.name)
 	}
 	return undefined
-}
-
-// Builds the TDbError for a duplicate column: it carries a synthetic code so a callback that
-// re-throws it is still classified as a query error (isDbError), not the user's own throw.
-function duplicateColumnError(name: string): TDbError {
-	return toDbError(Object.assign(new Error(`pg: duplicate column name "${name}" in the result set; pg object mode would silently overwrite one of the values`), { code: 'DUPLICATE_COLUMN' }), 'query')
 }
 
 // A rejected promise that already has a no-op catch attached: a fire-and-forget exec() that
@@ -350,6 +361,11 @@ export class PgAdapter implements IDbAdapterInternal {
 		// in the finally, not handed back as healthy for the next borrower to queue behind
 		// the still-running query.
 		let dropped = false
+		// Set when the query itself rejects: pg can deliver the rejection before processing
+		// ReadyForQuery, so getTransactionStatus() may still report the previous 'I' even though a
+		// batch like `BEGIN; <stmt that errors>` already opened (and left in a failed state) a
+		// transaction. On this path the status read is not trusted - see the finally below.
+		let errored = false
 		const onError = (): void => { broken = true }
 		client.on('error', onError)
 		const onAbort = (): void => {
@@ -377,14 +393,14 @@ export class PgAdapter implements IDbAdapterInternal {
 						if (!schemaEmitted) {
 							schemaEmitted = true
 							const fields = result?.fields ?? []
-							const dup = duplicateColumnName(fields)
-							if (dup !== undefined) {
+							const colErr = columnError(fields)
+							if (colErr !== undefined) {
 								failed = true
 								// Reject first, then cancel: the query is still streaming rows on the server,
 								// and a plain reject would leave it running while the finally hands the client
 								// back as healthy. Cancel it and drop the client (the finally checks `dropped`)
 								// so the next borrower never queues behind the still-running query.
-								reject(duplicateColumnError(dup))
+								reject(colErr)
 								this._teardownClient(client)
 								dropped = true
 								return
@@ -399,12 +415,12 @@ export class PgAdapter implements IDbAdapterInternal {
 					stream.on('end', (result: { fields?: FieldDef[]; rowCount?: number | null; command?: string }) => {
 						if (!done) {
 							if (!schemaEmitted) {
-								// A zero-row result never fires 'row', so its duplicate check did not run:
+								// A zero-row result never fires 'row', so its column check did not run:
 								// repeat it here, or `SELECT 1 AS x, 2 AS x WHERE false` would publish a
 								// duplicate-name schema and a successful finish.
-								const dup = duplicateColumnName(result.fields ?? [])
-								if (dup !== undefined) {
-									reject(duplicateColumnError(dup))
+								const colErr = columnError(result.fields ?? [])
+								if (colErr !== undefined) {
+									reject(colErr)
 									return
 								}
 								callback({ kind: 'schema', schema: toSchema(result.fields ?? []) })
@@ -433,8 +449,8 @@ export class PgAdapter implements IDbAdapterInternal {
 					if (!done) {
 						const sets = (Array.isArray(result) ? result : [result]) as QueryResult[]
 						for (const rs of sets) {
-							const dup = duplicateColumnName(rs.fields ?? [])
-							if (dup !== undefined) throw duplicateColumnError(dup)
+							const colErr = columnError(rs.fields ?? [])
+							if (colErr !== undefined) throw colErr
 							callback({ kind: 'schema', schema: toSchema(rs.fields ?? []) })
 							if (done) break
 							for (const row of rs.rows) {
@@ -465,6 +481,7 @@ export class PgAdapter implements IDbAdapterInternal {
 				}
 			} catch { /* the consumer's finish handler threw - nothing left to report */ }
 		} catch (err) {
+			errored = true
 			disposeAbort?.()
 			try { callback({ kind: 'finish', error: signal?.aborted ? abortError(signal.reason) : toDbError(err, 'query') }) } catch { /* the consumer's finish handler threw */ }
 		} finally {
@@ -476,6 +493,14 @@ export class PgAdapter implements IDbAdapterInternal {
 			let releaseGracefully = true
 			if (broken || done || dropped) {
 				releaseGracefully = false
+			} else if (errored) {
+				// The query rejected: pg can deliver the rejection before processing ReadyForQuery,
+				// so getTransactionStatus() may still report the previous 'I' even though a batch
+				// like `BEGIN; <stmt that errors>` already opened (and left in a failed state) a
+				// transaction. Do not trust the status read on an error path: a bounded ROLLBACK
+				// clears any leftover transaction AND syncs the protocol before the release decision.
+				// On a plain SQL error it is a harmless no-op warning (no transaction was ever open).
+				releaseGracefully = await rollbackBounded(client).catch(() => false)
 			} else {
 				// execStream sends the caller's SQL verbatim, so a batch like `BEGIN; <stmt that
 				// errors>` can leave the session in a failed (or open) transaction. ReadyForQuery
@@ -521,6 +546,15 @@ export class PgAdapter implements IDbAdapterInternal {
 				}
 				return { ok: false, error: toDbError(err, 'connect') }
 			}
+			// connect() may have resolved after the deadline already fired: the client arrived
+			// but is healthy (BEGIN has not run), so return it to the pool and report the abort -
+			// tearing it down would drop a perfectly good slot. Checked before any listener or
+			// abort subscription is installed, so there is nothing to remove or dispose of: the
+			// slot is released directly and the function exits before the cleanup paths exist.
+			if (signal.aborted) {
+				client.release(false)
+				return { ok: false, error: abortError(signal.reason) }
+			}
 			// A connection lost with no query in flight emits "error" on the client; with
 			// nobody listening that would be thrown. Queries reject on their own. The same
 			// event marks the connection as broken so release() drops it instead of returning
@@ -559,9 +593,14 @@ export class PgAdapter implements IDbAdapterInternal {
 			// the early-abort path) never release twice.
 			let released = false
 			const teardown = (): void => {
-				this._teardownClient(client)
+				// Check and set `released` BEFORE the socket rip: a teardown already run (the
+				// deadline fired, the socket was destroyed and the client dropped) must not re-rip
+				// and re-cancel the same backend when the callback then returns with an exec() still
+				// in flight and this runs a second time - _cancelBackend would otherwise send another
+				// pg_cancel_backend for the same PID.
 				if (released) return
 				released = true
+				this._teardownClient(client)
 				dropClient(client)
 			}
 			// Best-effort rollback on the way out of a failed transaction. A ROLLBACK that
@@ -579,15 +618,6 @@ export class PgAdapter implements IDbAdapterInternal {
 				// original operation error is preserved by the callers).
 				const ok = await rollbackBounded(client).catch(() => false)
 				if (!ok) broken = true
-			}
-			// connect() may have resolved after the deadline already fired: the client arrived
-			// but is healthy (BEGIN has not run), so return it to the pool and report the abort
-			// - tearing it down would drop a perfectly good slot. Remove the 'error' listener
-			// registered above before release, then release the slot directly.
-			if (signal.aborted) {
-				client.removeListener('error', onError)
-				client.release(false)
-				return { ok: false, error: abortError(signal.reason) }
 			}
 			// addAbortListener (not addEventListener): a previously-registered listener on the
 			// same signal can call stopImmediatePropagation() and silently cancel this one. The
@@ -659,8 +689,8 @@ export class PgAdapter implements IDbAdapterInternal {
 								// columns (e.g. `SELECT FROM t` without a column list) has no fields
 								// and is skipped — such a shape is not a recordset callers rely on.
 								const first = res.find((r) => (r.fields?.length ?? 0) > 0)
-								const dup = first ? duplicateColumnName(first.fields ?? []) : undefined
-								if (dup !== undefined) throw duplicateColumnError(dup)
+								const colErr = first ? columnError(first.fields ?? []) : undefined
+								if (colErr !== undefined) throw colErr
 								const dml = res.filter((r) => isDmlCommand(r.command))
 								const affected = dml.reduce((n, r) => n + (r.rowCount ?? 0), 0)
 								return {
@@ -668,8 +698,8 @@ export class PgAdapter implements IDbAdapterInternal {
 									...(dml.length > 0 ? { rowsAffected: affected } : {}),
 								}
 							}
-							const dup = duplicateColumnName(res.fields ?? [])
-							if (dup !== undefined) throw duplicateColumnError(dup)
+							const colErr = columnError(res.fields ?? [])
+							if (colErr !== undefined) throw colErr
 							return {
 								rows: res.rows as Record<string, unknown>[],
 								// DML only (TDbRes.rowsAffected contract): report the count for
@@ -681,8 +711,8 @@ export class PgAdapter implements IDbAdapterInternal {
 						// Tag the failure as a DB query error so it stays 'query' even when
 						// it bubbles through the user's callback (which may re-throw it).
 						// firstExecError is recorded in the common .catch below, which also
-						// catches the success handler's own throws (e.g. duplicateColumnError
-						// after a successful INSERT..RETURNING).
+						// catches the success handler's own throws (e.g. columnError after a
+						// successful INSERT..RETURNING).
 						(err) => { throw toDbError(err, 'query') },
 					).catch((err) => {
 						// One common catch for BOTH the driver rejection and the success

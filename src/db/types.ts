@@ -116,6 +116,12 @@ export type TDbTxResult = {
 // Runs one statement inside the transaction. After the transaction's signal is
 // aborted the connection is being torn down hard, so exec() rejects with the abort
 // error instead of running on a dead socket - the body can `.catch()` it and bail.
+//
+// The managed transaction covers only the SQL you pass to exec(): if a statement (or
+// the server code it invokes - a PL/SQL block, a stored procedure) itself issues
+// COMMIT, ROLLBACK (full), or DDL (which implicitly commits), those changes are
+// committed before the callback can fail, and the library's later rollback will not
+// undo them - so there is no atomic-rollback guarantee for such statements.
 export type TDbTxExec   = (query: string, params: TDbParam[]) => Promise<TDbTxResult>
 // The transaction body. Its resolved value is carried out of execTxDynamic as the
 // result's `result`, so a value computed inside the transaction (a new id, a computed

@@ -123,6 +123,28 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 	return out
 }
 
+// An OUT/INOUT CLOB/BLOB/NCLOB bind returns a driver Lob object that lives only as long as
+// the connection: its data is fetched lazily over the same session, so it cannot be read once
+// the connection is released (stream path) or handed back after COMMIT (transaction path).
+// Materialize every Lob in the out-binds into a plain string (CLOB/NCLOB) or Buffer (BLOB)
+// BEFORE the result is surfaced and before COMMIT, so the value stays usable after the
+// connection is gone. Non-Lob values pass through untouched. The oracledb types declare Lob
+// as an interface (not a runtime value), so it cannot be used with instanceof here; a Lob is
+// the only out-bind value that carries a getData() reader - the same discriminator the driver
+// itself keys on when materializing an OUT-LOB bound with a maxSize (see its outConverter).
+async function materializeLobs(outBinds: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
+	if (outBinds === undefined) return undefined
+	const out: Record<string, unknown> = {}
+	for (const key of Object.keys(outBinds)) {
+		const value = outBinds[key]
+		const lob = value as { getData?: unknown } | null
+		out[key] = value !== null && typeof value === 'object' && typeof lob?.getData === 'function'
+			? await (lob.getData as () => Promise<string | Buffer>)()
+			: value
+	}
+	return out
+}
+
 // Reads one ResultSet in bounded chunks (ORA_READ_CHUNK rows per getRows) and emits each
 // row as it arrives, instead of materializing the whole set before the first event - a
 // large implicit result set would otherwise exhaust memory or trip the first-event
@@ -338,6 +360,20 @@ export function buildQuery(query: string, params: TDbParam[]): { sql: string; bi
 		if (seen.has(upper)) throw new Error(`ora: duplicate param (case-insensitive): ${p.name}`)
 		seen.add(upper)
 	}
+	// A quoted :"Name" placeholder resolves by exact spelling, so two params with the SAME
+	// exact name would overwrite each other's bind (the binding loop writes the same key twice
+	// and the last one wins) - reject the collision up front instead of silently dropping the
+	// first value. This is separate from the unquoted check above: quoted names are
+	// case-sensitive (:\"Name\" vs :\"name\" are distinct Oracle variables), and a param that
+	// exactly matches a quoted name is spoken for by that placeholder, so it never reaches the
+	// unquoted check. Only names the SQL actually uses can collide: extra params (README:215)
+	// are ignored here, exactly as for the unquoted check.
+	const seenQuoted = new Set<string>()
+	for (const p of params) {
+		if (!usedQuoted.has(p.name)) continue
+		if (seenQuoted.has(p.name)) throw new Error(`ora: duplicate param (quoted): ${p.name}`)
+		seenQuoted.add(p.name)
+	}
 	// A bind name of "__proto__" (a legal Oracle identifier) must not walk into
 	// Object.prototype: on a plain object binds['__proto__'] = v mutates the prototype (or is a
 	// silent no-op for null/undefined) instead of creating an own bind entry. A null-prototype
@@ -412,39 +448,76 @@ export function isRowQuery(sql: string): boolean {
 // longer match what the server did. Matched on the leading keyword only (a keyword inside a
 // string or comment is never the leading token), on the rewritten text. ROLLBACK TO
 // [SAVEPOINT] keeps the transaction open and is allowed; ALTER SESSION/SYSTEM are session
-// or system commands, not DDL, so they do not implicitly commit and stay allowed. Exported
-// for its unit test.
+// or system commands, not DDL, so they do not implicitly commit and stay allowed.
+// Whitespace AND comments are skipped both before the first keyword and BETWEEN tokens: a
+// comment between keywords must not change the verdict - ROLLBACK /* why */ TO sp is still a
+// ROLLBACK TO (allowed), and ALTER /* why */ SESSION is still ALTER SESSION (not DDL).
+// LIMIT (the managed-transaction contract): only the LEADING keyword is inspected. A
+// COMMIT/full ROLLBACK/DDL hidden inside a PL/SQL block (BEGIN ... COMMIT; ... END;) or
+// inside a called procedure is NOT detected - this guarantee covers only the SQL the adapter
+// executes itself, not code the server runs on its behalf. The contract that forbids such
+// statements is already documented on TDbTxExec in src/db/types.ts. Exported for its unit test.
 export function txTerminatingKeyword(sql: string): string | undefined {
 	let i = 0
 	const n = sql.length
-	for (;;) {
-		while (i < n && /\s/.test(sql.charAt(i))) i++
-		if (sql.startsWith('--', i)) {
-			let nl = sql.indexOf('\n', i)
-			const cr = sql.indexOf('\r', i)
-			if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr
-			if (nl < 0) return undefined
-			i = nl + 1
-			continue
+	// Skips whitespace and SQL comments (both /* block */ and -- line), before the first
+	// keyword AND between tokens (see the ROLLBACK TO / ALTER SESSION comment above). An
+	// unterminated comment swallows the rest of the text, so nothing after it can be a keyword.
+	const skip = (): void => {
+		for (;;) {
+			while (i < n && /\s/.test(sql.charAt(i))) i++
+			if (sql.startsWith('--', i)) {
+				// A line comment ends at the first CR or LF; checking only LF would let a
+				// CR-separated comment cover the next token and misclassify the statement.
+				let nl = sql.indexOf('\n', i)
+				const cr = sql.indexOf('\r', i)
+				if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr
+				if (nl < 0) { i = n; return }
+				i = nl + 1
+				continue
+			}
+			if (sql.startsWith('/*', i)) {
+				const end = sql.indexOf('*/', i + 2)
+				if (end < 0) { i = n; return }
+				i = end + 2
+				continue
+			}
+			break
 		}
-		if (sql.startsWith('/*', i)) {
-			const end = sql.indexOf('*/', i + 2)
-			if (end < 0) return undefined
-			i = end + 2
-			continue
-		}
-		break
 	}
-	const rest = sql.slice(i)
-	const tx = /^(?:commit|rollback)\b/i.exec(rest)
-	if (tx !== null) {
+	// Reads the next keyword (a maximal run of identifier characters), skipping whitespace and
+	// comments first. Returns '' when the next non-skipped text is not a word, so a keyword
+	// fragment like `CREATE` in `CREATEX` is one word and never matches.
+	const nextWord = (): string => {
+		skip()
+		const m = /^[A-Za-z][A-Za-z0-9_$#]*/.exec(sql.slice(i))
+		if (m === null) return ''
+		i += m[0].length
+		return m[0]
+	}
+	const first = nextWord()
+	const firstUpper = first.toUpperCase()
+	if (firstUpper === 'COMMIT') return 'COMMIT'
+	if (firstUpper === 'ROLLBACK') {
 		// ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] keeps the transaction open -
 		// not a terminating statement; only a bare ROLLBACK (full rollback) is.
-		if (/^ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b/i.test(rest)) return undefined
-		return tx[0].toUpperCase()
+		const second = nextWord().toUpperCase()
+		if (second === 'TO') return undefined
+		if (second === 'WORK' || second === 'TRANSACTION') {
+			if (nextWord().toUpperCase() === 'TO') return undefined
+		}
+		return 'ROLLBACK'
 	}
-	const ddl = /^(?:create|drop|truncate|rename|grant|revoke|comment|analyze|audit|noaudit|flashback|purge|alter(?!\s+(?:session|system)\b))\b/i.exec(rest)
-	return ddl === null ? undefined : ddl[0].toUpperCase()
+	if (firstUpper === 'ALTER') {
+		// ALTER SESSION/SYSTEM are session or system commands, not DDL: they do not
+		// implicitly commit and stay allowed.
+		const second = nextWord().toUpperCase()
+		if (second === 'SESSION' || second === 'SYSTEM') return undefined
+		return 'ALTER'
+	}
+	const ddl = new Set(['CREATE', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'COMMENT', 'ANALYZE', 'AUDIT', 'NOAUDIT', 'FLASHBACK', 'PURGE'])
+	if (ddl.has(firstUpper)) return firstUpper
+	return undefined
 }
 
 export class OraAdapter implements IDbAdapterInternal {
@@ -669,6 +742,17 @@ export class OraAdapter implements IDbAdapterInternal {
 								// flight, nothing may be emitted after the terminal finish - but
 								// the finally below must still close whatever cursors came back.
 								if (done) return
+								// Materialize any OUT/INOUT LOB while the connection is still marked in
+								// flight (a Lob read is its own round-trip, so an abort landing during it
+								// must break() the read): the driver returns CLOB/BLOB out-binds as Lob
+								// objects whose data is only readable while the connection is held. Convert
+								// to string/Buffer before the result is surfaced below and before COMMIT, or
+								// the value is unusable after the connection is released.
+								const outBinds = await materializeLobs(res.outBinds)
+								// An abort can land during the Lob read above (the connection was in
+								// flight, so onAbort break()s it): nothing may be emitted after the
+								// terminal finish.
+								if (done) return
 								operationInFlight = false
 								// The block's own result (affected count and out-parameters)
 								// comes BEFORE the implicit sets: exec() attaches outParams to
@@ -681,7 +765,7 @@ export class OraAdapter implements IDbAdapterInternal {
 									if (done) return
 									if (typeof res.rowsAffected === 'number') callback({ kind: 'rowsAffected', count: res.rowsAffected })
 									if (done) return
-									if (res.outBinds) callback({ kind: 'outParams', params: res.outBinds as Record<string, unknown> })
+									if (outBinds) callback({ kind: 'outParams', params: outBinds })
 								}
 								// Emits one row and reports whether to keep going: false once the
 								// consumer aborted mid-stream (its handler called abort() or threw),
@@ -735,7 +819,7 @@ export class OraAdapter implements IDbAdapterInternal {
 									// A plain DML (no implicit sets) still gets its empty-schema result;
 									// with sets, emitOwn only if there is a count/outParams to surface
 									// (the sets' own schemas cover the no-count case).
-									if (typeof res.rowsAffected === 'number' || res.outBinds !== undefined || implicit.length === 0) emitOwn()
+									if (typeof res.rowsAffected === 'number' || outBinds !== undefined || implicit.length === 0) emitOwn()
 									for (const item of implicit) {
 										if (done) return
 										callback({ kind: 'schema', schema: toSchema(item.metaData as unknown as OraMetadata[]) })
@@ -890,13 +974,33 @@ export class OraAdapter implements IDbAdapterInternal {
 			// skip the ones behind it); only after all are attempted is the connection dropped
 			// if any close refused or timed out (a refusal means the cursor is still open
 			// server-side, so the session cannot be returned to the pool cleanly).
+			// The bound is a SINGLE shared budget across all cursors, not one second per cursor:
+			// the old per-cursor boundedWait let N stuck cursors on the same connection hold
+			// release for N seconds. One deadline caps the whole pass; once it is exhausted the
+			// remaining cursors are abandoned and the session dropped.
 			let closeFailed = false
+			const cleanupDeadline = Date.now() + ORA_CLOSE_WAIT_FALLBACK_MS
 			for (const cursor of leftoverCursors) {
+				const remaining = cleanupDeadline - Date.now()
+				if (remaining <= 0) { closeFailed = true; break }
 				// Track the outcome so a refusal is not swallowed into a "closed" result: the
 				// tracked promise settles on success or refusal alike, and closeOk tells them apart.
 				let closeOk = false
 				const tracked = cursor.close().then(() => { closeOk = true }, () => {})
-				if (!(await boundedWait(tracked)) || !closeOk) closeFailed = true
+				let timer: ReturnType<typeof setTimeout> | undefined
+				const fallback = new Promise<boolean>((res) => { timer = setTimeout(() => res(false), remaining) })
+				let settled = false
+				try {
+					settled = await Promise.race([tracked.then(() => true), fallback])
+				} finally {
+					if (timer !== undefined) clearTimeout(timer)
+				}
+				// A close that hangs until the shared budget is gone means the cursor is still
+				// open server-side and the session cannot be pooled cleanly: stop trying further
+				// cursors on the same connection and drop it. A quick refusal also fails the pass,
+				// but there is still budget to try the remaining cursors (best-effort, as before).
+				if (!settled) { closeFailed = true; break }
+				if (!closeOk) closeFailed = true
 			}
 			if (closeFailed) {
 				try { await boundedWait(conn.close({ drop: true })) } catch {}
@@ -1043,6 +1147,21 @@ export class OraAdapter implements IDbAdapterInternal {
 				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
 				void release()
 			}
+			// A bounded in-flight wait timed out: at least one exec() is still running on the
+			// server. Dropping the session over a still-running statement is not safe -
+			// close({drop:true}) on a busy connection can be refused by the driver and leave the
+			// pool slot unavailable forever - so interrupt it with break() (valid only while a
+			// statement is in flight, which is exactly this case), wait for the break and the
+			// interrupted statement to settle within the SAME bounded budget, and only then mark
+			// the session dropped and release it. release() sees `dropped` and skips the graceful
+			// close, so the drop runs over an idle session.
+			const abandonBusyExec = async (): Promise<void> => {
+				if (operationsInFlight > 0) interrupt = conn.break().catch(() => {})
+				if (interrupt) await boundedWait(interrupt)
+				await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {}))
+				dropped = true
+				await release()
+			}
 			// A caller that aborted while getConnection() was in flight fired the event
 			// before this listener could be registered; adding it now would pin it to an
 			// already-aborted signal forever ({ once: true } never fires). Check first and
@@ -1126,10 +1245,15 @@ export class OraAdapter implements IDbAdapterInternal {
 							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 							// sets in res.implicitResults; surface each as its own schema+rows.
 							const implicit = await readImplicitResults(res)
+							// Materialize OUT/INOUT LOBs here, before this exec resolves: the
+							// transaction commits and releases the connection after the callback
+							// returns, so a Lob handed to the caller in outParams would be unreadable
+							// (its data is fetched lazily over the session) by the time it is used.
+							const outBinds = await materializeLobs(res.outBinds)
 							const out: TDbTxResult = {
 								rows,
 								...(res.rowsAffected != null ? { rowsAffected: res.rowsAffected } : {}),
-								...(res.outBinds != null ? { outParams: res.outBinds as Record<string, unknown> } : {}),
+								...(outBinds != null ? { outParams: outBinds } : {}),
 							}
 							if (implicit.length > 0) out.implicitResults = implicit
 							return out
@@ -1181,12 +1305,12 @@ export class OraAdapter implements IDbAdapterInternal {
 					// first (bounded by the deadline / abort), then roll back.
 					if (inFlightExecs.size > 0 && !signal.aborted) {
 						// Bounded wait: a stuck execute()/cursor read must not hang the transaction
-						// (no deadline => the raw wait would never return). On timeout the connection is
-						// dropped (drop:true) and the rollback below is skipped: a ROLLBACK queued behind
-						// the still-running statement would hang, and a graceful close() would race it into NJS-032.
+						// (no deadline => the raw wait would never return). On timeout break() the
+						// still-running statement, let it settle (bounded), then drop the session and
+						// skip the rollback below: a ROLLBACK queued behind the still-running statement
+						// would hang, and a graceful close() would race it into NJS-032.
 						if (!(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
-							dropped = true
-							await release()
+							await abandonBusyExec()
 						}
 					}
 					// On an abort the teardown already owns the connection (break + close in
@@ -1203,11 +1327,11 @@ export class OraAdapter implements IDbAdapterInternal {
 				// transaction deadline / external abort), roll back, and fail without COMMIT.
 				if (inFlightExecs.size > 0) {
 					// Bounded wait (see the catch branch above): a fire-and-forgotten exec that never
-					// settles must not hang the transaction; on timeout drop the connection and skip the
-					// rollback that would queue behind the still-running statement.
+					// settles must not hang the transaction; on timeout break() the still-running
+					// statement, let it settle (bounded), drop the session and skip the rollback that
+					// would queue behind it.
 					if (!(await boundedWait(Promise.allSettled([...inFlightExecs]).then(() => {})))) {
-						dropped = true
-						await release()
+						await abandonBusyExec()
 					}
 					if (!dropped) await rollback()
 					return { ok: false, error: { message: 'ora: the callback returned while an exec() was still in flight; await every exec before returning', kind: 'tx', code: 'UNFINISHED_EXEC' } }

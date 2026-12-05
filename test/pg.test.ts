@@ -53,16 +53,21 @@ async function boundedReal<T>(p: Promise<T>, what: string, ms = 5_000): Promise<
 }
 
 // @types/node here is pinned to the 18.19 shape, whose MockTimers.enable takes the
-// deprecated array form; Node 20+ switched to an options object ({ apis }). Pick the
-// form the running Node understands so the deadline tests work on both (the package
-// declares engines >=18.19).
-function enableMockTimers(t: TestContext): void {
-	const nodeMajor = Number(process.versions.node.split('.')[0] ?? '0')
-	if (nodeMajor >= 20) {
-		;(t.mock.timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis: ['setTimeout'] })
+// deprecated array form; Node 20.11+ switched to an options object ({ apis }). Node
+// 20.0-20.3 shipped no MockTimers at all, and 20.4-20.10 only understand the array form,
+// so the form is chosen by minor version too - and when MockTimers is absent the caller
+// must skip (t.skip) the timer-driven scenario instead of throwing. Returns the skip
+// reason, or null once the timers were enabled.
+function enableMockTimers(t: TestContext): string | null {
+	const [major = 0, minor = 0] = process.versions.node.split('.').map((n) => Number(n))
+	const timers = (t.mock as unknown as { timers?: { enable: unknown } }).timers
+	if (timers === undefined) return 'node: MockTimers is unavailable on this Node version'
+	if (major >= 21 || (major === 20 && minor >= 11)) {
+		;(timers as unknown as { enable: (o: { apis: string[] }) => void }).enable({ apis: ['setTimeout'] })
 	} else {
-		t.mock.timers.enable(['setTimeout'])
+		;(timers as unknown as { enable: (apis: string[]) => void }).enable(['setTimeout'])
 	}
+	return null
 }
 
 // A colon inside a string literal is text, not a parameter: the query must come back
@@ -133,7 +138,8 @@ test('pg: param not found fails before connecting', async (t) => {
 // and the call ends at once. The connect() promise keeps running; once it resolves, the
 // late client is healthy (BEGIN never ran), so it is returned to the pool, not destroyed.
 test('pg: execTxDynamic returns a healthy client to the pool when the deadline fires during connect', { timeout: 5000 }, async (t) => {
-	enableMockTimers(t)
+	const skipMockTimers = enableMockTimers(t)
+	if (skipMockTimers) { t.skip(skipMockTimers); return }
 	let releaseGate!: () => void
 	const gate = new Promise<void>((resolve) => { releaseGate = resolve })
 	let released = 0
@@ -214,7 +220,8 @@ test('pg: execTxDynamic returns a healthy client to the pool when the deadline f
 // is the deterministic backstop (mssql's teardown is best-effort, so it cannot be the only
 // line of defence).
 test('pg: a cb that resolves after the deadline does not commit', { timeout: 5000 }, async (t) => {
-	enableMockTimers(t)
+	const skipMockTimers = enableMockTimers(t)
+	if (skipMockTimers) { t.skip(skipMockTimers); return }
 	let commits = 0
 	let rollbacks = 0
 	let releasedSig!: () => void
@@ -269,7 +276,8 @@ test('pg: a cb that resolves after the deadline does not commit', { timeout: 500
 // socket teardown. A cb that ignores the abort and calls exec again after the deadline must
 // see a rejection (kind 'timeout'), not a statement run on the torn-down transaction.
 test('pg: exec inside a transaction rejects after the deadline', { timeout: 5000 }, async (t) => {
-	enableMockTimers(t)
+	const skipMockTimers = enableMockTimers(t)
+	if (skipMockTimers) { t.skip(skipMockTimers); return }
 	const queries: string[] = []
 	let releasedSig!: () => void
 	const releasedP = new Promise<void>((resolve) => {
@@ -647,7 +655,10 @@ test('pg: a consumer abort from the buffered schema callback stops the buffered 
 
 // A torn-down socket emits 'error' asynchronously, after the adapter removed its own
 // listener. pg's pool only listens on idle clients, so the dropped client must keep a
-// no-op listener of its own - otherwise that late event is unhandled and throws.
+// no-op listener of its own - otherwise that late event is unhandled and throws. The
+// active-query handler must be REPLACED by that no-op, not left behind: a bare
+// listener-count / does-not-throw check would pass even if the adapter kept the original
+// handler, so remember it before the abort and prove it is gone after the release.
 test('pg: a dropped client keeps an error listener for the late socket error', async (t) => {
 	let resolveQuery!: (value: unknown) => void
 	const gate = new Promise((resolve) => { resolveQuery = resolve })
@@ -667,6 +678,11 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 	const run = adapter.execStream('SELECT 1; SELECT 2', [], () => {}, abort.signal)
 
 	await new Promise<void>((resolve) => setImmediate(resolve))
+	// The adapter has attached its active-query error handler by now: capture it so the
+	// post-release check can prove it was removed, not just that *some* listener remains.
+	const activeHandlers = fakeClient.listeners('error')
+	assert.equal(activeHandlers.length, 1, 'exactly one active error handler is attached before the abort')
+	const activeHandler = activeHandlers[0]!
 	abort.abort(new Error('timeout'))
 	resolveQuery({ fields: [], rows: [], rowCount: null, command: 'SELECT' })
 	await within(run, 5_000, 'execStream to settle after the dropped-client abort')
@@ -679,6 +695,11 @@ test('pg: a dropped client keeps an error listener for the late socket error', a
 
 	assert.equal(destroyed, 1)
 	assert.equal(released, 1)
+	// The active-query handler must be removed and replaced by the safe no-op: an adapter
+	// that kept the original handler would still satisfy a bare listenerCount >= 1, but the
+	// original handler is tied to the finished query and must not be the one catching the
+	// late event (it would also re-trigger `broken` logic on a pool reuse).
+	assert.ok(!fakeClient.listeners('error').includes(activeHandler), 'the active-query error handler must be removed before the client is dropped')
 	assert.ok(fakeClient.listenerCount('error') >= 1, 'the dropped client must keep an error listener')
 	assert.doesNotThrow(() => fakeClient.emit('error', new Error('socket torn down')))
 })

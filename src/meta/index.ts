@@ -126,12 +126,18 @@ const bySchemaNameKind = <T extends { schema: string | null; name: string; kind:
 // на уровне фасада, до обращения к адаптеру: резервный адаптер для подключения с
 // неизвестным kind не смотрит на аргументы и вернул бы ошибку connect вместо обещанного
 // TypeError за пропущенный/неверный обязательный аргумент.
-function requireTable(o: { table?: unknown } | undefined): void {
+// Читает `table` один раз, валидирует и возвращает проверенную строку. Вызов `o?.table`
+// мог бы попасть в геттер на прототипе (проверка пройдёт, а `{ ...o }` не скопирует
+// такой геттер — адаптер получил бы table без значения) либо в собственный геттер,
+// который при повторном чтении через spread вернул бы уже другое значение. Единственное
+// чтение + явная передача проверенной строки исключает оба сценария.
+function requireTable(o: { table?: unknown } | undefined): string {
 	const table = o?.table
 	if (typeof table !== 'string') {
 		const got = table === null ? 'null' : typeof table
 		throw new TypeError(`meta: 'table' is required and must be a string, got ${got}`)
 	}
+	return table
 }
 
 /**
@@ -166,8 +172,8 @@ export class DbMeta {
 	}
 
 	async describeTable(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<TableDescription, TDbError>> {
-		requireTable(o)
-		return this.#catalog.describeTable(this._db, { ...o, schema: o.schema ?? null })
+		const table = requireTable(o)
+		return this.#catalog.describeTable(this._db, { signal: o.signal, schema: o.schema ?? null, table })
 	}
 
 	async listForeignKeys(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<ForeignKey[], TDbError>> {
@@ -176,16 +182,21 @@ export class DbMeta {
 	}
 
 	async listIndexes(o: MetaOpts & { schema?: string | null; table: string }): Promise<TResult<IndexInfo[], TDbError>> {
-		requireTable(o)
-		const r = await this.#catalog.listIndexes(this._db, { ...o, schema: o.schema ?? null })
+		const table = requireTable(o)
+		const r = await this.#catalog.listIndexes(this._db, { signal: o.signal, schema: o.schema ?? null, table })
 		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
 	}
 
 	async listConstraints(
 		o: MetaOpts & { schema?: string | null; table: string; type?: 'primary_key' | 'unique' | 'check' },
 	): Promise<TResult<ConstraintInfo[], TDbError>> {
-		requireTable(o)
-		const r = await this.#catalog.listConstraints(this._db, { ...o, schema: o.schema ?? null })
+		const table = requireTable(o)
+		const r = await this.#catalog.listConstraints(this._db, {
+			signal: o.signal,
+			schema: o.schema ?? null,
+			table,
+			type: o.type,
+		})
 		return r.ok ? { ok: true, result: [...r.result].sort(byName) } : r
 	}
 

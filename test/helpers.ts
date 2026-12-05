@@ -120,6 +120,13 @@ export { scratchName }
 // before node:test's uninformative timeout.
 const IO_DEADLINE_MS = 10_000
 const IO_WATCHDOG_MS = 13_000
+// version() is the one operation that can spend two silence budgets back to back: a
+// primary query that fails as a plain query error (e.g. Oracle's v$version without
+// SELECT_CATALOG_ROLE) is retried through the fallback, and each query runs with its
+// own firstDataTimeoutMs / idleTimeoutMs of IO_DEADLINE_MS. Two full budgets therefore
+// reach ~20s, above the shared 13s watchdog, which would flag a slow-but-valid call as
+// hung. version() gets a dedicated watchdog above the combined budget instead.
+const VERSION_WATCHDOG_MS = IO_DEADLINE_MS * 2 + 3_000
 const execDeadlineOpts: TExecOptions = { firstDataTimeoutMs: IO_DEADLINE_MS, idleTimeoutMs: IO_DEADLINE_MS }
 
 // Races a promise against a timer so an operation that never settles fails the test with
@@ -205,7 +212,7 @@ export function runDbSuite(name: TProvider, conn: TConnectionParam | null, selec
 	})
 
 	test(`${name} version`, { skip }, async () => {
-		const r = await withDeadline(db.version(execDeadlineOpts), IO_WATCHDOG_MS, `${name} version did not settle in time`)
+		const r = await withDeadline(db.version(execDeadlineOpts), VERSION_WATCHDOG_MS, `${name} version did not settle in time`)
 		assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 		if (r.ok) assert.ok(r.result.length > 0, 'empty version string')
 	})

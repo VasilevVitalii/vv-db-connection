@@ -82,6 +82,13 @@ async function within(p: Promise<unknown>, ms: number, what: string): Promise<vo
 	}
 }
 
+// Flush the pending microtasks (and one macrotask) so a late connect() resolution — which
+// settles through a microtask chain — has fully run before the post-release assertions.
+// setImmediate is not mocked in these tests (unlike the timer mocks in withtx).
+async function flushAsync(): Promise<void> {
+	await new Promise<void>((resolve) => setImmediate(resolve))
+}
+
 test('execStream tears the borrowed connection down hard on abort', async (t) => {
 	let closed = 0
 	let canceled = 0
@@ -116,6 +123,7 @@ test('execStream tears the borrowed connection down hard on abort', async (t) =>
 test('execStream reports a single aborted finish when abort fires before connect() completes', async (t) => {
 	let closed = 0
 	let canceled = 0
+	let requests = 0
 	let connectReached!: () => void
 	let releaseConnect!: () => void
 	const connectReachedP = new Promise<void>((resolve) => { connectReached = resolve })
@@ -129,6 +137,7 @@ test('execStream reports a single aborted finish when abort fires before connect
 		return connectGate.then(() => this)
 	})
 	t.mock.method(sql.ConnectionPool.prototype, 'request', function () {
+		requests += 1
 		return new FakeRequest(() => { closed += 1 }, () => { canceled += 1 }) as unknown as sql.Request
 	})
 
@@ -142,10 +151,22 @@ test('execStream reports a single aborted finish when abort fires before connect
 	await within(connectReachedP, 5_000, 'connect() to be reached')
 	controller.abort()
 	await within(run, 5_000, 'the aborted run to settle while connect() is still pending')
-	// Release the gate only after the call has already settled: a late connect
-	// resolution must not double-settle the stream or strand the shared pool.
-	releaseConnect()
 
+	// The call has settled while connect() was still pending: exactly one aborted finish
+	// must already be published and no request may have been created yet. Asserting this
+	// BEFORE releasing the gate proves the settle did not wait on the late connect.
+	assertAbortedFinish(events)
+	assert.equal(requests, 0, 'no request must be created before the acquire completes')
+
+	// Release the gate only after the call has already settled: a late connect resolution
+	// must not double-settle the stream nor create a request for a call that already ended
+	// as aborted. Wait for the late connect to be fully processed first — the zero
+	// cancel()/close() counters alone would not catch a request that was created but whose
+	// teardown had not run yet.
+	releaseConnect()
+	await flushAsync()
+
+	assert.equal(requests, 0, 'a late connect must not create a request for an already-aborted call')
 	assert.equal(canceled, 0, 'no request was ever created, so cancel() must not be called')
 	assert.equal(closed, 0, 'no connection was borrowed to destroy')
 	assertAbortedFinish(events)

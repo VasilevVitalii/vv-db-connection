@@ -287,7 +287,7 @@ function watchConnection(db: Firebird.Database, onLost: (error: TDbError) => voi
 	// A `code` tags these as real database errors: a bare {message, kind} literal would
 	// fail isDbError() (no code/stack) and be re-labelled 'user', which breaks the retry
 	// contract (query errors are retried, user errors are not).
-	const onError = (err: unknown): void => onLost({ message: `fb: connection lost: ${String(err)}`, kind: 'query', code: 'FB_CONN_LOST' })
+	const onError = (err: unknown): void => onLost({ message: `fb: connection lost: ${safeErrorDetail(err)}`, kind: 'query', code: 'FB_CONN_LOST' })
 	const onReconnect = (): void => onLost({ message: 'fb: connection lost, the driver reattached on its own', kind: 'query', code: 'FB_CONN_LOST' })
 	const onClose = (): void => {
 		// Set by our own detach at the end of the query - a close that was asked for.
@@ -485,9 +485,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				if (done) return
 				done = true
 				// Detach the connection-loss listeners now that the query is settled -
-				// they are no longer needed and must not outlive the attach.
-				unwatch?.()
-				disposeAbort?.()
+				// they are no longer needed and must not outlive the attach. Cleanup is
+				// guarded independently of the finish notification and resolve(): a throw
+				// from a cleanup callback must not leave the stream unsettled (done is
+				// already set, so a later finish would be a no-op).
+				try { unwatch?.() } catch { /* best-effort cleanup */ }
+				try { disposeAbort?.() } catch { /* best-effort cleanup */ }
 				// A throw from the consumer's finish handler must not skip resolve()
 				// (the stream contract is one finish + one resolve) nor reach the driver.
 				try { callback({ kind: 'finish', error }) } catch { /* the consumer's finish handler threw */ }
@@ -522,7 +525,10 @@ export class FbAdapter implements IDbAdapterInternal {
 						// affected-row count. The high-level sequentially() re-prepares the
 						// statement internally, so this drives the low-level Transaction/Statement
 						// API directly.
-						void this._execStream(attached, sql, values, signal, (event) => {
+						// Return the stream chain (not void) so a rejection from its
+						// handlers propagates into the outer .catch below instead of being
+						// silently dropped.
+						return this._execStream(attached, sql, values, signal, (event) => {
 							if (done) return
 							callback(event)
 						}, () => { onCommitting?.() }, () => { committing = true }).then(
@@ -542,9 +548,12 @@ export class FbAdapter implements IDbAdapterInternal {
 					// error must not leave the stream unsettled.
 					finish(toFinishError(attachErr, 'connect'))
 				},
-			).catch(() => {
-				// Both handlers settle the stream and never reject; this guard swallows any
-				// residual rejection so an ignored promise cannot crash on unhandledRejection.
+			).catch((err) => {
+				// Any residual rejection (e.g. a cleanup callback that threw while the
+				// stream was otherwise on its way) must complete the stream, not silently
+				// swallow a failure. finish() is idempotent, so an already-settled stream
+				// is unaffected.
+				finish(toFinishError(err, 'query'))
 			})
 		})
 	}
@@ -646,11 +655,14 @@ export class FbAdapter implements IDbAdapterInternal {
 				// connection again (idempotent) before it publishes the finish, and the original
 				// error is surfaced unchanged.
 				dropConnection(db)
-				// Release the statement even on the error path so the driver-side handle is
-				// not leaked: dropConnection already destroyed the socket, so releaseAsync
-				// rejects fast instead of hanging. Best-effort — a release failure must not
-				// mask the original error.
-				await releaseOnce().catch(() => {})
+				// Release the statement best-effort WITHOUT awaiting: dropConnection sets
+				// _isDetach before ripping the socket, which makes the driver's close handler
+				// skip its _rejectPending teardown, so the queued release op is never answered
+				// and releaseAsync() hangs forever. Awaiting it here would strand the stream
+				// and the original error would never reach finish(). Fire-and-forget keeps the
+				// error immediate; the server frees the handle on disconnect, and releaseOnce()
+				// still guards against a double release across the success and error paths.
+				void releaseOnce().catch(() => {})
 				throw err
 			}
 			// Commit is a phase of its own, past the statement teardown: a failed COMMIT
@@ -743,13 +755,23 @@ export class FbAdapter implements IDbAdapterInternal {
 			}
 			let tx: Firebird.Transaction | undefined
 			try {
-				tx = await new Promise<Firebird.Transaction>((resolve, reject) => {
-					db.transaction(Firebird.ISOLATION_READ_COMMITTED, (err, t) => { if (err) reject(err); else resolve(t) })
-				})
+				// Race the transaction start against connection loss: node-firebird may never
+				// answer a start on a socket that was already closed, so without this race the
+				// await below would hang forever (nothing bounds db.transaction()). The race
+				// keeps a rejection handler on the losing start promise, so a late driver
+				// failure is still observed (no unhandledRejection).
+				tx = await Promise.race([
+					new Promise<Firebird.Transaction>((resolve, reject) => {
+						db.transaction(Firebird.ISOLATION_READ_COMMITTED, (err, t) => { if (err) reject(err); else resolve(t) })
+					}),
+					connLostPromise.then((error: TDbError): never => { throw error }),
+				])
 				// transaction() may have resolved after the deadline fired mid-attach: teardown
-				// already dropped the socket. Re-check so the callback does not run side effects
-				// after the caller already holds 'aborted'.
+				// already dropped the socket. Re-check both the external abort and a connection
+				// loss observed while the start was in flight, so the callback does not run side
+				// effects after the caller already holds 'aborted' or the connection is gone.
 				if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+				if (connLost) return { ok: false, error: connLost }
 				const transaction = tx
 				let closed = false
 				// Every exec() promise is tracked so a fire-and-forget call (exec() without
@@ -905,8 +927,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				}
 				return { ok: true, result }
 			} catch (err) {
-				// db.transaction() failing is the only thing that reaches here now. If a
-				// transaction did start, do not wait for its ROLLBACK (same stalled-server
+				// A connection loss during the start (the race's connLost branch) must
+				// surface as the loss (kind 'query', FB_CONN_LOST), not be relabelled 'tx':
+				// the transaction may never have started.
+				if (connLost) return { ok: false, error: connLost }
+				// db.transaction() failing is the only other thing that reaches here now. If
+				// a transaction did start, do not wait for its ROLLBACK (same stalled-server
 				// hazard as above); the finally drops the connection and the server rolls
 				// back on disconnect.
 				return { ok: false, error: toDbError(err, 'tx') }

@@ -178,6 +178,12 @@ test('mssql: a rejected streaming query promise still ends the call with one fin
 	assert.equal(fin.error?.kind, 'query')
 	assert.equal(fin.error?.message, 'stream boom')
 	assert.equal(closes, 1, 'a rejection without error/done must release the borrowed connection exactly once')
+	// A late 'done' arriving after the rejection already settled the stream must not
+	// re-run the tail: the settle() guard keeps the borrowed connection from being closed
+	// again and the consumer from receiving a second finish.
+	req.emit('done')
+	assert.equal(closes, 1, 'a late done after the stream settled must not close the connection again')
+	assert.equal(events.length, 1, 'a late done after the stream settled must not emit a second finish')
 })
 
 // --- 9. ora: comments after an opening paren; rows on res.resultSet -----------------------
@@ -244,16 +250,44 @@ test('ora: rows returned on res.resultSet by the execute path are emitted, not d
 		events.push(e as { kind: string })
 		if (e.kind === 'finish') finished = true
 	})
+	// Attach the rejection handler IMMEDIATELY: an early stream rejection (before the
+	// close barrier below is reached) must be observed here, or it surfaces as an
+	// unhandledRejection. The rejection is still re-thrown by the cleanup wait below, so
+	// the test still fails on it.
+	void run.catch(() => {})
+	let bodyFailed = false
+	let bodyErr: unknown = null
 	try {
 		await withWatchdog(closeEnteredP, 2_000, 'the cursor close was never reached')
 		assert.equal(closed, 1, 'the cursor close must be entered exactly once')
 		assert.equal(finished, false, 'the stream must not settle before the awaited cursor close completes')
 		assert.equal(commits, 0, 'COMMIT must not run before the awaited cursor close completes')
 		assert.equal(connClosed, 0, 'the connection must not return to the pool before the awaited cursor close completes')
+	} catch (err) {
+		// The body may throw null/undefined, so a separate flag (not bodyErr != null)
+		// tells apart a successful body from one that failed with a nullish value.
+		bodyFailed = true
+		bodyErr = err
+		throw err
 	} finally {
-		releaseCursor()
+		// Open the cursor barrier and wait for the stream to finish, so the mock is never
+		// restored while the stream still holds the fake connection. Bounded so a stuck
+		// stream fails the test instead of hanging it. A cleanup failure must not mask the
+		// body's own failure: when both fail, aggregate them.
+		let cleanupFailed = false
+		let cleanupErr: unknown = null
+		try {
+			releaseCursor()
+			await withWatchdog(run, 2_000, 'the ResultSet read+commit did not settle in time')
+		} catch (err) {
+			cleanupFailed = true
+			cleanupErr = err
+		}
+		if (cleanupFailed) {
+			if (bodyFailed) throw new AggregateError([bodyErr, cleanupErr], 'test body and stream cleanup both failed')
+			throw cleanupErr
+		}
 	}
-	await withWatchdog(run, 2_000, 'the ResultSet read+commit did not settle in time')
 
 	assert.deepEqual(events.map((e) => e.kind), ['schema', 'row', 'row', 'row', 'finish'])
 	assert.equal(events[0]!.schema?.[0]?.name, 'V')

@@ -208,7 +208,12 @@ test('pg: a backslash before the closing quote of a typed literal is not an E-st
 // still one tag, so the :name inside stays text and only :v binds.
 test('pg: a dollar-quote tag with a combining mark, a non-BMP letter or a symbol stays one string', () => {
 	assert.equal(pgRewrite('SELECT $a\u0301$ :not_a_param $a\u0301$ , :v'), 'SELECT $a\u0301$ :not_a_param $a\u0301$ , @v')
-	assert.equal(pgRewrite('SELECT $\u{10400}$ :not_a_param $\u{10400}$ , :v'), 'SELECT $\u{10400}$ :not_a_param $\u{10400}$ , @v')
+	// The non-BMP tag must also be recognised by the MASKING pass, not only by the
+	// substitution pass: a /* :x */ inside its body is text, so masked must equal the
+	// input (the comment is not masked out).
+	const nonBmp = 'SELECT $\u{10400}$ /* :x */ $\u{10400}$ , :v'
+	assert.equal(maskPgBlockComments(nonBmp).masked, nonBmp)
+	assert.equal(pgRewrite(nonBmp), 'SELECT $\u{10400}$ /* :x */ $\u{10400}$ , @v')
 	assert.equal(pgRewrite('SELECT $a€$ :not_a_param $a€$ , :v'), 'SELECT $a€$ :not_a_param $a€$ , @v')
 })
 

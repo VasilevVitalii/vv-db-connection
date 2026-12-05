@@ -51,9 +51,17 @@ const N = (r: Record<string, unknown>, k: string): number | null => {
 	return v == null || v === '' ? null : Number(v)
 }
 
-/** DEFAULT_SOURCE хранит префикс `DEFAULT ` — срезаем. */
-const stripDefault = (s: string | null): string | null =>
-	s && /^DEFAULT\s+/i.test(s) ? s.replace(/^DEFAULT\s+/i, '') : s
+/** DEFAULT_SOURCE хранит префикс `DEFAULT ` — срезаем. DEFAULT распознаём как отдельный
+ * SQL-токен (по границе слова), поэтому срезается и префикс, за которым сразу начинается
+ * комментарий, а не только пробел; следующий за DEFAULT комментарий сохраняется. */
+const stripDefault = (s: string | null): string | null => {
+	if (!s) return s
+	const m = /^DEFAULT\b/i.exec(s)
+	if (!m) return s
+	let i = m[0].length
+	while (i < s.length && /\s/.test(s[i]!)) i++
+	return i < s.length ? s.slice(i) : s
+}
 
 function toText(v: unknown): string | null {
 	if (v == null) return null
@@ -76,58 +84,89 @@ const cplen = (s: string): number => [...s].length
 // имя в нижнем регистре в каталоге означает quoted identifier, чей регистр надо
 // сохранить кавычками (иначе оно сложилось бы в верхний регистр и потеряло смысл).
 const PLAIN_IDENT = /^[A-Z][A-Z0-9_$]*$/
-// Firebird reserved words: an ordinary-looking name like SELECT satisfies PLAIN_IDENT but
-// cannot be used as an identifier in SQL without quotes. Quote a reserved word so a
-// routine/package named SELECT survives a round-trip instead of being returned as a bare
-// keyword the consumer cannot reference.
+// Firebird reserved words (полный список Firebird 3.0, Appendix C): обычное на вид имя
+// вроде SELECT или BOOLEAN удовлетворяет PLAIN_IDENT, но как идентификатор в SQL без
+// кавычек не работает. Кавычим зарезервированное слово, чтобы рутина/пакет с таким именем
+// пережили round-trip, а не вернулись голым ключевым словом, которое потребитель не сможет
+// использовать.
 const FB_RESERVED = new Set(
-	('ADD ADMIN ALL ALTER AND ANY AS ASC AT AUTO AVG BEGIN BETWEEN BOTH BY CASE CAST CHARACTER CHECK COLLATE COLUMN COMMIT CONNECT CONSTRAINT COUNT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DATE DAY DEC DECIMAL DECLARE DEFAULT DELETE DESC DISTINCT DO DOMAIN DOUBLE DROP ELSE END ESCAPE EXCEPT EXECUTE EXISTS EXTERNAL EXTRACT FALSE FETCH FILTER FIRST FLOAT FOR FOREIGN FROM FULL FUNCTION GENERATED GRANT GROUP HAVING HOUR IF IN INDEX INNER INSENSITIVE INSERT INT INTEGER INTO IS JOIN KEY LAST LEADING LEFT LIKE LONG LOWER MATCHING MAX MERGE MIN MINUTE MONTH NATIONAL NATURAL NO NOT NULL OF ON ONLY OR ORDER OUTER PARAMETER PLAN POSITION POST_EVENT PRECISION PRIMARY PROCEDURE RDB$DB_KEY REAL RECORD_VERSION RECREATE RECURSIVE REFERENCES RELEASE RETURNING RETURNS REVOKE RIGHT ROLLBACK ROW ROWS ROW_COUNT SAVEPOINT SECOND SELECT SENSITIVE SET SIMILAR SOME SQLCODE SQLSTATE START SUM TABLE THEN TIME TIMESTAMP TO TRAILING TRIGGER TRUE UNION UNIQUE UNKNOWN UPDATE UPPER USER USING VALUE VALUES VARCHAR VARIABLE VARYING VIEW WHEN WHERE WHILE WITH YEAR').split(' '),
+	('ADD ADMIN ALL ALTER AND ANY AS ASC AT AUTO AVG BEGIN BETWEEN BIGINT BIT_LENGTH BLOB BOOLEAN BOTH BY CASE CAST CHAR CHARACTER CHARACTER_LENGTH CHAR_LENGTH CHECK CLOSE COLLATE COLUMN COMMIT CONNECT CONSTRAINT CORR COUNT COVAR_POP COVAR_SAMP CREATE CROSS CURRENT CURRENT_CONNECTION CURRENT_DATE CURRENT_ROLE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_TRANSACTION CURRENT_USER CURSOR DATABASE DATE DAY DEC DECIMAL DECLARE DEFAULT DELETE DELETING DESC DETERMINISTIC DISCONNECT DISTINCT DO DOMAIN DOUBLE DROP ELSE END ESCAPE EXCEPT EXECUTE EXISTS EXTERNAL EXTRACT FALSE FETCH FILTER FIRST FLOAT FOR FOREIGN FROM FULL FUNCTION GDSCODE GENERATED GLOBAL GRANT GROUP HAVING HOUR IF IN INDEX INNER INSENSITIVE INSERT INSERTING INT INTEGER INTO IS JOIN KEY LAST LEADING LEFT LIKE LONG LOWER MATCHING MAX MERGE MIN MINUTE MONTH NATIONAL NATURAL NCHAR NO NOT NULL NUMERIC OCTET_LENGTH OF OFFSET ON ONLY OPEN OR ORDER OUTER OVER PARAMETER PLAN POSITION POST_EVENT PRECISION PRIMARY PROCEDURE RDB$DB_KEY RDB$RECORD_VERSION REAL RECORD_VERSION RECREATE RECURSIVE REFERENCES REGR_AVGX REGR_AVGY REGR_COUNT REGR_INTERCEPT REGR_R2 REGR_SLOPE REGR_SXX REGR_SXY REGR_SYY RELEASE RETURN RETURNING RETURNING_VALUES RETURNS REVOKE RIGHT ROLLBACK ROW ROWS ROW_COUNT SAVEPOINT SCROLL SECOND SELECT SENSITIVE SET SIMILAR SMALLINT SOME SQLCODE SQLSTATE START STDDEV_POP STDDEV_SAMP SUM TABLE THEN TIME TIMESTAMP TO TRAILING TRIGGER TRIM TRUE UNION UNIQUE UNKNOWN UPDATE UPDATING UPPER USER USING VALUE VALUES VARCHAR VARIABLE VARYING VAR_POP VAR_SAMP VIEW WHEN WHERE WHILE WITH YEAR').split(' '),
 )
 const qident = (id: string): string => (PLAIN_IDENT.test(id) && !FB_RESERVED.has(id) ? id : `"${id.replace(/"/g, '""')}"`)
 
-// Разрешает имя таблицы до одной записи каталога: сначала точное совпадение (quoted
-// identifiers сохраняют регистр), затем без учёта регистра — только если оно однозначно.
-// Методы с фильтром `table` запрашивают метаданные по найденному имени, чтобы UPPER()
-// не сливал объекты, различающиеся только регистром (как уже делает describeTable).
-async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string): Promise<TResult<string, TDbError>> {
+// Колонки строки каталога RDB$RELATIONS, нужные вызывающим: имя (для фильтра и результата),
+// признак представления и комментарий — чтобы describeTable читал их из уже выбранной строки,
+// а не повторял запрос.
+const RELATION_COLS =
+	`r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment`
+
+// Выбирает одну строку каталога RDB$RELATIONS по имени таблицы: сначала точное совпадение
+// (quoted identifiers сохраняют регистр), затем без учёта регистра — только если оно
+// однозначно. Возвращает строку целиком (relation_name, is_view, comment); пустой или
+// неоднозначный результат — ошибка. Методы с фильтром `table` запрашивают метаданные по
+// найденному имени, чтобы UPPER() не сливал объекты, различающиеся только регистром (как
+// уже делает describeTable).
+async function resolveRelationRow(
+	db: DbConnection,
+	o: MetaOpts,
+	table: string,
+): Promise<TResult<Record<string, unknown>, TDbError>> {
 	const exact = await queryRows(
 		db,
-		`SELECT r.RDB$RELATION_NAME AS relation_name FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
+		`SELECT ${RELATION_COLS} FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
 		[p('table', table)],
 		o,
 	)
 	if (!exact.ok) return exact
-	if (exact.result.length > 0) {
-		const name = FSN(exact.result[0]!, 'relation_name')
-		// Firebird `=` игнорирует конечные пробелы CHAR: входное `FOO ` совпало бы с
-		// `FOO`. Точное совпадение требует той же длины после среза заполнения, иначе
-		// это не тот объект — падаем в регистронезависимый поиск ниже.
-		if (name !== null && cplen(name) === cplen(table)) {
-			return { ok: true, result: name }
-		}
+	let head = exact.result
+	// Firebird `=` игнорирует конечные пробелы CHAR: входное `FOO ` совпало бы с `FOO`.
+	// Точное совпадение требует той же длины после среза заполнения, иначе это не тот
+	// объект — падаем в регистронезависимый поиск ниже.
+	if (head.length > 0) {
+		const name = FSN(head[0]!, 'relation_name')
+		if (name === null || cplen(name) !== cplen(table)) head = []
 	}
-
-	const ciRows = await queryRows(
-		db,
-		`SELECT r.RDB$RELATION_NAME AS relation_name FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
-		[p('table', table)],
-		o,
-	)
-	if (!ciRows.ok) return ciRows
-	// Тот же фильтр длины, что и в точном совпадении: `=`/UPPER() не различают
-	// конечные пробелы, поэтому отбрасываем строки, чьё имя без заполнения имеет
-	// другую длину, чем входной аргумент.
-	const matches = ciRows.result.filter((r) => {
-		const name = FSN(r, 'relation_name')
-		return name !== null && cplen(name) === cplen(table)
-	})
-	if (matches.length === 0) {
+	if (head.length === 0) {
+		const ciRows = await queryRows(
+			db,
+			`SELECT ${RELATION_COLS} FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
+			[p('table', table)],
+			o,
+		)
+		if (!ciRows.ok) return ciRows
+		// Тот же фильтр длины, что и в точном совпадении: `=`/UPPER() не различают
+		// конечные пробелы, поэтому отбрасываем строки, чьё имя без заполнения имеет
+		// другую длину, чем входной аргумент.
+		head = ciRows.result.filter((r) => {
+			const name = FSN(r, 'relation_name')
+			return name !== null && cplen(name) === cplen(table)
+		})
+	}
+	// Пустой head — в каталоге нет такой таблицы/представления: молчаливый ответ проглотил
+	// бы опечатку в имени.
+	if (head.length === 0) {
 		return { ok: false, error: { message: `no such object: ${table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
 	}
-	if (matches.length > 1) {
-		return { ok: false, error: { message: `ambiguous object: ${table} matches ${matches.length} relations; pass the exact (possibly quoted) name`, kind: 'query', code: 'AMBIGUOUS_OBJECT' } }
+	// Несколько записей, различающихся регистром, — однозначного объекта нет.
+	if (head.length > 1) {
+		return {
+			ok: false,
+			error: {
+				message: `ambiguous object: ${table} matches ${head.length} relations; pass the exact (possibly quoted) name`,
+				kind: 'query',
+				code: 'AMBIGUOUS_OBJECT',
+			},
+		}
 	}
-	const name = FSN(matches[0]!, 'relation_name')
+	return { ok: true, result: head[0]! }
+}
+
+// Разрешает имя таблицы до одной записи каталога (см. resolveRelationRow) и возвращает
+// найденное имя.
+async function resolveRelationName(db: DbConnection, o: MetaOpts, table: string): Promise<TResult<string, TDbError>> {
+	const row = await resolveRelationRow(db, o, table)
+	if (!row.ok) return row
+	const name = FSN(row.result, 'relation_name')
 	if (name === null) return { ok: false, error: { message: `catalog row without relation name: ${table}`, kind: 'query', code: 'UNKNOWN' } }
 	return { ok: true, result: name }
 }
@@ -355,59 +394,13 @@ export const fbCatalog: CatalogAdapter = {
 	},
 
 	async describeTable(db, o) {
-		// Разрешаем имя до одной записи каталога: сначала точное совпадение (quoted
-		// identifiers сохраняют регистр), затем без учёта регистра — только если оно
-		// однозначно. Дочерние запросы идут по точному имени из каталога, чтобы UPPER()
-		// не сливал объекты, различающиеся только регистром.
-		const exact = await queryRows(
-			db,
-			`SELECT r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment
-			 FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :table`,
-			[p('table', o.table)],
-			o,
-		)
-		if (!exact.ok) return exact
-		let head = exact.result
-		// Firebird `=` игнорирует конечные пробелы CHAR — точное совпадение требует той
-		// же длины после среза заполнения (иначе `FOO ` совпал бы с `FOO`).
-		if (head.length > 0) {
-			const name = FSN(head[0]!, 'relation_name')
-			if (name === null || cplen(name) !== cplen(o.table)) head = []
-		}
-		if (head.length === 0) {
-			const ciRows = await queryRows(
-				db,
-				`SELECT r.RDB$RELATION_NAME AS relation_name, CASE WHEN r.RDB$VIEW_BLR IS NOT NULL THEN 1 ELSE 0 END AS is_view, r.RDB$DESCRIPTION AS comment
-				 FROM RDB$RELATIONS r WHERE UPPER(r.RDB$RELATION_NAME) = UPPER(:table)`,
-				[p('table', o.table)],
-				o,
-			)
-			if (!ciRows.ok) return ciRows
-			// Тот же фильтр длины: регистронезависимый `=` тоже не различает конечные пробелы.
-			head = ciRows.result.filter((r) => {
-				const name = FSN(r, 'relation_name')
-				return name !== null && cplen(name) === cplen(o.table)
-			})
-		}
-
-		// Пустой head — в каталоге нет такой таблицы/представления: ответ { ok: true } с
-		// пустым columns молча проглотил бы опечатку в имени.
-		if (head.length === 0) {
-			return { ok: false, error: { message: `no such object: ${o.table}`, kind: 'query', code: 'NO_SUCH_TABLE' } }
-		}
-		// Несколько записей, различающихся регистром, — однозначного объекта нет.
-		if (head.length > 1) {
-			return {
-				ok: false,
-				error: {
-					message: `ambiguous object: ${o.table} matches ${head.length} relations; pass the exact (possibly quoted) name`,
-					kind: 'query',
-					code: 'AMBIGUOUS_OBJECT',
-				},
-			}
-		}
-
-		const relName = FSN(head[0]!, 'relation_name')
+		// Разрешаем имя до одной записи каталога (см. resolveRelationRow). Дочерние запросы
+		// идут по точному имени из каталога, чтобы UPPER() не сливал объекты, различающиеся
+		// только регистром; признак представления и комментарий читаем из выбранной строки
+		// без повторного запроса.
+		const head = await resolveRelationRow(db, o, o.table)
+		if (!head.ok) return head
+		const relName = FSN(head.result, 'relation_name')
 		if (relName === null) {
 			return { ok: false, error: { message: `catalog row without relation name: ${o.table}`, kind: 'query', code: 'UNKNOWN' } }
 		}
@@ -442,8 +435,8 @@ export const fbCatalog: CatalogAdapter = {
 		if (!cols.ok) return cols
 		if (!pk.ok) return pk
 
-		const objectType: 'table' | 'view' = N(head[0]!, 'is_view') === 1 ? 'view' : 'table'
-		const comment = FBComment(head[0]!, 'comment')
+		const objectType: 'table' | 'view' = N(head.result, 'is_view') === 1 ? 'view' : 'table'
+		const comment = FBComment(head.result, 'comment')
 		const pkNames: string[] = []
 		for (const r of pk.result) {
 			const name = FSN(r, 'name')
