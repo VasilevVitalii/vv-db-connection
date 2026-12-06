@@ -591,8 +591,9 @@ test('meta pg: пользовательский тип «"CHAR"» не клас�
 	assert.equal(typeCategory('pg', '"Char"'), 'other')
 })
 
-// #29: Oracle без схемы при нескольких совпадениях одного имени возвращает ошибку
-// неоднозначности с предложением указать схему (правило закреплено в контракте types.ts).
+// #29 + #43 (scan-20261206-0052): Oracle без схемы при нескольких совпадениях одного имени
+// возвращает ошибку неоднозначности. Совет зависит от того, различает ли совпадения схема:
+// разные владельцы — «схема + имя», один владелец — точное написание имени объекта.
 test('meta ora: describeTable без схемы при нескольких владельцах — ошибка неоднозначности', async () => {
 	const db = metaDb('ora', [
 		[
@@ -604,7 +605,24 @@ test('meta ora: describeTable без схемы при нескольких вл
 	assert.equal(r.ok, false)
 	if (!r.ok) {
 		assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
-		assert.match(r.error.message, /pass an explicit schema/)
+		assert.match(r.error.message, /pass the exact schema and object name/)
+	}
+})
+
+// #43 (scan-20261206-0052): APP.FOO и APP."Foo" — разные объекты одного владельца; совет
+// «укажите схему» здесь бесполезен, различает их только точное написание имени объекта.
+test('meta ora: describeTable без схемы при одном владельце — совет точного написания имени', async () => {
+	const db = metaDb('ora', [
+		[
+			{ schema_name: 'APP', object_name: 'FOO', object_type: 'TABLE', obj_comment: null },
+			{ schema_name: 'APP', object_name: 'Foo', object_type: 'TABLE', obj_comment: null },
+		],
+	])
+	const r = await oraCatalog.describeTable(db, { schema: null, table: 'foo' })
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
+		assert.match(r.error.message, /pass the exact spelling of the object name/)
 	}
 })
 

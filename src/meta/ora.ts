@@ -143,12 +143,19 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		distinct.set(gkey(schema, obj), schema ? `${schema}.${obj}` : obj)
 	}
 	if (distinct.size > 1) {
+		// Совпали объекты с одним именем: если все они принадлежат одному владельцу
+		// (APP.FOO vs APP."Foo"), уточнение схемы не поможет — различает их только точное
+		// написание имени. Совет в сообщении строим по этому признаку.
+		const owners = new Set<string>()
+		for (const r of head.result) {
+			const s = S(r, 'schema_name')
+			if (s != null) owners.add(s)
+		}
+		const hint = owners.size <= 1 ? 'pass the exact spelling of the object name' : 'pass the exact schema and object name'
 		return {
 			ok: false,
 			error: {
-				message: o.schema
-					? `ambiguous object: ${o.schema}.${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass the exact spelling of both identifiers`
-					: `ambiguous object: ${o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); pass an explicit schema`,
+				message: `ambiguous object: ${o.schema ? `${o.schema}.${o.table}` : o.table} matches ${distinct.size} distinct objects (${[...distinct.values()].join(', ')}); ${hint}`,
 				kind: 'query',
 				code: 'AMBIGUOUS_OBJECT',
 			},
