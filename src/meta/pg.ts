@@ -160,27 +160,14 @@ export const pgCatalog: CatalogAdapter = {
 				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
 				        information_schema._pg_numeric_precision(bt.oid, bt.eff_typmod) AS num_precision,
 				        information_schema._pg_numeric_scale(bt.oid, bt.eff_typmod) AS num_scale,
-				        -- Домен с NOT NULL делает колонку не-нулевой только у ТАБЛИЦЫ. Колонка
-				        -- представления/materialized view с тем же типом домена может выдать NULL
-				        -- (в LEFT JOIN правая сторона без совпадения возвращает NULL), поэтому для
-				        -- 'v'/'m' одного typnotnull недостаточно: доменную ветку исключаем, и
-				        -- nullable остаётся true, пока каталог не подтвердил отсутствие NULL.
-				        CASE WHEN a.attnotnull OR (c.relkind NOT IN ('v','m') AND EXISTS (
-				          WITH RECURSIVE dom AS (
-				            SELECT d.typnotnull, d.typbasetype, d.typtype
-				            FROM pg_type d
-				            WHERE d.oid = a.atttypid
-				            UNION ALL
-				            SELECT d2.typnotnull, d2.typbasetype, d2.typtype
-				            FROM pg_type d2
-				            JOIN dom ON d2.oid = dom.typbasetype
-				            WHERE dom.typtype = 'd'
-				          )
-				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
-				        )) THEN 'NO' ELSE 'YES' END AS is_nullable,
+				        -- Nullable определяется ТОЛЬКО собственным флагом a.attnotnull. NOT NULL
+				        -- домена не гарантирует отсутствия NULL в колонке: значение уже доменного
+				        -- типа (напр. NULL из скалярного подзапроса без строк) записывается без
+				        -- повторной проверки домена, поэтому выдавать доменную гарантию нельзя.
+				        CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
 				        -- Домен с DEFAULT задаёт дефолт только у ТАБЛИЦЫ. Колонка представления/
-			        -- materialized view без собственного DEFAULT должна остаться без дефолта:
-			        -- подставлять доменный DEFAULT для 'v'/'m' нельзя (как и NOT NULL из домена).
+				        -- materialized view без собственного DEFAULT должна остаться без дефолта:
+				        -- подставлять доменный DEFAULT для 'v'/'m' нельзя.
 			        CASE WHEN a.attgenerated = '' THEN COALESCE(pg_get_expr(d.adbin, d.adrelid),
 			          CASE WHEN c.relkind NOT IN ('v','m') THEN bt.dom_default END) ELSE NULL END AS default_value,
 				        col_description(a.attrelid, a.attnum) AS comment
@@ -603,12 +590,20 @@ export const pgCatalog: CatalogAdapter = {
 
 	async listSequences(db, o) {
 		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
+		// GENERATED AS IDENTITY создаёт последовательность с внутренней зависимостью
+		// (pg_depend deptype='i') от identity-столбца: отдельный CREATE SEQUENCE с тем же
+		// именем падает. Исключаем такие; serial (deptype='a') остаётся — его воссоздание
+		// отдельным CREATE SEQUENCE легально.
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, c.relname AS name
 			 FROM pg_class c
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE c.relkind = 'S' ${schemaClause}`,
+			 WHERE c.relkind = 'S' ${schemaClause}
+			   AND NOT EXISTS (
+			     SELECT 1 FROM pg_depend d
+			     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i'
+			   )`,
 			o.schema !== undefined ? [p('schema', o.schema)] : [],
 			o,
 		)

@@ -2039,3 +2039,87 @@ test('execTxDynamic refuses COMMIT when the callback left a nested transaction (
 	assert.equal(destroyed, 1, 'the session socket must be destroyed so every level rolls back')
 	assert.equal(closed, 1, 'the dedicated pool must be closed')
 })
+
+// scan-20261206-0005 #4 (regression, scan-0018 #9): when the pre-COMMIT @@TRANCOUNT probe
+// SELECT hangs (the server never answers), its timer used to release only the WAIT — the
+// probe SELECT stayed active on the connection, so the driver then refused commit() for that
+// active request and the adapter misreported COMMIT_ABORTED as if COMMIT had been sent. The
+// fix must tear the session down and fail with the probe error BEFORE entering the COMMIT
+// phase (no commit() call, no commit deadline).
+test('execTxDynamic tears down and fails before COMMIT when the @@TRANCOUNT probe hangs', async (t) => {
+	let destroyed = 0
+	let closed = 0
+	let commits = 0
+
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => { closed += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() { destroyed += 1 } } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	// The probe SELECT never answers: the @@TRANCOUNT read hangs, so its own timer is the
+	// only way out, and the session must be torn down instead of committing over the active
+	// request. Record probe entry so the fired timer is proven to be the probe's, not the
+	// earlier BEGIN fallback watchdog's.
+	let probeStarted = false
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) probeStarted = true
+		return new Promise(() => {}) // never settles — a hung probe
+	})
+
+	// Track ACTIVE timer handles (armed minus cleared) and the delay of every arm, so the
+	// fired handle is the probe's own 15s read bound — not a leftover or a later commit timer.
+	const armed: Array<{ fn: () => void }> = []
+	const delays: number[] = []
+	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay?: number) => {
+		delays.push(delay as number)
+		const handle = { fn }
+		armed.push(handle)
+		return handle
+	})
+	const clearT = t.mock.method(globalThis, 'clearTimeout', (h: unknown) => {
+		const i = armed.indexOf(h as { fn: () => void })
+		if (i !== -1) armed.splice(i, 1)
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const p = adapter.execTxDynamic(async () => {})
+	p.catch(() => {}) // handled at launch: the result await comes only after the timer fires
+
+	let caught: unknown
+	let failed = false
+	try {
+		// The BEGIN fallback watchdog is armed and cleared before the probe runs, so once the
+		// probe has started, the one remaining active handle is the probe's own read timer.
+		await waitFor(() => probeStarted && armed.length === 1, 'the @@TRANCOUNT probe to hang with its timer armed')
+		assert.equal(delays[delays.length - 1], 15_000, 'the probe timer must use the 15s read bound')
+		// Fire the currently-armed probe timer; a fired timer is no longer active, so model
+		// that before invoking it (a throw from the callback must not leave it re-fireable).
+		const active = armed[0]
+		armed.splice(0, 1)
+		active.fn()
+
+		const r = await bounded(p, 'the hung probe to settle the call')
+		assert.equal(r.ok, false, 'success must not be reported over an unverifiable nesting level')
+		if (r.ok) return
+		assert.equal(r.error.kind, 'tx', 'the probe timeout is a transaction error')
+		assert.match(r.error.message, /@@TRANCOUNT/, 'the error names the failed @@TRANCOUNT check')
+		assert.equal(commits, 0, 'COMMIT must not be sent when the probe did not answer')
+		assert.equal(destroyed, 1, 'the session socket must be destroyed so the uncommitted work rolls back')
+		assert.equal(closed, 1, 'the dedicated pool must be closed')
+	} catch (err) {
+		failed = true
+		caught = err
+	} finally {
+		// Fire the still-armed probe timer if an assertion above threw before it fired, so the
+		// transaction settles; bound the wait for p with the real timer; then restore the mocks.
+		// Best-effort cleanup: a throw must not skip the restore nor replace the primary error.
+		if (armed.length > 0) { const h = armed[0]; armed.splice(0, 1); h.fn() }
+		await bounded(p, 'the hung probe to settle the call').catch(() => {})
+		setT.mock.restore()
+		clearT.mock.restore()
+	}
+	if (failed) throw caught
+})

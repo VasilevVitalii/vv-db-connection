@@ -122,7 +122,7 @@ test('meta fb: многомерный массив — integer[1:3,0:9], не in
 test('meta fb: defaultValue сохраняет хвостовой перевод строки DEFAULT-выражения', async () => {
 	const db = metaDb('fb', [
 		[{ relation_name: 'DEF_T', is_view: 0, comment: null }],
-		[{ field_position: 1, name: 'C1', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: 'DEFAULT 42 -- active default\n', comment: null }],
+		[{ field_position: 1, name: 'C1', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, column_default_source: 'DEFAULT 42 -- active default\n', comment: null }],
 		[],
 		[],
 	])
@@ -763,25 +763,27 @@ test('meta ora: listSequences исключает identity-последовате
 	assert.ok(!sql.includes('ISEQ$$_'))
 })
 
-// #13: домен с NOT NULL делал колонку ПРЕДСТАВЛЕНИЯ не-нулевой (nullable:false), хотя в
-// LEFT JOIN такая колонка справа вернёт NULL для строки без совпадения. Для view/matview
-// одного typnotnull недостаточно — доменную ветку исключаем (c.relkind NOT IN ('v','m')),
-// и nullable остаётся true, пока каталог не подтвердил отсутствие NULL на выходе.
-test('meta pg: view не наследует NOT NULL домена — nullable остаётся true', async () => {
+// #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО
+// собственным флагом a.attnotnull. NOT NULL домена не гарантирует отсутствия NULL в колонке:
+// значение уже доменного типа (напр. NULL из скалярного подзапроса без строк) записывается
+// без повторной проверки домена, поэтому доменную ветку (typnotnull / WITH RECURSIVE dom)
+// из is_nullable исключаем полностью — и для таблиц, и для представлений.
+test('meta pg: nullable определяется только attnotnull — доменный NOT NULL не учитывается', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
-		[{ relkind: 'v', comment: null }],
+		[{ relkind: 'r', comment: null }],
 		[{ position: 1, name: 'email', data_type: '"app"."email"', base_oid: 1043, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
 		[],
 	], sqlLog)
-	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 'v' })
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
 	assert.ok(r.ok)
-	assert.equal(r.result.objectType, 'view')
+	assert.equal(r.result.objectType, 'table')
 	assert.equal(r.result.columns[0]!.nullable, true)
 	const colsSql = sqlLog[1]!
+	assert.ok(colsSql.includes('CASE WHEN a.attnotnull THEN'))
+	assert.ok(!colsSql.includes('typnotnull'))
+	// DEFAULT домена по-прежнему ограничен таблицами (relkind NOT IN ('v','m')) — #15.
 	assert.ok(colsSql.includes("c.relkind NOT IN ('v','m')"))
-	// Доменная ветка остаётся — таблицы по-прежнему наследуют NOT NULL домена.
-	assert.ok(colsSql.includes('WITH RECURSIVE dom'))
 })
 
 // ---------------------------------------------------------------------------
@@ -853,6 +855,75 @@ test('meta DbMeta: listTables({schema:null}) трактуется как «бе�
 	assert.ok(r.ok)
 	assert.ok(!sqlLog[0]!.includes('n.nspname::text = :schema'), sqlLog[0]!)
 	assert.ok(sqlLog[0]!.includes("starts_with(n.nspname, 'pg_')"))
+})
+
+// ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #8–#11 (scan-20261206-0005).
+// ---------------------------------------------------------------------------
+
+// #9: listSequences выдавал автоматическую последовательность GENERATED AS IDENTITY как
+// самостоятельный объект — отдельный CREATE SEQUENCE с тем же именем падает. Исключаем
+// последовательности по внутренней зависимости от identity-столбца в pg_depend
+// (deptype='i'), сохраняя обычные (в т.ч. serial, deptype='a').
+test('meta pg: listSequences исключает identity-последовательности (pg_depend deptype=i)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[{ schema_name: 'public', name: 'seq1' }]], sqlLog)
+	const r = await pgCatalog.listSequences(db, {})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [{ schema: 'public', name: 'seq1' }])
+	const sql = sqlLog[0]!
+	assert.ok(sql.includes('pg_depend'))
+	assert.ok(sql.includes("deptype = 'i'"))
+	assert.ok(sql.includes('NOT EXISTS'))
+})
+
+// #10: DEFAULT домена подставлялся и для колонок ПРЕДСТАВЛЕНИЯ. Источники DEFAULT колонки
+// (rf.RDB$DEFAULT_SOURCE) и домена (f.RDB$DEFAULT_SOURCE) выбираем раздельно; доменный
+// DEFAULT применяем только для таблиц. Мок отдаёт прежний (слитый) `default_source` — на
+// старом коде view получил бы доменный DEFAULT, на новом — читаются раздельные колонки и
+// доменная ветка для view отбрасывается.
+test('meta fb: представление не наследует DEFAULT домена — defaultValue остаётся null', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'V', is_view: 1, comment: null }],
+		[{ field_position: 1, name: 'R', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: 'DEFAULT 99', comment: null }],
+		[],
+		[],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'V' })
+	assert.ok(r.ok)
+	assert.equal(r.result.objectType, 'view')
+	assert.equal(r.result.columns[0]!.defaultValue, null)
+})
+
+// #10 (таблица): доменный DEFAULT по-прежнему применяется, когда у колонки нет своего.
+test('meta fb: таблица без собственного DEFAULT наследует DEFAULT домена', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'T', is_view: 0, comment: null }],
+		[{ field_position: 1, name: 'C', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, column_default_source: null, domain_default_source: 'DEFAULT 99', comment: null }],
+		[],
+		[],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '99')
+})
+
+// #11: stripTrailingSemicolon сохранял имеющийся перевод строки, но не добавлял его, когда
+// определение standalone DEFAULT заканчивается однострочным комментарием без перевода:
+// `CREATE DEFAULT dbo.d AS 42; -- пояснение` → `42 -- пояснение`, и следующая запятая/скобка
+// в DDL попала бы в комментарий. Если сканер дошёл до конца текста внутри --комментария,
+// добавляем перевод строки к возвращаемому выражению.
+test('meta mssql: standalone DEFAULT с «--» без перевода строки получает хвостовой перевод строки', async () => {
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[
+			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42; -- пояснение', comment: null },
+		],
+		[],
+	])
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '42 -- пояснение\n')
 })
 
 // ---------------------------------------------------------------------------

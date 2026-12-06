@@ -435,7 +435,8 @@ export const fbCatalog: CatalogAdapter = {
 				        f.RDB$CHARACTER_LENGTH AS char_len, f.RDB$FIELD_PRECISION AS field_precision,
 				        f.RDB$FIELD_SCALE AS scale, f.RDB$DIMENSIONS AS dimensions,
 				        COALESCE(rf.RDB$NULL_FLAG, f.RDB$NULL_FLAG) AS null_flag,
-				        COALESCE(rf.RDB$DEFAULT_SOURCE, f.RDB$DEFAULT_SOURCE) AS default_source,
+				        rf.RDB$DEFAULT_SOURCE AS column_default_source,
+			        f.RDB$DEFAULT_SOURCE AS domain_default_source,
 				        rf.RDB$DESCRIPTION AS comment
 				 FROM RDB$RELATION_FIELDS rf
 				 JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE
@@ -522,6 +523,10 @@ export const fbCatalog: CatalogAdapter = {
 			const fieldScale = N(r, 'scale')
 			const isChar = elemType === 'char' || elemType === 'varchar'
 			const nullFlag = N(r, 'null_flag')
+			const colDefault = DS(r, 'column_default_source')
+			// DEFAULT домена (f.RDB$DEFAULT_SOURCE) действует только для таблиц: колонка
+			// представления не имеет DEFAULT, и подставлять доменный DEFAULT для view нельзя.
+			const domDefault = objectType === 'view' ? null : DS(r, 'domain_default_source')
 			// Firebird не хранит признак NOT NULL у колонок представления: RDB$NULL_FLAG у
 			// строки view всегда NULL, и COALESCE с доменом протащил бы NOT NULL исходной
 			// колонки на колонку представления — а внешний JOIN (LEFT/RIGHT/FULL) может
@@ -536,7 +541,7 @@ export const fbCatalog: CatalogAdapter = {
 				precision: cat === 'decimal' ? N(r, 'field_precision') : null,
 				scale: cat === 'decimal' && fieldScale != null ? -fieldScale : null,
 				nullable: objectType === 'view' ? true : nullFlag === null || nullFlag === 0,
-				defaultValue: DS(r, 'default_source'),
+				defaultValue: colDefault ?? domDefault,
 				isPrimaryKey: pkNames.includes(name),
 				comment: FBComment(r, 'comment'),
 			})

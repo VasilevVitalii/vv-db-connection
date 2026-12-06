@@ -108,7 +108,9 @@ function defaultExpression(def: string): string {
 // строковых литералов и комментариев, запоминаем последний ';' вне строк/комментариев и
 // срезаем его, только если после него нет значимых токенов — пробелы, переводы строк и
 // комментарии после ';' незначащи. Комментарии и переводы строк сохраняются: удаляется
-// только сам терминатор (`42; /* пояснение */` → `42 /* пояснение */`).
+// только сам терминатор (`42; /* пояснение */` → `42 /* пояснение */`). Однострочный
+// комментарий, добежавший до конца текста без завершающего перевода строки, получает
+// хвостовой '\n' — иначе следующий токен DDL попал бы в комментарий.
 function stripTrailingSemicolon(expr: string): string {
 	let i = 0
 	const n = expr.length
@@ -116,6 +118,10 @@ function stripTrailingSemicolon(expr: string): string {
 	// Значимый токен (строка/идентификатор/число/оператор) после последнего ';': тогда
 	// этот ';' не терминатор, а часть выражения, и срезать его нельзя.
 	let significantAfterSemi = false
+	// Однострочный комментарий «--», добежавший до конца текста без завершающего перевода
+	// строки: подставленный в DDL, он «съел» бы следующий токен строки (запятую/скобку).
+	// К возвращаемому выражению тогда добавляем '\n'.
+	let endsInLineComment = false
 	while (i < n) {
 		const ch = expr[i]!
 		if (ch === "'") {
@@ -143,6 +149,7 @@ function stripTrailingSemicolon(expr: string): string {
 			}
 		} else if (ch === '-' && expr[i + 1] === '-') {
 			while (i < n && expr[i] !== '\n' && expr[i] !== '\r') i++
+			if (i >= n) endsInLineComment = true
 		} else if (ch === '/' && expr[i + 1] === '*') {
 			i += 2
 			let depth = 1
@@ -162,9 +169,12 @@ function stripTrailingSemicolon(expr: string): string {
 			i++
 		}
 	}
-	if (lastSemi === -1) return expr
+	if (lastSemi === -1) return endsInLineComment ? `${expr}\n` : expr
 	// Терминатор — только если после последнего ';' идут одни пробелы и комментарии.
-	if (!significantAfterSemi) return expr.slice(0, lastSemi) + expr.slice(lastSemi + 1)
+	if (!significantAfterSemi) {
+		const result = expr.slice(0, lastSemi) + expr.slice(lastSemi + 1)
+		return endsInLineComment ? `${result}\n` : result
+	}
 	return expr
 }
 

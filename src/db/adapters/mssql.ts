@@ -33,8 +33,10 @@ const MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS = 15_000
 // Upper bound for the @@TRANCOUNT read that guards COMMIT (scan-20261206-0004 #9): a probe
 // SELECT on a server that has gone silent would otherwise pin a bare execTxDynamic (no
 // deadline, no abort) forever BEFORE the COMMIT watchdog could bound the commit itself. A
-// timed-out read is treated as "no evidence of nesting" and the call falls through to the
-// bounded COMMIT.
+// timed-out read means the probe SELECT is still active on the connection, so the caller
+// tears the session down and fails BEFORE entering the COMMIT phase — a subsequent COMMIT
+// would be refused by the driver for the active request and misreported as "COMMIT sent"
+// (scan-20261206-0005 #4).
 const MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS = 15_000
 
 // Marker for the COMMIT fallback watchdog (no deadline, no answer). It must be
@@ -42,6 +44,16 @@ const MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS = 15_000
 // (ambiguous) instead of COMMIT_ABORTED, and from a server error number.
 class MssqlCommitFallback extends Error {
 	constructor() { super('mssql: COMMIT did not finish within the fallback watchdog') }
+}
+
+// Marker for the @@TRANCOUNT probe's own timeout (the timer that bounds a hung probe SELECT
+// before COMMIT). Unlike a plain failed read — which is "no evidence of nesting" and falls
+// through to the bounded COMMIT — a timed-out read means the probe SELECT is STILL ACTIVE on
+// the transaction's connection: a subsequent COMMIT would be refused by the driver for that
+// active request and misreported as if COMMIT had been sent. The caller must tear the session
+// down and fail BEFORE entering the COMMIT phase (scan-20261206-0005 #4).
+class MssqlTranCountProbeTimeout extends Error {
+	constructor() { super('mssql: @@TRANCOUNT read did not finish in time') }
 }
 
 // Server error numbers that unambiguously mean SQL Server refused the COMMIT: it evaluated
@@ -972,7 +984,10 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// (scan-20261206-0004 #9). A failed read (no live connection in a unit test, or
 				// a transient driver error) is NOT evidence of nesting: fall through to 1 and let
 				// COMMIT itself be authoritative — a genuinely broken connection makes COMMIT
-				// fail and tear the session down through the existing COMMIT error handling.
+				// fail and tear the session down through the existing COMMIT error handling. A
+				// TIMED-OUT read is different: the probe SELECT is still active on the connection
+				// and COMMIT would be refused for it, so readTranCount re-throws a marker that
+				// tears the session down BEFORE the COMMIT phase (scan-20261206-0005 #4).
 				const readTranCount = async (): Promise<number> => {
 					let timer: ReturnType<typeof setTimeout> | undefined
 					try {
@@ -980,7 +995,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						const res = await awaitWithSignal(Promise.race([
 							req.query('SELECT @@TRANCOUNT AS __vv_trancount'),
 							new Promise<never>((_, reject) => {
-								timer = setTimeout(() => reject(new Error('mssql: @@TRANCOUNT read did not finish in time')), MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS)
+								timer = setTimeout(() => reject(new MssqlTranCountProbeTimeout()), MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS)
 								timer.unref?.()
 							}),
 						]), signal)
@@ -989,11 +1004,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						if (typeof value === 'number') return value
 						const parsed = typeof value === 'string' ? Number(value) : NaN
 						return Number.isNaN(parsed) ? 1 : parsed
-					} catch {
-						// A failed, aborted or timed-out read is not evidence of callback-created
-						// nesting: fall through to COMMIT, which is authoritative and carries its own
-						// error handling (a genuinely broken connection makes COMMIT fail and tear
-						// the session down).
+					} catch (err) {
+						// A timed-out probe SELECT is still active on the connection (the timer only
+						// released this wait, not the driver's request), so it is NOT "no evidence of
+						// nesting": re-throw the marker and let the caller tear the session down BEFORE
+						// COMMIT (scan-20261206-0005 #4). An abort also surfaces here as a rejection,
+						// but the abort handler already owns the teardown, so fall through and let the
+						// caller's signal.aborted re-check win. Any other failure (a driver error, no
+						// live connection in a unit test) is not evidence of nesting: fall through to 1
+						// and let COMMIT be authoritative.
+						if (err instanceof MssqlTranCountProbeTimeout && !signal.aborted) throw err
 						return 1
 					} finally {
 						if (timer !== undefined) clearTimeout(timer)
@@ -1286,7 +1306,23 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// roll it back while the adapter reports success. Read @@TRANCOUNT on the
 					// same connection right before COMMIT and refuse success on any level the
 					// adapter's own begin() did not produce (scan-20261206-0004 #9).
-					const tranCount = await readTranCount()
+					let tranCount: number
+					try {
+						tranCount = await readTranCount()
+					} catch (err) {
+						// A timed-out @@TRANCOUNT probe still has its SELECT active on the connection,
+						// so COMMIT would be refused by the driver for that active request and
+						// misreported as "COMMIT sent". Tear the session down and fail BEFORE the
+						// COMMIT phase — do not arm the commit deadline and do not send COMMIT
+						// (scan-20261206-0005 #4).
+						if (err instanceof MssqlTranCountProbeTimeout) {
+							tornDown = toDbError(err, 'tx')
+							disposeTeardown()
+							teardown()
+							return { ok: false, error: tornDown }
+						}
+						throw err
+					}
 					// The read can outlive the deadline (the probe SELECT raced against the
 					// signal): re-check so an abort landing mid-read still wins.
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
