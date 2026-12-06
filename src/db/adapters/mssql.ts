@@ -66,6 +66,54 @@ function buildMssqlQuery(query: string, params: TDbParam[]): string {
 	return restore(rewritten)
 }
 
+// Sticky copy of SQL_ATOM_MSSQL so countMssqlStatements can test "does an atom start at
+// this exact offset" without a global regex scanning ahead (which would be O(n^2) over a
+// long batch). The `y` flag anchors the match at lastIndex.
+const SQL_ATOM_MSSQL_STICKY = new RegExp(SQL_ATOM_MSSQL.source, 'y')
+
+// Counts top-level statements in a T-SQL batch, so the query() (sp_executesql) path can
+// tell a single statement - where the LAST numeric doneInProc before doneProc is the
+// statement's own count (scan-0013 #12) - from a multi-statement batch, where that last
+// count is only the final statement's partial total and must NOT be published as the batch
+// total (a wrong total is worse than none, see onTopLevelDone). A statement boundary is a
+// top-level `;`: one outside a string literal, a quoted identifier, a bracket-quoted
+// identifier, a `--` line comment and a (nested) block comment. T-SQL also accepts adjacent
+// statements with no `;` at all (the server finds the boundary by grammar); that form is
+// not detected here and counts as a single statement - an accepted edge, since only a
+// `;`-separated batch is reliably countable without a full SQL parser.
+function countMssqlStatements(sql: string): number {
+	// maskBlockComments replaces every (nested) block comment with a token (so a `;` inside
+	// one cannot split a statement) and copies strings / quoted / bracket identifiers and
+	// `--` line comments through verbatim; `skip` recognises only this run's tokens, so a
+	// comment-only run between two `;` is empty, not a statement.
+	const { masked, skip } = maskBlockComments(sql, { brackets: true })
+	let statements = 0
+	let hasCode = false
+	const closeStatement = (): void => {
+		if (hasCode) { statements += 1; hasCode = false }
+	}
+	let i = 0
+	while (i < masked.length) {
+		const tokenEnd = skip(masked, i)
+		if (tokenEnd !== -1) { i = tokenEnd; continue }
+		const c = masked[i]
+		if (c === ';') { closeStatement(); i += 1; continue }
+		if (c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+		SQL_ATOM_MSSQL_STICKY.lastIndex = i
+		const atom = SQL_ATOM_MSSQL_STICKY.exec(masked)
+		if (atom !== null) {
+			// A string / quoted / bracket atom is code; a `--` (or a stray `/*`) is not.
+			if (!atom[0].startsWith('--') && !atom[0].startsWith('/*')) hasCode = true
+			i += atom[0].length
+			continue
+		}
+		hasCode = true
+		i += 1
+	}
+	closeStatement()
+	return statements
+}
+
 // A forced parameter type (TDbParam.type) maps a driver-native type name ('DateTime2',
 // 'NVarChar', ...) to the mssql type factory. Without it the driver infers the type from
 // the JS value - a Date becomes DateTime (losing sub-second precision) and a long string
@@ -206,7 +254,11 @@ export function buildPoolConfig(p: TConnMssql): sql.config {
 // the next DML's count arrives while the recordset is still open - comparing it against
 // the emitted row count recovers the DML. A SELECT's count always equals its row count,
 // so the only ambiguous case is a NOCOUNT-suppressed SELECT followed by a DML affecting
-// exactly as many rows: that resolves to the SELECT (accepted edge).
+// exactly as many rows: that resolves to the SELECT (accepted edge). Under SET NOCOUNT ON
+// tedious still emits a top-level `done` for the SELECT, just with `count === undefined`, so
+// the tracker must close the recordset on that too - otherwise the next DML's count arrives
+// while the recordset is still open and, if it numerically equals the SELECT's row count,
+// is swallowed as the SELECT's own.
 class MssqlStatementTracker {
 	private inSelect = false
 	private selectRows = 0
@@ -221,14 +273,15 @@ class MssqlStatementTracker {
 	}
 
 	// Returns the DML count, or null when the event is the just-emitted SELECT's own row
-	// count (dropped). Closing the pending recordset is the tracker's job either way.
-	rowsAffected(count: number): number | null {
+	// count (dropped), or when there is no count at all (a NOCOUNT statement). Closing the
+	// pending recordset is the tracker's job either way, with or without a count.
+	rowsAffected(count: number | undefined): number | null {
 		if (this.inSelect) {
 			this.inSelect = false
-			if (count === this.selectRows) return null
+			if (count === undefined || count === this.selectRows) return null
 			return count
 		}
-		return count
+		return count ?? null
 	}
 }
 
@@ -253,13 +306,19 @@ class MssqlStatementTracker {
 // apart. SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's
 // own, so for a SINGLE statement the LAST numeric `doneInProc` count before `doneProc` is
 // the statement's own count. The adapter therefore remembers the last `doneInProc` and
-// flushes it on `doneProc` only when no top-level `done` was seen: the trigger's counts
-// are dropped (not summed) and the single statement's own count survives. A multi-statement
-// sp_executesql batch cannot be decomposed reliably (its `doneInProc` stream is
-// indistinguishable from trigger+statement), so it is deliberately NOT reported as a batch
-// total — an undercounted or wrong total is worse than reporting nothing. A NOCOUNT
-// statement carries no COUNT flag, so tedious reports `undefined` for it and it is ignored
-// here exactly as mssql's `rowsaffected` ignores it.
+// flushes it on `doneProc` only when no top-level `done` was seen AND the query is a single
+// statement (`singleStatement`): the trigger's counts are dropped (not summed) and the
+// single statement's own count survives. A multi-statement sp_executesql batch cannot be
+// decomposed reliably (its `doneInProc` stream is indistinguishable from
+// trigger+statement), so it is deliberately NOT reported as a batch total — an undercounted
+// or wrong total is worse than reporting nothing; the last doneInProc would be only the
+// final statement's partial count. `singleStatement` is decided by counting top-level `;` in
+// the query text (countMssqlStatements), the one reliable-enough marker short of a full SQL
+// parser. A `done` with `count === undefined` (a NOCOUNT statement) is forwarded to the
+// tracker exactly like a numbered one: tedious still emits the completion, and the tracker
+// must close the current recordset on it, or a NOCOUNT-suppressed SELECT leaves its
+// recordset open and the following DML's count is swallowed as the SELECT's own when the
+// counts collide.
 //
 // The tedious request is stored on the mssql Request under `_currentRequest` only once
 // it is assigned after acquire — i.e. after the adapter has already handed query()/batch()
@@ -268,7 +327,7 @@ class MssqlStatementTracker {
 // is missing (a test double, or a driver that changed shape) no count can be produced and
 // `cb` is never called: the caller then reports no rowsAffected rather than a sum that
 // may include nested statements.
-function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void): void {
+function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void, singleStatement: boolean): void {
 	const r = request as unknown as { _setCurrentRequest?: (req: unknown) => void }
 	const orig = r._setCurrentRequest
 	if (typeof orig !== 'function') return
@@ -288,9 +347,12 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 		let lastInProc: number | undefined
 		const onDone = (count: number | undefined): void => {
 			// A tedious `done` is the authoritative top-level count (batch mode): forward
-			// it and keep the `doneInProc` fallback silent.
+			// it — even when `count` is undefined, the NOCOUNT case — and keep the
+			// `doneInProc` fallback silent. Forwarding the undefined completion lets the
+			// tracker close the current recordset, so a NOCOUNT-suppressed SELECT does not
+			// swallow the following DML's count.
 			topLevelDone = true
-			if (typeof count === 'number') cb(count)
+			cb(count)
 		}
 		const onDoneInProc = (count: number | undefined): void => {
 			// query() path: only the last DONEINPROC is the top-level statement's own
@@ -298,7 +360,7 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 			if (typeof count === 'number') lastInProc = count
 		}
 		const onDoneProc = (): void => {
-			if (!topLevelDone && typeof lastInProc === 'number') cb(lastInProc)
+			if (!topLevelDone && singleStatement && typeof lastInProc === 'number') cb(lastInProc)
 		}
 		const removeListeners = (): void => {
 			const rem = tr as { removeListener?: (event: string, fn: (count: number | undefined) => void) => unknown }
@@ -549,14 +611,15 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			})
 			onTopLevelDone(request, (count) => {
 				if (done) return
-				if (typeof count === 'number' && tracker.rowsAffected(count) !== null) {
+				const dml = tracker.rowsAffected(count)
+				if (dml !== null) {
 					callback({ kind: 'schema', schema: [] })
 					// The consumer may abort from the empty-schema handler; the count must
 					// not follow a finish that was already published synchronously.
 					if (done) return
-					callback({ kind: 'rowsAffected', count })
+					callback({ kind: 'rowsAffected', count: dml })
 				}
-			})
+			}, countMssqlStatements(q) <= 1)
 			request.on('error', (err: Error) => {
 				// conn.close() inside hardStop() synchronously re-emits 'error'; the guard
 				// must sit above settle() (which now also stops the request) so the
@@ -951,9 +1014,9 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					})
 					onTopLevelDone(req, (count) => {
 						if (settled) return
-						const dml = typeof count === 'number' ? tracker.rowsAffected(count) : null
+						const dml = tracker.rowsAffected(count)
 						if (dml !== null) { hasDml = true; dmlTotal += dml }
-					})
+					}, countMssqlStatements(q) <= 1)
 					// stream: true routes success to the 'done' event and failures to the
 					// 'error' event (the query() promise alone does not carry a stream
 					// error). But the 'error' event fires while the connection is still

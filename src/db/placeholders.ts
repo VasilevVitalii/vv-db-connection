@@ -292,7 +292,35 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			if (isIdentCont(code)) {
 				let end = k
 				while (end < between.length && isIdentCont(between.charCodeAt(end))) end++
-				operandExpected = OPERAND_KEYWORDS.has(between.slice(k, end).toUpperCase())
+				const word = between.slice(k, end).toUpperCase()
+				if (word === 'SIMILAR') {
+					// SIMILAR TO is one multi-word operator: the pattern after it is an operand,
+					// so a :name there binds. Peek past whitespace (and a masked block-comment
+					// token, which pg reads as whitespace) for the following word - only a literal
+					// TO completes the operator, and the pair is consumed as one token. TO must NOT
+					// join OPERAND_KEYWORDS on its own: it is never a bare operand keyword, so a
+					// context-blind single keyword would misfire wherever the word TO appears.
+					let j = end
+					let sawTo = false
+					for (;;) {
+						if (skip) {
+							const tokenEnd = skip(between, j)
+							if (tokenEnd !== -1) { j = tokenEnd; continue }
+						}
+						const c = between.charAt(j)
+						if (c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { j++; continue }
+						if (c !== '' && isIdentCont(between.charCodeAt(j))) {
+							let wEnd = j
+							while (wEnd < between.length && isIdentCont(between.charCodeAt(wEnd))) wEnd++
+							sawTo = between.slice(j, wEnd).toUpperCase() === 'TO'
+							if (sawTo) k = wEnd
+						}
+						break
+					}
+					operandExpected = sawTo
+					continue
+				}
+				operandExpected = OPERAND_KEYWORDS.has(word)
 				k = end
 				continue
 			}

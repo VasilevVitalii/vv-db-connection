@@ -522,6 +522,11 @@ export const fbCatalog: CatalogAdapter = {
 			const fieldScale = N(r, 'scale')
 			const isChar = elemType === 'char' || elemType === 'varchar'
 			const nullFlag = N(r, 'null_flag')
+			// Firebird не хранит признак NOT NULL у колонок представления: RDB$NULL_FLAG у
+			// строки view всегда NULL, и COALESCE с доменом протащил бы NOT NULL исходной
+			// колонки на колонку представления — а внешний JOIN (LEFT/RIGHT/FULL) может
+			// вернуть NULL для строки без совпадения. Выходные метаданные запроса к
+			// представлению тоже сообщают nullable, поэтому колонки view всегда nullable.
 			columns.push({
 				position: (N(r, 'field_position') ?? 0) + 1,
 				name,
@@ -530,7 +535,7 @@ export const fbCatalog: CatalogAdapter = {
 				length: isChar ? N(r, 'char_len') : null,
 				precision: cat === 'decimal' ? N(r, 'field_precision') : null,
 				scale: cat === 'decimal' && fieldScale != null ? -fieldScale : null,
-				nullable: nullFlag === null || nullFlag === 0,
+				nullable: objectType === 'view' ? true : nullFlag === null || nullFlag === 0,
 				defaultValue: DS(r, 'default_source'),
 				isPrimaryKey: pkNames.includes(name),
 				comment: FBComment(r, 'comment'),

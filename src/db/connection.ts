@@ -68,10 +68,10 @@ export type TConnFb = {
 	// value not exactly representable as a Number — integers beyond 2^53 and
 	// fractional values such as 0.1; 'safe' returns a number when exact and a
 	// string otherwise; 'string'
-	// always returns an exact scaled string. JS bigint inputs are encoded by
-	// node-firebird as INT128, a type that exists only since Firebird 4.0; on
-	// Firebird 3.x there is no INT128 to bind to, so bigint inputs are not
-	// portable to that version.
+	// always returns an exact scaled string; this mode governs results only, never
+	// inputs. Passing a JS bigint as an input parameter is not supported: node-firebird
+	// binds it as INT128, a type that exists only since Firebird 4.0, and this package
+	// targets Firebird 3.x, so there is no INT128 to bind to and the call fails.
 	numericMode?: 'lossy' | 'safe' | 'string'
 	// ms; rips the socket of a TCP connect / handshake / attach that is still stuck.
 	// node-firebird has no attach timeout of its own, so a firewalled host (SYN dropped

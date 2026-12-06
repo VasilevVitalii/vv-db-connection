@@ -858,6 +858,81 @@ test('mssql: a parameterised UPDATE with a trigger reports only the statement co
 	)
 })
 
+// scan-20261206-0002 #8 (regression): a PARAMETERISED multi-statement batch still runs
+// through query() (sp_executesql), where both UPDATEs arrive as doneInProc and the driver
+// cannot tell the two statements apart. Publishing the LAST numeric doneInProc as the batch
+// total would report 3 where the two UPDATEs actually affected 2 + 3 = 5 rows — a wrong
+// total is worse than none. The adapter therefore omits the count for a multi-statement
+// sp_executesql batch: no rowsAffected result, only the finish.
+test('mssql: a parameterised multi-statement batch omits the partial count', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		_setCurrentRequest(_req: unknown): void {}
+		query(): void {
+			const tedious = new EventEmitter()
+			this._setCurrentRequest(tedious)
+			setImmediate(() => {
+				tedious.emit('doneInProc', 2) // first UPDATE: affected 2
+				tedious.emit('doneInProc', 3) // second UPDATE: affected 3
+				tedious.emit('doneProc')      // end of sp_executesql — must NOT flush the last count
+				this.emit('done', { rowsAffected: [3] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
+	await within(adapter.execStream('UPDATE a SET x = :v; UPDATE b SET y = :w', [{ name: 'v', value: 1 }, { name: 'w', value: 2 }], (e) => events.push(e)), 5_000, 'execStream to settle after the parameterised two-UPDATE batch')
+	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
+	assert.deepEqual(affected, [], 'the partial doneInProc count must not be published as the batch total')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must end the batch')
+	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
+	assert.equal(events[events.length - 1]!.kind, 'finish', 'the finish must be the final event in the journal')
+})
+
+// scan-20261206-0002 #9 (regression): under batch() tedious emits a top-level `done` for
+// EVERY statement, including NOCOUNT statements with `count === undefined`. The old adapter
+// dropped `done` events with no count, so the SELECT's completion never closed its recordset
+// and the following UPDATE's count (1, colliding with the SELECT's one returned row) was
+// swallowed as the SELECT's own. Forwarding the undefined `done` closes the recordset, so
+// the UPDATE's count survives.
+test('mssql: a NOCOUNT SELECT closed by its own undefined done lets the colliding UPDATE count through', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		_setCurrentRequest(_req: unknown): void {}
+		batch(): void {
+			const tedious = new EventEmitter()
+			this._setCurrentRequest(tedious)
+			setImmediate(() => {
+				tedious.emit('done', undefined) // SET NOCOUNT ON: no count
+				this.emit('recordset', [{ name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
+				tedious.emit('done', undefined) // SELECT: count suppressed by NOCOUNT ON
+				tedious.emit('done', undefined) // SET NOCOUNT OFF: no count
+				tedious.emit('done', 1)         // UPDATE: affected 1
+				this.emit('done', { rowsAffected: [1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
+	await within(adapter.execStream('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the full NOCOUNT stream done')
+	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
+	assert.deepEqual(affected, [1], 'the UPDATE count survives the NOCOUNT-suppressed SELECT')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must end the batch')
+	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
+	assert.equal(events[events.length - 1]!.kind, 'finish', 'the finish must be the final event in the journal')
+})
+
 // review3 §2.12: a bad param (missing, out, unknown type) must fail before connecting, so
 // it never holds a pool slot nor leaves an abort listener dangling on an unsent request.
 test('mssql: param not found fails before connecting', async () => {

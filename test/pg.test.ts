@@ -1664,3 +1664,107 @@ test('pg: SET/RESET of the pinned parameter with no space before the quoted name
 	}
 	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
 })
+
+// scan-20261206-0002 #12: PostgreSQL lets a reserved keyword be an output column alias after
+// AS, so inside a BEGIN ATOMIC body `SELECT 1 AS end` is a column alias, not the body's
+// closing END. The scanner used to close the body on the alias, then reject the real closing
+// END as a transaction-control statement. END must be recognized by syntactic role: a
+// whole-token AS immediately before it marks it as an alias. The whole DDL must parse as ONE
+// statement and reach the driver.
+test('pg: an END alias inside a BEGIN ATOMIC body is not its closing END (#12)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS end; END',
+		// the CASE's own END and the AS-alias END coexist: only the body's final END closes it
+		'CREATE FUNCTION g(x int) RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END AS end; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
+// scan-20261206-0002 #14: the SELECT command tag does not guarantee a result set - CREATE
+// TABLE ... AS SELECT also reports tag SELECT but sends no RowDescription. A CTAS followed by
+// a real SELECT used to be picked as the first recordset, returning empty rows and losing the
+// first real set. RowDescription receipt is tracked per result, so the CTAS is skipped and the
+// real SELECT comes back.
+test('pg: a CREATE TABLE AS SELECT tag does not shadow the first real recordset (#14)', async (t) => {
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN' || text === 'COMMIT') {
+				return { rows: [], rowCount: null, command: text }
+			}
+			// Mirror the real driver: the CTAS result reports tag SELECT but received no
+			// RowDescription (marker false); the following SELECT received one (marker true).
+			return [
+				{ rows: [], rowCount: 2, command: 'SELECT', _vvRowDescription: false },
+				{ rows: [{ n: 1 }], fields: [{ name: 'n', dataTypeID: 23, dataTypeModifier: -1 }], command: 'SELECT', rowCount: 1, _vvRowDescription: true },
+			]
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		const res = await exec('CREATE TEMP TABLE t AS SELECT 1 UNION ALL SELECT 1; SELECT 1 AS n', [])
+		assert.equal(res.rows.length, 1, 'the CTAS is not the first recordset')
+		assert.equal((res.rows[0] as { n: number }).n, 1, 'the real SELECT rows are returned')
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+})
+
+// scan-20261206-0002 #14 (zero columns): a result set with zero columns still sent a
+// RowDescription, so it must be recognized as a recordset even though `fields` is [] - exactly
+// the shape a CTAS (no RowDescription) also has. The marker, not the column count, decides.
+test('pg: a zero-column result that received a RowDescription is still the first recordset (#14)', async (t) => {
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN' || text === 'COMMIT') {
+				return { rows: [], rowCount: null, command: text }
+			}
+			// CTAS (marker false, no RowDescription) followed by a zero-column SELECT (marker
+			// true, fields [] but rows present): the marker must pick the SELECT.
+			return [
+				{ rows: [], rowCount: 3, command: 'SELECT', _vvRowDescription: false },
+				{ rows: [{}, {}], fields: [], command: 'SELECT', rowCount: 2, _vvRowDescription: true },
+			]
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		const res = await exec('CREATE TEMP TABLE t AS SELECT 1; SELECT FROM generate_series(1, 2)', [])
+		assert.equal(res.rows.length, 2, 'the zero-column SELECT rows are kept')
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+})

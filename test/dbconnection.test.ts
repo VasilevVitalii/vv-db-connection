@@ -2081,6 +2081,25 @@ test('an explicit ping runs its own query when the shared auto-probe finishes in
 	assert.equal(pingQueries, 2, 'the ping runs its own query after the shared probe, no second auto-probe')
 })
 
+// scan-20261206-0002 #3 (regression of scan-0015 #2): an explicit ping() with NO shared probe
+// in flight used to debit its first-data budget by the rounded-up elapsed time of the
+// _ensureLiveness() call even though nothing was awaited. Any positive measurement rounds up
+// to >= 1ms, so a 1ms ping() returned TIMEOUT without ever sending its query. The budget must
+// be debited only when the ping actually joined a foreign probe.
+test('an explicit ping with a 1ms budget is not eaten by a phantom probe wait', async (t) => {
+	const calls: string[] = []
+	const db = new DbConnection(pgConn())
+	;(db as unknown as { _adapter: () => Promise<IDbAdapter> })._adapter = async () => makeFakeAdapter(calls)
+	// Advance performance.now by a sub-millisecond amount per call: the no-join path's elapsed
+	// time is positive but below 1ms, which the old Math.ceil rounded up to exactly 1ms - the
+	// whole budget. With no shared probe in flight the ping must simply run its own query.
+	let perfCalls = 0
+	t.mock.method(performance, 'now', () => perfCalls++ * 0.5)
+	const r = await settleWithin(db.ping({ firstDataTimeoutMs: 1 }), 'the ping to run its own query')
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	assert.deepEqual(calls, ['SELECT 1 AS p'], 'the ping query must be sent, not skipped')
+})
+
 // scan-20261205-0011 #1: the liveness auto-probe toggle (startProbe) must not be a public
 // parameter of execStream - a caller could otherwise disable the ping for an arbitrary
 // statement. The public method keeps exactly (query, params, callback, options?); the probe

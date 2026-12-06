@@ -660,6 +660,85 @@ test('execTxDynamic tx rowsAffected sums every DML statement, not just the last'
 	if (r.ok) assert.equal(r.result, 5, 'both UPDATE counts are summed')
 })
 
+// scan-20261206-0002 #8 (regression, parameterised): a parameterised multi-statement batch
+// still runs through query() (sp_executesql), where both UPDATEs arrive as doneInProc and
+// the driver cannot tell the two statements apart. Publishing the LAST numeric doneInProc as
+// the total would report 3 where the two UPDATEs actually affected 2 + 3 = 5 rows — a wrong
+// total is worse than none. The adapter omits the count for a multi-statement sp_executesql
+// batch, so exec() reports no rowsAffected rather than a wrong one.
+test('execTxDynamic tx rowsAffected omits the partial count of a parameterised multi-statement batch', async (t) => {
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() {} } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+		// The sp_executesql stream: both statements conflated into doneInProc.
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('doneInProc', 2)
+				tedious.emit('doneInProc', 3)
+				tedious.emit('doneProc')
+				this.emit('done', { rowsAffected: [3] })
+				resolve({ recordset: undefined, rowsAffected: [3] })
+			})
+		})
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		return (await exec('UPDATE a SET x = :v; UPDATE b SET y = :w', [{ name: 'v', value: 1 }, { name: 'w', value: 2 }])).rowsAffected
+	}), 'the parameterised two-UPDATE transaction to settle')
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, undefined, 'the partial doneInProc count must not be published as the batch total')
+})
+
+// scan-20261206-0002 #9 (regression): under batch() tedious emits a top-level `done` for
+// EVERY statement, including NOCOUNT statements with `count === undefined`. The old adapter
+// dropped the undefined `done`, so the SELECT's completion never closed its recordset and
+// the following UPDATE's count (1, colliding with the SELECT's one returned row) was
+// swallowed as the SELECT's own. Forwarding the undefined `done` closes the recordset, so
+// the UPDATE's count survives.
+test('execTxDynamic tx rowsAffected survives a NOCOUNT SELECT whose own done closes the recordset', async (t) => {
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() {} } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
+		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('done', undefined) // SET NOCOUNT ON: no count
+				this.emit('recordset', col)
+				this.emit('row', { v: 1 })
+				tedious.emit('done', undefined) // SELECT: count suppressed by NOCOUNT ON
+				tedious.emit('done', undefined) // SET NOCOUNT OFF: no count
+				tedious.emit('done', 1)         // UPDATE: affected 1
+				this.emit('done', { rowsAffected: [1] })
+				resolve({ recordset: [{ v: 1 }], recordsets: [[{ v: 1 }]], rowsAffected: [1] })
+			})
+		})
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
+	}), 'the full NOCOUNT stream transaction to settle')
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, 1, 'the UPDATE count survives the NOCOUNT-suppressed SELECT')
+})
+
 // review4 §3.2: execTxDynamic<T> returns the callback's resolved value as the result, so
 // a value computed inside the transaction no longer needs a closure to escape.
 test('execTxDynamic returns the callback value as result', async (t) => {

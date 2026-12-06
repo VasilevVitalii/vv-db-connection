@@ -108,12 +108,24 @@ const bySchemaName = <T extends { schema: string | null; name: string }>(a: T, b
 	if (sa !== sb) return sa < sb ? -1 : 1
 	return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
 }
-// Одноимённые внешние ключи и триггеры на разных таблицах (и одноимённые процедуры и
-// функции) до сортировки стояли бы в произвольном порядке драйвера — tie-break по
-// таблице / по kind делает вывод детерминированным.
+// Одноимённые внешние ключи на разных таблицах до сортировки стояли бы в произвольном
+// порядке драйвера — tie-break по таблице делает вывод детерминированным.
 const bySchemaNameTable = <T extends { schema: string | null; name: string; table: string }>(a: T, b: T): number => {
 	const base = bySchemaName(a, b)
 	return base !== 0 ? base : a.table < b.table ? -1 : a.table > b.table ? 1 : 0
+}
+// Триггеры различаются ещё и схемой таблицы: у Oracle владелец триггера (schema) может
+// отличаться от владельца таблицы (tableSchema). Без tie-break по tableSchema пары с
+// одинаковыми schema/name/table, но разными tableSchema сравнивались бы как равные, и их
+// взаимный порядок зависел бы от драйвера.
+const bySchemaNameTableSchema = <
+	T extends { schema: string | null; name: string; table: string; tableSchema: string | null },
+>(a: T, b: T): number => {
+	const base = bySchemaNameTable(a, b)
+	if (base !== 0) return base
+	const ta = a.tableSchema ?? ''
+	const tb = b.tableSchema ?? ''
+	return ta === tb ? 0 : ta < tb ? -1 : 1
 }
 const bySchemaNameKind = <T extends { schema: string | null; name: string; kind: string; argTypes?: string[] | null }>(a: T, b: T): number => {
 	const base = bySchemaName(a, b)
@@ -222,7 +234,7 @@ export class DbMeta {
 
 	async listTriggers(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<TriggerInfo[], TDbError>> {
 		const r = await this.#catalog.listTriggers(this._db, o)
-		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTable) } : r
+		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTableSchema) } : r
 	}
 
 	async listSequences(o: MetaOpts & { schema?: string } = {}): Promise<TResult<SequenceRef[], TDbError>> {

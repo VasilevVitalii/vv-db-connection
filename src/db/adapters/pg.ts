@@ -179,6 +179,12 @@ function splitStatements(boundary: string): string[] {
 	// same ident class as the scanner below: CREATE/FUNCTION/PROCEDURE must be whole tokens,
 	// never the prefix/suffix of a longer identifier.
 	const CREATE_ROUTINE = new RegExp(`^${ws}*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
+	// END is a body/CASE terminator only by syntactic role, never by the bare token:
+	// PostgreSQL lets a reserved keyword be an output/table alias after AS, so inside a
+	// BEGIN ATOMIC body `SELECT 1 AS end` is a column alias, not the body's closing END.
+	// A whole-token AS immediately before (whitespace only) marks the END as an alias; a
+	// closing END is never preceded by AS. (#12)
+	const AS_ALIAS_END = new RegExp(`(?<!${ident})AS${ws}+$`, 'iu')
 	const re = new RegExp(
 		`(?<!${ident})BEGIN${ws}+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
@@ -206,7 +212,9 @@ function splitStatements(boundary: string): string[] {
 		} else if (tok === 'CASE') {
 			stack.push('case')
 		} else if (tok === 'END') {
-			stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
+			// Skip an END that is an alias (`AS end`): it must not close the atomic body or
+			// pop a CASE. A closing END is never preceded by AS. (#12)
+			if (!AS_ALIAS_END.test(boundary.slice(0, m.index))) stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
 		}
 	}
 	parts.push(boundary.slice(start))
@@ -332,13 +340,60 @@ function isDmlCommand(command: string): boolean {
 	return DML_COMMANDS.has(command)
 }
 
-// Commands pg reports for statements that return a result set. Used to find the first
-// recordset of a multi-statement batch: a recordset is a result the server sent a
-// RowDescription for, which pg exposes only as `fields` - [] for both a zero-column
-// RowDescription (`SELECT FROM generate_series(1, 2)`, or FETCH over a zero-column cursor) and
-// a DML without RETURNING. The zero-column case therefore keys off the command tag: SELECT and
-// FETCH are row-returning even with zero columns; a DML without RETURNING never is. (A DML
-// with RETURNING carries columns, so `fields` already catches it, as do COPY TO / SHOW / CTAS.)
+// pg's Result cannot distinguish "no RowDescription" from "a RowDescription with zero
+// columns": both leave `fields` [] and neither populates the internal parsers, so a result
+// set with zero columns (`SELECT FROM generate_series(1, 2)`, or FETCH over a zero-column
+// cursor) and a command that sent no RowDescription look identical after the fact. The
+// command tag is NOT a reliable substitute: CREATE TABLE ... AS SELECT reports tag SELECT
+// but sends no RowDescription, so a CTAS would be misread as the first recordset. Track
+// RowDescription receipt per result instead: wrap the two Query hooks so handleRowDescription
+// marks the current result as having received one, and handleCommandComplete defaults a
+// result that completed WITHOUT one to false. The marker is the authoritative recordset
+// signal for real pg results; non-pg mock results (no marker) fall back to the old
+// column/command-tag heuristic below. Additive only - the wrapped hooks call their
+// originals first, so nothing else changes.
+const VV_ROW_DESCRIPTION = '_vvRowDescription'
+;(function trackPgRowDescription(): void {
+	type PgQueryProto = {
+		handleRowDescription?: (msg: unknown) => void
+		handleCommandComplete?: (msg: unknown, connection: unknown) => void
+		__vvRowDescriptionPatch?: boolean
+	}
+	const proto = Query.prototype as unknown as PgQueryProto
+	if (proto.__vvRowDescriptionPatch) return
+	proto.__vvRowDescriptionPatch = true
+	const current = (q: Query): Record<string, unknown> | undefined =>
+		(q as unknown as { _result?: Record<string, unknown> })._result
+	const originalRowDescription = proto.handleRowDescription
+	if (originalRowDescription) {
+		proto.handleRowDescription = function (this: Query, msg: unknown): void {
+			originalRowDescription.call(this, msg)
+			const result = current(this)
+			if (result) result[VV_ROW_DESCRIPTION] = true
+		}
+	}
+	const originalCommandComplete = proto.handleCommandComplete
+	if (originalCommandComplete) {
+		proto.handleCommandComplete = function (this: Query, msg: unknown, connection: unknown): void {
+			originalCommandComplete.call(this, msg, connection)
+			// A result that completed without a preceding RowDescription never had one: stamp
+			// it false so a real CTAS (tag SELECT, no RowDescription) is not read as a
+			// recordset. Only default - a result that did receive one already holds true.
+			const result = current(this)
+			if (result && result[VV_ROW_DESCRIPTION] === undefined) result[VV_ROW_DESCRIPTION] = false
+		}
+	}
+})()
+// true when a RowDescription was received for the result, false when it completed without
+// one, undefined for a non-pg mock result (the caller then falls back to the heuristic).
+function receivedRowDescription(r: QueryResult): boolean | undefined {
+	const v = (r as unknown as { _vvRowDescription?: boolean })._vvRowDescription
+	return v === true || v === false ? v : undefined
+}
+
+// Fallback recordset signal for mock results (which carry no RowDescription marker): SELECT
+// and FETCH are row-returning commands, so a mock that reports tag SELECT/FETCH with zero
+// columns still counts as a recordset. Real pg results never rely on this - the marker wins.
 const ROW_RETURNING_COMMANDS = new Set(['SELECT', 'FETCH'])
 
 // Marks a release wrapper installed by _track, linking it to the release it replaced. pg's
@@ -1065,16 +1120,16 @@ export class PgAdapter implements IDbAdapterInternal {
 								// README contract: a transaction statement returns a single set —
 								// the first recordset, the rest dropped (same as mssql). A DML
 								// statement contributes no recordset, so "first recordset" = the
-								// first set the server sent a RowDescription for. pg exposes that
-								// only as `fields`, and a zero-column RowDescription
-								// (`SELECT FROM generate_series(1, 2)`, or FETCH over a zero-column
-								// cursor) has `fields` [] exactly like a DML command's. Key off
-								// the command tag, not the column count: a row-returning command
-								// (SELECT/FETCH) is a recordset even with zero columns, while a
-								// DML without RETURNING never reports one and stays a
-								// no-recordset command. (A DML with RETURNING carries columns, so
-								// `fields` already catches it.)
-								const first = res.find((r) => (r.fields?.length ?? 0) > 0 || ROW_RETURNING_COMMANDS.has(r.command))
+								// first result the server sent a RowDescription for. RowDescription
+								// receipt is tracked per result (VV_ROW_DESCRIPTION): the command
+								// tag alone is not reliable because CREATE TABLE ... AS SELECT
+								// reports tag SELECT but sends no RowDescription, so a CTAS must
+								// not shadow the first real set. Non-pg mock results carry no
+								// marker and fall back to the column/command-tag heuristic.
+								const first = res.find((r) => {
+									const rd = receivedRowDescription(r)
+									return rd !== undefined ? rd : (r.fields?.length ?? 0) > 0 || ROW_RETURNING_COMMANDS.has(r.command)
+								})
 								const colErr = first ? columnError(first.fields ?? []) : undefined
 								if (colErr !== undefined) throw colErr
 								const dml = res.filter((r) => isDmlCommand(r.command))

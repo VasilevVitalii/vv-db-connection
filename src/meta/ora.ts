@@ -274,6 +274,7 @@ export const oraCatalog: CatalogAdapter = {
 				        c.data_type AS data_type, c.data_type_owner AS data_type_owner, c.data_type_mod AS data_type_mod, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
 				        c.nullable AS nullable, c.data_default AS default_value, c.virtual_column AS virtual_column,
+				        c.identity_column AS identity_column,
 				        cc.comments AS obj_comment
 				 FROM all_tab_cols c
 				 LEFT JOIN all_col_comments cc
@@ -336,12 +337,18 @@ export const oraCatalog: CatalogAdapter = {
 				precision: cat === 'decimal' ? N(r, 'num_precision') : null,
 				scale: cat === 'decimal' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
-				// DATA_DEFAULT хранит и выражение виртуальной колонки — его нельзя выдавать за
-				// DEFAULT; для виртуальных колонок defaultValue = null. Хвост выражения не
+				// DATA_DEFAULT хранит и выражение виртуальной колонки, и вызов NEXTVAL внутренней
+				// последовательности identity-колонки (ISEQ$$_… для GENERATED AS IDENTITY) — ни то,
+				// ни другое нельзя выдавать за DEFAULT. Для виртуальных и identity-колонок
+				// defaultValue = null: перенос NEXTVAL привязал бы новую таблицу к последовательности
+				// исходной, а воспроизвести identity-колонку из него нельзя. Хвост выражения не
 				// обрезаем: если DEFAULT оканчивается однострочным комментарием «-- …»,
 				// завершающий перевод строки обязан сохраниться, иначе следующий токен DDL
 				// попадёт в комментарий.
-				defaultValue: S(r, 'virtual_column')?.toUpperCase() === 'YES' ? null : S(r, 'default_value') ?? null,
+				defaultValue:
+					S(r, 'virtual_column')?.toUpperCase() === 'YES' || S(r, 'identity_column')?.toUpperCase() === 'YES'
+						? null
+						: S(r, 'default_value') ?? null,
 				isPrimaryKey: pkNames.includes(S(r, 'name')!),
 				comment: S(r, 'obj_comment'),
 			}

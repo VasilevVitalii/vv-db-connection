@@ -689,6 +689,59 @@ test('meta pg: quoted-тип «"char"(3)» классифицируется ка
 	assert.equal(typeCategory('pg', 'character(20)'), 'string')
 })
 
+// #15 (scan-20261206-0002): DATA_DEFAULT у GENERATED AS IDENTITY — вызов NEXTVAL внутренней
+// последовательности (ISEQ$$_…), а не обычный DEFAULT. Выдавать его за defaultValue нельзя:
+// перенос привязал бы новую таблицу к последовательности исходной, а identity-колонку из
+// него не воспроизвести.
+test('meta ora: identity-колонка не выдаёт DATA_DEFAULT за defaultValue', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ position: 1, name: 'ID', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: null, num_scale: null, nullable: 'N', default_value: '"ISEQ$$_123456".nextval', virtual_column: 'NO', identity_column: 'YES', obj_comment: null },
+			{ position: 2, name: 'N', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: null, num_scale: null, nullable: 'Y', default_value: '42', virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+		],
+		[{ name: 'ID' }],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, null)
+	assert.equal(r.result.columns[1]!.defaultValue, '42')
+	assert.ok(sqlLog[2]!.includes('identity_column AS identity_column'))
+})
+
+// #16 (scan-20261206-0002): признак NOT NULL домена нельзя переносить на колонку
+// представления — внешний JOIN может вернуть NULL для строки без совпадения. Для view
+// колонки всегда nullable (Firebird не хранит NOT NULL у колонок view).
+test('meta fb: представление не наследует NOT NULL домена (внешний JOIN даёт NULL)', async () => {
+	const db = metaDb('fb', [
+		[{ relation_name: 'V', is_view: 1, comment: null }],
+		[{ field_position: 1, name: 'R', field_type: 8, field_sub_type: 0, char_len: null, field_precision: null, scale: null, dimensions: 0, null_flag: 1, default_source: null, comment: null }],
+		[],
+		[],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'V' })
+	assert.ok(r.ok)
+	assert.equal(r.result.objectType, 'view')
+	assert.equal(r.result.columns[0]!.nullable, true)
+})
+
+// #17 (scan-20261206-0002): сортировка триггеров не учитывает tableSchema — после
+// schema/name/table нужен tie-break по tableSchema, иначе одноимённые триггеры на
+// одноимённых таблицах в разных схемах сравнивались бы как равные и их порядок зависел
+// бы от драйвера.
+test('meta DbMeta: listTriggers сортирует по tableSchema после schema/name/table', async () => {
+	const db = metaDb('ora', [[
+		{ schema_name: 'OWNER', name: 'TRG', table_name: 'T', table_schema: 'APP_B', trigger_type: 'BEFORE STATEMENT', status: 'ENABLED', triggering_event: 'INSERT' },
+		{ schema_name: 'OWNER', name: 'TRG', table_name: 'T', table_schema: 'APP_A', trigger_type: 'BEFORE STATEMENT', status: 'ENABLED', triggering_event: 'INSERT' },
+	]])
+	const m = new DbMeta(db)
+	const r = await m.listTriggers({})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((t) => t.tableSchema), ['APP_A', 'APP_B'])
+})
+
 // ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------

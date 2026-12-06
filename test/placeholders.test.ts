@@ -442,3 +442,18 @@ test('pg: a bind after a whole operator token binds (XOR #, containment <@)', ()
 	assert.equal(mapPlaceholders('SELECT ARRAY[1 <@ :mask]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 <@ @mask]')
 })
 
+// scan-20261206-0002 #6: SIMILAR TO is one multi-word operator, so the pattern after it is
+// in operand position and a :name there binds. Reading SIMILAR and TO as two ordinary words
+// left TO to reset operandExpected and the pattern was misread as a slice upper bound. TO is
+// not a bare operand keyword, so it must be recognised only as the second word of SIMILAR TO.
+test('pg: a bind after the multi-word SIMILAR TO operator binds', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' SIMILAR TO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' SIMILAR TO @pattern]")
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' NOT SIMILAR TO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' NOT SIMILAR TO @pattern]")
+	// Whitespace between the two words of the operator is irrelevant.
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' SIMILAR	TO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' SIMILAR	TO @pattern]")
+	// The real pg adapter path masks block comments first; a comment between SIMILAR and TO
+	// is whitespace there, and the operator still completes.
+	const { masked, restore, skip } = maskPgBlockComments("SELECT ARRAY['abc' SIMILAR /* c */ TO :pattern]")
+	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), "SELECT ARRAY['abc' SIMILAR /* c */ TO @pattern]")
+})
+
