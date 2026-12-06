@@ -62,22 +62,27 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // consumes those parts under the same escape mode (a \' inside a continuation is still an
 // escaped quote, not the end). PG_STRING_GAP is shared with the comment-masking pass below so
 // the two passes agree on what separates a continuation.
-// The terminator is `\r(?!\n)`, not a bare `\r`: a bare `\r` would let each `\r\n` be
-// re-split into `\r` + a separate `\n` and give this gap exponential backtracking (ReDoS)
-// on a run of line comments.
-const PG_GAP_COMMENT = String.raw`--[^\r\n]*(?:\r\n|\n|\r(?!\n))`
-// Whitespace in a pg string-continuation gap: the explicit ASCII set the comment-masking pass
-// below skips, plus a -- line comment, which pg treats as a single whitespace character there
-// (its terminating newline satisfies the concatenation rule). The set is written out - NOT JS
-// `\s`, which also matches a non-breaking space and other Unicode whitespace pg does not treat
-// as whitespace - so the substitution atom and the comment-masking pass agree on what
-// separates a continuation; otherwise the E-string would glue to the next literal across a
-// char the masker reads as code and swallow a :name after it.
-const PG_GAP_WS = String.raw`[ \t\n\r\f\v]`
-// The gap between two concatenated string constants: whitespace and/or -- line comments, with
-// at least one newline (a comment's terminator counts). The leading run is lazy so it does not
-// eat the newline that the middle alternative must find.
-const PG_STRING_GAP = String.raw`(?:${PG_GAP_WS}|${PG_GAP_COMMENT})*?(?:\r|\n|${PG_GAP_COMMENT})(?:${PG_GAP_WS}|${PG_GAP_COMMENT})*`
+// A pg line comment ends at the first LF or CR (lineCommentEnd returns that index); the
+// single terminator char is consumed here and a trailing CRLF's second char is matched as a
+// bare newline - exactly as the comment-masking pass scans it. No `(?:\r\n|\n|\r)`
+// alternation: a bare `\r` alternative would let every `\r\n` be re-split and give the gap
+// exponential backtracking (ReDoS) on a run of comments.
+const PG_GAP_COMMENT = String.raw`--[^\r\n]*[\r\n]`
+// Horizontal whitespace only: CR and LF are line breaks, not whitespace, so no character in
+// this class can be re-split from a comment's terminator. Written out - NOT JS `\s`, which
+// also matches a non-breaking space and other Unicode whitespace pg does not treat as
+// whitespace - so the substitution atom and the comment-masking pass agree on what separates
+// a continuation.
+const PG_GAP_WS = String.raw`[ \t\f\v]`
+// A bare line break (one character). COMMENT, WS and NL start with disjoint characters (`-`,
+// a horizontal blank, CR/LF), so the gap below scans deterministically: no overlapping
+// alternatives, no backtracking blowup.
+const PG_GAP_NL = String.raw`[\r\n]`
+// The gap between two concatenated string constants: whitespace, bare newlines and/or --
+// line comments, with at least one newline (a comment's terminator counts). Only horizontal
+// whitespace may precede the newline provider, so the FIRST newline or comment is
+// deterministically the mandatory one and the gap scans in one forward pass (linear).
+const PG_STRING_GAP = String.raw`${PG_GAP_WS}*(?:${PG_GAP_COMMENT}|${PG_GAP_NL})(?:${PG_GAP_WS}|${PG_GAP_COMMENT}|${PG_GAP_NL})*`
 const PG_ESCAPE_STRING = new RegExp(String.raw`(?<!${PG_IDENT_CONT})[Ee]'(?:[^'\\]|\\[\s\S]|'')*'(?:${PG_STRING_GAP}'(?:[^'\\]|\\[\s\S]|'')*')*`, 'u')
 // pg's dollar-quoted strings ($tag$...$tag$, or the empty tag $$...$$): the tag is
 // back-referenced so the closer must match the opener, and - like an unquoted identifier -
@@ -228,6 +233,11 @@ function isOperatorChar(code: number): boolean {
 // token (e.g. `lıke`, whose Turkish dotless ı uppercase-folds to I). `CASE` precedes the
 // case operand (simple CASE) or the first WHEN.
 const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'ILIKE', 'IS'])
+// Operand keywords that start a fresh expression and therefore END an open LIKE/ILIKE/
+// SIMILAR predicate, popping its ESCAPE arm. CASE/WHEN/THEN/ELSE are operand keywords too
+// but they live INSIDE the pattern expression (CASE opens it, its arms are values), so a
+// LIKE predicate stays open across them: x LIKE CASE WHEN ... THEN ... ELSE ... END ESCAPE :e.
+const PREDICATE_TERMINATORS = new Set(['AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'IS'])
 // An identifier-continuation code unit for the token scan in mapPlaceholders: ASCII letters,
 // digits, `_` and `$`, plus any non-ASCII code unit (pg continues an identifier on every byte
 // >= 0x80). Used only to read one word at a time so a keyword (THEN/ELSE/...) is told apart
@@ -311,9 +321,25 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	// open, so a following ESCAPE keyword (that operator's escape clause) leaves its escape
 	// character in operand position: ARRAY[x LIKE :p ESCAPE :e] binds both. ESCAPE is NOT an
 	// operand keyword either - a bare `escape` can be a column name - so it fires only while
-	// this flag is armed, and the flag is dropped by any token that ends the predicate (a
-	// comma, `]`, or another operand keyword).
-	let pendingEscape = false
+	// a predicate is open at the current level. Predicates can nest (x LIKE (CASE WHEN y
+	// LIKE 'a' THEN ... END) ESCAPE :e), so each open predicate pushes its nesting level
+	// (paren + depth) onto a stack; a terminator pops everything at-or-deeper than its own
+	// level (a comma, a slice separator, another operand keyword, or a closing `]`/`)` that
+	// exits below it). ESCAPE fires only for the innermost predicate - the top of the stack
+	// equals the current level. The stack is strictly increasing, like a call stack.
+	const escapeStack: number[] = []
+	// OPERATOR(schema.op) names a (possibly qualified) operator: pendingOperator is set on
+	// the OPERATOR word and resolved at the next significant token - only a `(` commits it
+	// (the qualifier paren records its level in operatorQualifier, so its `)` still expects
+	// the right operand); any other token means OPERATOR was an ordinary identifier, since
+	// OPERATOR is a type_func_name keyword (not reserved) and a column may be named it.
+	let pendingOperator = false
+	let operatorQualifier = -1
+	// CASE ... END is a scope that parens/brackets do not track: caseDepth shifts the
+	// effective predicate level (paren + depth + caseDepth) while a CASE is open, so a
+	// terminator inside a WHEN clause does not pop the LIKE predicate whose pattern the
+	// CASE itself is. END closes the scope and pops predicates opened inside it.
+	let caseDepth = 0
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
@@ -350,8 +376,8 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 						operandExpected = true
 						pendingSimilar = false
 						// SIMILAR TO is a matching operator: its pattern may carry an ESCAPE
-						// clause, so arm the escape flag exactly like LIKE/ILIKE do.
-						pendingEscape = true
+						// clause, so open a predicate exactly like LIKE/ILIKE do.
+						escapeStack.push(paren + depth + caseDepth)
 						k = wEnd
 						continue
 					}
@@ -414,10 +440,26 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					pendingAt = 0
 				}
 			}
+			if (pendingOperator) {
+				// A `(` right after OPERATOR opens the qualifier paren of OPERATOR(schema.op): its
+				// `)` is the operator token's end, so the token after it is the right operand. Any
+				// other token means OPERATOR was an ordinary identifier (a column may be named
+				// `operator`) - a value, so operand position ends and the token is reprocessed below.
+				if (between.charCodeAt(k) === 0x28 /* ( */) {
+					operatorQualifier = paren
+					pendingOperator = false
+					paren++
+					operandExpected = true
+					k++
+					continue
+				}
+				pendingOperator = false
+				operandExpected = false
+			}
 			if (ch === '[') { depth++; bracketParen.push(paren); operandExpected = true; k++; continue }
-			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; pendingEscape = false; k++; continue }
+			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! > paren + depth + caseDepth) escapeStack.pop(); k++; continue }
 			if (ch === '(') { paren++; operandExpected = true; k++; continue }
-			if (ch === ')') { if (paren > 0) paren--; operandExpected = false; k++; continue }
+			if (ch === ')') { if (paren > 0) paren--; operandExpected = false; if (operatorQualifier !== -1 && paren === operatorQualifier) { operandExpected = true; operatorQualifier = -1 } while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! > paren + depth + caseDepth) escapeStack.pop(); k++; continue }
 			const code = between.charCodeAt(k)
 			if (isIdentCont(code)) {
 				let end = k
@@ -439,24 +481,41 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					continue
 				}
 				// ESCAPE is not an operand keyword: only in the escape-clause of a matching
-				// operator (LIKE/ILIKE/SIMILAR TO) does it precede an operand. pendingEscape is
-				// armed by those operators and drops once the escape character is positioned.
-				if (pendingEscape && word === 'ESCAPE') {
+				// operator (LIKE/ILIKE/SIMILAR TO) does it precede an operand. The predicate
+				// drops once the escape character is positioned.
+				if (word === 'ESCAPE' && escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! === paren + depth + caseDepth) {
 					operandExpected = true
-					pendingEscape = false
+					escapeStack.pop()
 					k = end
 					continue
 				}
+				// SYMMETRIC / ASYMMETRIC are reserved modifiers of BETWEEN [NOT]: in
+				// BETWEEN SYMMETRIC lo AND hi the lower bound still follows, so the modifier
+				// must not reset operandExpected. Both are reserved keywords, so a bare one
+				// is never a column name (a value).
+				if (word === 'SYMMETRIC' || word === 'ASYMMETRIC') { k = end; continue }
+				// OPERATOR may open OPERATOR(schema.op); resolve it at the next significant token (see
+				// the pendingOperator check above). Advancing k past the word guarantees loop
+				// termination, matching the SIMILAR/AT/IS compounds.
+				if (word === 'OPERATOR') { pendingOperator = true; operandExpected = false; k = end; continue }
 				operandExpected = word !== null && OPERAND_KEYWORDS.has(word)
 				// LIKE and ILIKE are matching operators whose pattern may carry an ESCAPE
-				// clause; arm the escape flag so a later ESCAPE leaves its operand in bind
-				// position. Any OTHER operand keyword starts a new expression and ends the
-				// predicate, so it disarms the flag (a column named `escape` after AND/OR is
-				// not an escape clause).
+				// clause; open a predicate so a later ESCAPE leaves its operand in bind
+				// position. A predicate-terminating keyword (AND/OR/NOT/IN/BETWEEN/IS) starts a
+				// new expression and pops the predicate (a column named `escape` after AND/OR is
+				// not an escape clause); CASE/WHEN/THEN/ELSE live inside the pattern and leave it open.
 				if (word === 'LIKE' || word === 'ILIKE') {
-					pendingEscape = true
-				} else if (operandExpected) {
-					pendingEscape = false
+					escapeStack.push(paren + depth + caseDepth)
+				} else if (word !== null && PREDICATE_TERMINATORS.has(word)) {
+					while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! >= paren + depth + caseDepth) escapeStack.pop()
+				}
+				// CASE opens the pattern-expression scope (shift the level), END closes it and pops
+				// any predicate opened inside (a nested LIKE in a WHEN arm must not leave its level
+				// behind once the CASE ends).
+				if (word === 'CASE') caseDepth++
+				if (word === 'END') {
+					if (caseDepth > 0) caseDepth--
+					while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! > paren + depth + caseDepth) escapeStack.pop()
 				}
 				// IS also opens the IS [NOT] DISTINCT FROM compound (tracked by pendingIs): IS
 				// alone still precedes an operand (it stays in OPERAND_KEYWORDS), and the pending
@@ -468,7 +527,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 				k = end
 				continue
 			}
-			if (code === 0x2c /* , */) { operandExpected = true; pendingEscape = false; k++; continue }
+			if (code === 0x2c /* , */) { operandExpected = true; while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! >= paren + depth + caseDepth) escapeStack.pop(); k++; continue }
 			if (isOperatorChar(code)) {
 				// The whole operator token - one char or a user-defined run like #, ->>
 				// or <@ - is followed by an operand, so the next :name binds.
@@ -503,7 +562,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			pendingSimilar = false
 			pendingIs = 0
 			pendingAt = 0
-			pendingEscape = false
+			while (escapeStack.length > 0 && escapeStack[escapeStack.length - 1]! >= paren + depth + caseDepth) escapeStack.pop()
 			return match
 		}
 		// A bind parameter is a significant token (a value): after :lo the next colon in
@@ -550,10 +609,10 @@ export function maskBlockComments(
 	// The mask token is `<sep><index><sep>`. sep must never occur in the input, or
 	// restore() would split a literal copy of it and rewrite that text into a comment.
 	// NUL is the usual choice (illegal in SQL text), but rather than assume, take the
-	// first control character absent from sql - control characters other than \t \n \r
-	// are not legal SQL, so the first free one is guaranteed unique. The private-use
+	// first control character absent from sql - control characters other than the SQL
+	// whitespace \t \n \r \f \v are not legal SQL, so the first free one is guaranteed unique. The private-use
 	// fallback only covers a degenerate input made entirely of control characters.
-	const CONTROL = '\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000B\u000C\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F'
+	const CONTROL = '\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F'
 	let sep = [...CONTROL].find((c) => !sql.includes(c))
 	if (sep === undefined) {
 		// Degenerate input containing every control character: the old fixed '\uE000' fallback

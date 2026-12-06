@@ -598,6 +598,86 @@ test('pg: a bare escape is a column name, not an escape clause', () => {
 	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE :p, escape:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE @p, escape:hi]')
 })
 
+// scan-20261206-0012 #2: the LIKE/ILIKE pattern can be a subscript expression, and closing
+// that nested `]` must NOT reset the ESCAPE context of the outer predicate - the `]` closes
+// a subscript (a value, the operand), not the predicate, so a following ESCAPE still marks
+// its character as an operand and the bind fires.
+test('pg: ESCAPE survives a subscripted LIKE pattern', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE patterns[1] ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE patterns[1] ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x ILIKE patterns[1] ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x ILIKE patterns[1] ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT arr[x LIKE y[1] ESCAPE :e] FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[x LIKE y[1] ESCAPE @e] FROM t')
+})
+
+// scan-20261206-0013 #2: BETWEEN [NOT] SYMMETRIC|ASYMMETRIC - the modifier must not reset
+// operand position, or the lower bound after it is misread as a slice separator.
+test('pg: BETWEEN SYMMETRIC/ASYMMETRIC keep the lower bound in operand position', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x BETWEEN SYMMETRIC :lo AND :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x BETWEEN SYMMETRIC @lo AND @hi]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x BETWEEN ASYMMETRIC :lo AND :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x BETWEEN ASYMMETRIC @lo AND @hi]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x BETWEEN :lo AND :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x BETWEEN @lo AND @hi]')
+})
+
+// scan-20261206-0013 #3: a comma or slice inside a nested expression of the pattern
+// (coalesce(...), greatest(...), a[b, c], y[lo:hi]) is deeper than the predicate and must
+// not drop the outer ESCAPE flag.
+test('pg: ESCAPE survives nested expressions in the LIKE pattern', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE coalesce(p1, p2) ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE coalesce(p1, p2) ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE greatest(p1, p2, p3) ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE greatest(p1, p2, p3) ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE a[1, 2] ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE a[1, 2] ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE y[lo:hi] ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE y[lo:hi] ESCAPE @e]')
+})
+
+// scan-20261206-0013 #3: once the predicate's bracket closes, the ESCAPE flag must drop -
+// a later `escape` is a column again, not the escape clause of the finished predicate.
+test('pg: ESCAPE flag does not leak past a closed bracket', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE :p], ARRAY[escape:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE @p], ARRAY[escape:hi]')
+})
+
+// scan-20261206-0014 #2: a nested LIKE/ILIKE/SIMILAR TO inside the pattern (a CASE branch
+// or parenthesised sub-expression) is a separate predicate and must not clobber the outer
+// ESCAPE; each open predicate tracks its own level, and the outer one survives the close.
+test('pg: nested predicate does not clobber the outer ESCAPE', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE (CASE WHEN y LIKE 'a' THEN 'b' ELSE 'c' END) ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE (CASE WHEN y LIKE 'a' THEN 'b' ELSE 'c' END) ESCAPE @e]")
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE (a LIKE b) ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE (a LIKE b) ESCAPE @e]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE (a LIKE b ESCAPE :x) ESCAPE :e]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE (a LIKE b ESCAPE @x) ESCAPE @e]')
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE (CASE WHEN y SIMILAR TO 'a%' THEN 'b' END) ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE (CASE WHEN y SIMILAR TO 'a%' THEN 'b' END) ESCAPE @e]")
+})
+
+// scan-20261206-0015 #1: OPERATOR(schema.op) is a single (qualified) operator token, so the
+// right operand after the qualifier's `)` still binds inside [ ... ]; a bare `operator` is a
+// legal column name (type_func_name keyword) and must not trigger the construct.
+test('pg: OPERATOR(schema.op) keeps the right operand in bind position', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[1 OPERATOR(pg_catalog.+) :delta]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 OPERATOR(pg_catalog.+) @delta]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[1 OPERATOR ( pg_catalog . + ) :delta]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 OPERATOR ( pg_catalog . + ) @delta]')
+	assert.equal(mapPlaceholders('SELECT a OPERATOR(schema.=) :b FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT a OPERATOR(schema.=) @b FROM t')
+	assert.equal(mapPlaceholders('SELECT operator, (x + :y) FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT operator, (x + @y) FROM t')
+})
+
+// scan-20261206-0016 #1: in a slice arr[operator:hi] the bounds are column names, so `operator`
+// is a value and the `:hi` after it is the slice separator, not a placeholder. Only a following
+// `(` confirms the OPERATOR(schema.op) operator construct.
+test('pg: OPERATOR as a slice bound is not a placeholder', () => {
+	assert.equal(mapPlaceholders('SELECT arr[operator:hi] FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[operator:hi] FROM t')
+	assert.equal(mapPlaceholders('SELECT arr[lo:hi] FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[lo:hi] FROM t')
+})
+
+// scan-20261206-0016 #2: CASE starts the pattern expression, so CASE/WHEN/THEN/ELSE inside it
+// must not end the LIKE predicate - the ESCAPE after END still binds. The same holds when a
+// nested LIKE/ILIKE opens its own predicate inside the CASE.
+test('pg: CASE pattern does not clobber the outer ESCAPE', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN flag THEN 'a' ELSE 'b' END ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN flag THEN 'a' ELSE 'b' END ESCAPE @e]")
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN y LIKE 'a' THEN 'b' ELSE 'c' END ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN y LIKE 'a' THEN 'b' ELSE 'c' END ESCAPE @e]")
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN y LIKE 'a' ESCAPE :x THEN 'b' ELSE 'c' END ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN y LIKE 'a' ESCAPE @x THEN 'b' ELSE 'c' END ESCAPE @e]")
+})
+
+// scan-20261206-0017 #1: a terminator (AND/OR) inside a WHEN clause is deeper than the LIKE
+// predicate whose pattern is the CASE itself - CASE...END is its own scope, so the terminator
+// must not pop the outer ESCAPE. Nested CASE...END works the same way.
+test('pg: terminator inside CASE does not pop the outer ESCAPE', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN a AND b THEN 'a' ELSE 'b' END ESCAPE :e] FROM t", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN a AND b THEN 'a' ELSE 'b' END ESCAPE @e] FROM t")
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN a OR b THEN 'a' ELSE 'b' END ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN a OR b THEN 'a' ELSE 'b' END ESCAPE @e]")
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE CASE WHEN a THEN CASE WHEN b THEN 'b' END ELSE 'c' END ESCAPE :e]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE CASE WHEN a THEN CASE WHEN b THEN 'b' END ELSE 'c' END ESCAPE @e]")
+})
+
 // scan-20261206-0008 #5: AT TIME ZONE is one multi-word operator, so the timezone operand
 // after ZONE is in operand position and a :name there binds inside [ ... ]. The old lexer
 // read AT, TIME and ZONE as ordinary identifiers, so ZONE reset operandExpected and the
