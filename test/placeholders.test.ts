@@ -417,3 +417,28 @@ test('pg: without skip, a private-use identifier is never a mask token', () => {
 	const sql = 'SELECT arr[\uE00012\uE000:hi] , :a'
 	assert.equal(mapPlaceholders(sql, toAt, undefined, SQL_ATOM_PG), 'SELECT arr[\uE00012\uE000:hi] , @a')
 })
+
+// scan-20261206-0001 #5: the slice-separator check compared the current paren depth against
+// 0 - the depth of the WHOLE query - so a `(` opened before the `[` made every colon inside
+// the subscript read as "inside a nested call" and a real slice upper bound was mis-bound as
+// a parameter. Each `[` now records the paren depth at the moment it opened, and the
+// separator applies only when the current depth equals that recorded depth, so
+// coalesce(arr[lo:hi], ARRAY[0]) keeps hi a column reference.
+test('pg: a slice bound inside a call opened before [ is not a bind', () => {
+	assert.equal(mapPlaceholders('SELECT coalesce(arr[lo:hi], ARRAY[0]) FROM t', toAt, undefined, SQL_ATOM_PG), 'SELECT coalesce(arr[lo:hi], ARRAY[0]) FROM t')
+	// Control: a bind inside a nested call within the same subscript still binds - the fix
+	// must not over-correct and swallow :d.
+	assert.equal(mapPlaceholders('SELECT coalesce(arr[EXTRACT(YEAR FROM :d)], ARRAY[0])', toAt, undefined, SQL_ATOM_PG), 'SELECT coalesce(arr[EXTRACT(YEAR FROM @d)], ARRAY[0])')
+})
+
+// scan-20261206-0001 #4: the operand-position heuristic recognised only a fixed set of
+// single-character operators, so a PostgreSQL operator missing from it (the bitwise-XOR #,
+// or any user-defined operator run ending in such a character) left the flag as "after a
+// value" and the :name after it was misread as a slice upper bound. Operators are now read
+// as whole tokens (a maximal run of pg operator characters), so any operator - built-in or
+// user-defined - leaves the next token in operand position and the bind fires.
+test('pg: a bind after a whole operator token binds (XOR #, containment <@)', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[1 # :mask]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 # @mask]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[1 <@ :mask]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[1 <@ @mask]')
+})
+

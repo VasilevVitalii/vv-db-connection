@@ -354,7 +354,7 @@ test('execTxDynamic exec returns rowsAffected for a DML statement', async (t) =>
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		return new Promise((resolve) => {
 			setImmediate(() => {
 				const tedious = new EventEmitter()
@@ -388,7 +388,7 @@ test('execTxDynamic tx rowsAffected stays unset for a SELECT-only batch', async 
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -427,7 +427,7 @@ test('execTxDynamic tx rowsAffected reports 0 for a DML that touched no rows', a
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -466,7 +466,7 @@ test('execTxDynamic tx rowsAffected survives a NOCOUNT-suppressed SELECT', async
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -504,7 +504,7 @@ test('execTxDynamic tx rowsAffected reports the DML count when it coincides with
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -549,7 +549,7 @@ test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppres
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const col = { v: { name: 'v', type: sql.Int, length: 4, scale: undefined, precision: 10 } }
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -576,10 +576,10 @@ test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppres
 })
 
 // #12 (scan-0013): a trigger's DML counter (DONEINPROC) must not be summed into
-// rowsAffected. The adapter submits via query() (sp_executesql): the trigger's INSERT and
-// the UPDATE itself BOTH arrive as doneInProc (no top-level `done`), and the trigger's
-// counter precedes the UPDATE's. Only the LAST doneInProc, flushed on doneProc, is the
-// statement's own count; tx exec() must report 1, not 2.
+// rowsAffected. A parameterless statement is submitted via batch() (execSqlBatch), where
+// tedious emits a top-level `done` for the UPDATE itself and a `doneInProc` for the
+// trigger's nested INSERT, which precedes the statement's own token. Only the top-level
+// `done` is the statement's count; tx exec() must report 1, not 2.
 test('execTxDynamic tx rowsAffected ignores a trigger DML counter', async (t) => {
 	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
 	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
@@ -589,14 +589,13 @@ test('execTxDynamic tx rowsAffected ignores a trigger DML counter', async (t) =>
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		return new Promise((resolve) => {
 			setImmediate(() => {
 				const tedious = new EventEmitter()
 				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
 				tedious.emit('doneInProc', 1) // trigger: logged 1 row (nested, precedes the statement)
-				tedious.emit('doneInProc', 1) // UPDATE: affected 1 row (top-level, the last DONEINPROC)
-				tedious.emit('doneProc')      // end of sp_executesql — flush the last count only
+				tedious.emit('done', 1)       // UPDATE: affected 1 row (top-level `done`)
 				this.emit('done', { rowsAffected: [1, 1] })
 				resolve({ recordset: undefined, rowsAffected: [1, 1] })
 			})
@@ -609,6 +608,56 @@ test('execTxDynamic tx rowsAffected ignores a trigger DML counter', async (t) =>
 	}), 'the trigger-laden transaction to settle')
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 	if (r.ok) assert.equal(r.result, 1, 'the trigger counter must not be added to the UPDATE count')
+})
+
+// scan-0015 #8 (regression): the old adapter submitted parameterless SQL via query()
+// (sp_executesql), where a multi-statement batch arrives as a stream of doneInProc (no
+// top-level `done`) and the adapter could only keep the LAST count — two UPDATEs affecting
+// 2 and 3 rows returned 3, not 5. The fake models BOTH shapes — batch() (one top-level
+// `done` per statement, the path now taken) and query() (the conflated doneInProc stream)
+// — so the test fails on the old submission and passes on the new one.
+test('execTxDynamic tx rowsAffected sums every DML statement, not just the last', async (t) => {
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() {} } }
+		return Promise.resolve()
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('done', 2) // first UPDATE: affected 2
+				tedious.emit('done', 3) // second UPDATE: affected 3
+				this.emit('done', { rowsAffected: [2, 3] })
+				resolve({ recordset: undefined, rowsAffected: [2, 3] })
+			})
+		})
+	})
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+		// The pre-fix sp_executesql stream: both statements conflated into doneInProc.
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('doneInProc', 2)
+				tedious.emit('doneInProc', 3)
+				tedious.emit('doneProc')
+				this.emit('done', { rowsAffected: [3] })
+				resolve({ recordset: undefined, rowsAffected: [3] })
+			})
+		})
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		return (await exec('UPDATE a SET x = 1; UPDATE b SET y = 2', [])).rowsAffected
+	}), 'the two-UPDATE transaction to settle')
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	if (r.ok) assert.equal(r.result, 5, 'both UPDATE counts are summed')
 })
 
 // review4 §3.2: execTxDynamic<T> returns the callback's resolved value as the result, so
@@ -651,7 +700,7 @@ test('execTxDynamic defers exec rejection to the done event, not the query() pro
 		rollbackBeforeDone = !doneFired
 		return Promise.resolve()
 	})
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		return new Promise((_resolve, reject) => {
 			// Error event first, then the promise rejects (a release whose promise rejects
 			// on error), and only a later tick frees the connection via 'done'.
@@ -713,7 +762,7 @@ test('execTxDynamic surfaces the query() rejection with its message when done fo
 	// The query() promise rejects WITHOUT an 'error' event, then 'done' frees the
 	// connection a tick later. exec() must record the rejection and wait for 'done'
 	// before rejecting, keeping the original message.
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		return new Promise((_resolve, reject) => {
 			setImmediate(() => {
 				reject(new Error('boom without error event'))
@@ -784,7 +833,7 @@ test('execTxDynamic rejects via fallback when done never follows the stream erro
 	// the send-time handle — a bare `armed.length === 1` would also pass if the error
 	// handler never re-armed at all (the send-time handle would still sit there).
 	let savedReq!: sql.Request
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		// The statement fails and the driver never emits 'done' (it never releases the
 		// connection), leaving the transaction borrowed forever without the fallback.
 		savedReq = this
@@ -877,7 +926,7 @@ test('execTxDynamic watchdog window follows the transaction deadline, not a fixe
 	// The error is driven from the test (savedReq) so the send-time watchdog and the
 	// re-armed one can be observed separately; the statement never 'done's.
 	let savedReq!: sql.Request
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		savedReq = this
 		return new Promise(() => {}) // never settles — the watchdog is the only way out
 	})
@@ -1023,7 +1072,7 @@ test('execTxDynamic re-arms the watchdog on liveness events', async (t) => {
 	// Mark it handled, or an early generator failure (before the first race below) surfaces
 	// as an unhandledRejection while only a barrier timeout is reported.
 	generatorFailure.catch(() => {})
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		const req = this
 		const events: Array<() => void> = [
 			() => req.emit('error', new Error('constraint violated')),
@@ -1175,7 +1224,7 @@ test('execTxDynamic skips rollback after the watchdog tears the socket down', as
 	// statement, not "done never follows the error". Drive the error from the test and
 	// verify the re-arm actually replaced the send-time handle.
 	let savedReq!: sql.Request
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		savedReq = this
 		return new Promise(() => {}) // never emits 'done' — the watchdog fires
 	})
@@ -1280,7 +1329,7 @@ test('execTxDynamic surfaces the watchdog error when the callback swallows it', 
 	// the watchdog tears the socket down and must propagate that error's message and code.
 	let queryCalls = 0
 	let savedReq!: sql.Request
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		queryCalls += 1
 		savedReq = this
 		return new Promise(() => {}) // never emits 'done' — the watchdog fires
@@ -1379,7 +1428,7 @@ test('execTxDynamic clears the watchdog when the signal aborts mid-exec', async 
 	})
 
 	let savedReq!: sql.Request
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
 		savedReq = this
 		return new Promise(() => {}) // never emits 'done' — only abort can settle it
 	})
@@ -1465,7 +1514,7 @@ test('execTxDynamic cuts a statement silent from the start (watchdog armed at se
 		if (i !== -1) armed.splice(i, 1)
 	})
 
-	t.mock.method(sql.Request.prototype, 'query', function () {
+	t.mock.method(sql.Request.prototype, 'batch', function () {
 		return new Promise(() => {}) // emits no event, never 'done'
 	})
 

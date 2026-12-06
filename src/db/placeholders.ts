@@ -195,18 +195,23 @@ function scanFor(atom: RegExp, quoted: boolean): RegExp {
 	return scan
 }
 
-// Inside [ ... ], whether the previous significant code token leaves the next token in
-// operand position (a :name there is a bind) rather than after a value (a colon there is the
-// slice separator, arr[lo:hi], and the name is a column reference). `[` and `,` start a
-// subscript, `(` and the operators are followed by an operand, and a standalone `:` is the
-// slice separator whose upper bound is an operand (arr[1: :hi] binds :hi); anything else -
-// identifier, number, string, `)`, `]` - is a completed value. Multi-character operators are
-// handled by their last character: every char of `::`, `<=`, `->>` etc. expects an operand,
-// and the identifier that follows (a cast type, for `::`) resets the flag to "value".
-function expectsOperand(ch: string): boolean {
-	return ch === '[' || ch === ',' || ch === '(' || ch === '+' || ch === '-' || ch === '*' ||
-		ch === '/' || ch === '%' || ch === '=' || ch === '<' || ch === '>' || ch === '|' ||
-		ch === '&' || ch === '^' || ch === '~' || ch === '!' || ch === '?' || ch === ':'
+// PostgreSQL operator characters (the server's `self`/`op` scanner classes): + - * / < > =
+// ~ ! @ # % ^ & | ` ?. An operator is a MAXIMAL run of these, so a user-defined operator -
+// any such run - is recognised whole instead of a fixed list of single characters. Every
+// operator is followed by an operand, so a :name right after one inside [ ... ] is a bind:
+// ARRAY[1 # :mask] (bitwise XOR #), arr[1 + :delta], arr[1: :hi] (the slice separator `:`
+// is itself an operator, leaving the upper bound in operand position). `[`, `(` and `,`
+// precede an operand too but are not operator characters and are handled by the caller
+// before this test.
+function isOperatorChar(code: number): boolean {
+	return (
+		code === 0x2b /* + */ || code === 0x2d /* - */ || code === 0x2a /* * */ ||
+		code === 0x2f /* / */ || code === 0x3c /* < */ || code === 0x3e /* > */ ||
+		code === 0x3d /* = */ || code === 0x7e /* ~ */ || code === 0x21 /* ! */ ||
+		code === 0x40 /* @ */ || code === 0x23 /* # */ || code === 0x25 /* % */ ||
+		code === 0x5e /* ^ */ || code === 0x26 /* & */ || code === 0x7c /* | */ ||
+		code === 0x60 /* ` */ || code === 0x3f /* ? */ || code === 0x3a /* : */
+	)
 }
 
 // Keywords that precede an expression: after one, the next :name inside [ ... ] is in operand
@@ -244,10 +249,17 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	// and an operand after an operator or `(` (ARRAY[1 + :delta], arr[(:idx)]) all bind. `last`
 	// is the offset just past the previous match.
 	let depth = 0
-	// Parenthesis depth inside the current [ ... ], tracked so a colon inside a nested call
-	// (EXTRACT(YEAR FROM :d), a subquery, a parenthesised expression) is never read as the
-	// slice separator: the separator exists only at the subscript's own level.
+	// Parenthesis depth, tracked so a colon inside a nested call (EXTRACT(YEAR FROM :d), a
+	// subquery, a parenthesised expression) is never read as the slice separator: the
+	// separator exists only at the subscript's own level. A bare whole-query count is not
+	// enough - a `(` opened BEFORE the `[` must not count against the subscript, or a slice
+	// upper bound inside coalesce(arr[lo:hi], ...) would look like it sits inside a nested
+	// call and the hi column reference would be mis-bound. Each `[` therefore records the
+	// paren depth at the moment it opens (bracketParen below), and the separator applies only
+	// when the current paren depth equals the depth recorded for the current `[`.
 	let paren = 0
+	// Paren depth at each open `[`, one entry per bracket (kept parallel to `depth`).
+	const bracketParen: number[] = []
 	let last = 0
 	let operandExpected = true
 	return query.replace(scan, (...args: unknown[]): string => {
@@ -272,8 +284,8 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			}
 			const ch = between.charAt(k)
 			if (ch === ' ' || ch === '	' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') { k++; continue }
-			if (ch === '[') { depth++; operandExpected = true; k++; continue }
-			if (ch === ']') { if (depth > 0) depth--; operandExpected = false; k++; continue }
+			if (ch === '[') { depth++; bracketParen.push(paren); operandExpected = true; k++; continue }
+			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; k++; continue }
 			if (ch === '(') { paren++; operandExpected = true; k++; continue }
 			if (ch === ')') { if (paren > 0) paren--; operandExpected = false; k++; continue }
 			const code = between.charCodeAt(k)
@@ -284,7 +296,15 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 				k = end
 				continue
 			}
-			operandExpected = expectsOperand(ch)
+			if (code === 0x2c /* , */) { operandExpected = true; k++; continue }
+			if (isOperatorChar(code)) {
+				// The whole operator token - one char or a user-defined run like #, ->>
+				// or <@ - is followed by an operand, so the next :name binds.
+				do { k++ } while (k < between.length && isOperatorChar(between.charCodeAt(k)))
+				operandExpected = true
+				continue
+			}
+			operandExpected = false
 			k++
 		}
 		last = offset + match.length
@@ -297,9 +317,10 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		if (to !== undefined && offset >= to) return match
 		// A colon after a completed value inside [ ... ] is the slice separator, not a bind;
 		// in operand position (after `[`, `,`, an operator or `(`) it is a bind. The separator
-		// exists only at the subscript's own level: inside a nested call (paren > 0) a colon
-		// is never a slice separator, so EXTRACT(YEAR FROM :d) still binds :d.
-		if (depth > 0 && paren === 0 && !operandExpected) return match
+		// exists only at the subscript's own level: inside a nested call the current paren
+		// depth exceeds the depth recorded when this `[` opened (bracketParen), so a colon
+		// there is never a slice separator and EXTRACT(YEAR FROM :d) still binds :d.
+		if (depth > 0 && paren === bracketParen[depth - 1] && !operandExpected) return match
 		// A bind parameter is a significant token (a value): after :lo the next colon in
 		// arr[:lo:hi] is a slice separator (hi names a column), not another bind.
 		operandExpected = false

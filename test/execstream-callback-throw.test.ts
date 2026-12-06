@@ -52,6 +52,7 @@ class FakeRequest {
 			}
 		}
 	}
+	batch(_q: string): void { this.query(_q) }
 	
 	// Expose the thrown errors for testing
 	getThrown(): Error[] {

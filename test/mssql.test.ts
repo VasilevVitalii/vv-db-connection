@@ -92,7 +92,7 @@ test('mssql: execStream sets arrayRowMode and decodes the positional row', async
 		stream = false
 		arrayRowMode = false
 		input(): void {}
-		query(): void {
+		batch(): void {
 			setImmediate(() => {
 				this.emit('recordset', [
 					{ name: 'id', type: sql.Int, length: 4, scale: undefined, precision: 10 },
@@ -130,7 +130,7 @@ test('mssql: execStream rejects duplicate aliases from positional metadata witho
 		arrayRowMode = false
 		input(): void {}
 		cancel(): void {}
-		query(): void {
+		batch(): void {
 			setImmediate(() => {
 				this.emit('recordset', [
 					{ name: 'a', type: sql.Int, length: 4, scale: undefined, precision: 10 },
@@ -168,7 +168,7 @@ test('mssql: execStream restores _setCurrentRequest and drops tedious listeners 
 			// the driver's own hook — a no-op in this fake
 		}
 		input(): void {}
-		query(): void {
+		batch(): void {
 			this.tedious = new EventEmitter()
 			this._setCurrentRequest(this.tedious)
 			setImmediate(() => {
@@ -206,7 +206,7 @@ test('mssql: a late recordset/row after done emits nothing extra', async () => {
 		stream = false
 		arrayRowMode = false
 		input(): void {}
-		query(): void {
+		batch(): void {
 			setImmediate(() => {
 				this.emit('recordset', [{ name: 'id', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
 				this.emit('row', [1])
@@ -380,7 +380,7 @@ test('mssql: a watchdog teardown during the settle wait wins over the callback e
 		stream = false
 		arrayRowMode = false
 		input(): void {}
-		query(): Promise<void> { return Promise.resolve() } // never emits done: the statement hangs
+		batch(): Promise<void> { return Promise.resolve() } // never emits done: the statement hangs
 	}
 	class FakePool {
 		constructor(_c: unknown) {}
@@ -442,7 +442,7 @@ test('mssql: a failed connect reconnects on the same pool (public execStream)', 
 	class FakeRequest extends EventEmitter {
 		stream = false
 		input(): void {}
-		query(): void {
+		batch(): void {
 			setImmediate(() => { this.emit('done', { rowsAffected: [] }) })
 		}
 	}
@@ -506,7 +506,7 @@ test('mssql: a multi-statement DML batch reports one result per statement', asyn
 		// The adapter hooks _setCurrentRequest to read TOP-LEVEL `done` counts from the
 		// tedious request; the fake must hand one through so the hook attaches.
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -538,6 +538,53 @@ test('mssql: a multi-statement DML batch reports one result per statement', asyn
 	assert.equal(events[events.length - 1]!.kind, 'finish', 'the finish must be the final event in the journal')
 })
 
+// scan-0015 #8 (regression): the old adapter submitted parameterless SQL via query()
+// (sp_executesql), where tedious emits NO top-level `done` — a multi-statement batch
+// arrives as a stream of doneInProc (trigger and statement alike, `more` always true) and
+// a single trailing doneProc. The adapter could only remember the LAST doneInProc, so two
+// UPDATEs affecting 2 and 3 rows reported 3 (the first count was lost). The fake models
+// BOTH driver shapes — batch() (execSqlBatch, one top-level `done` per statement, the path
+// the adapter now takes) and query() (the conflated doneInProc stream) — so the test fails
+// on the old submission and passes on the new one.
+test('mssql: a parameterless multi-statement DML batch reports every count, not the last', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		_setCurrentRequest(_req: unknown): void {}
+		batch(): void {
+			const tedious = new EventEmitter()
+			this._setCurrentRequest(tedious)
+			setImmediate(() => {
+				tedious.emit('done', 2) // first UPDATE: affected 2
+				tedious.emit('done', 3) // second UPDATE: affected 3
+				this.emit('done', { rowsAffected: [2, 3] })
+			})
+		}
+		query(): void {
+			// The pre-fix sp_executesql stream: both statements conflated into doneInProc.
+			const tedious = new EventEmitter()
+			this._setCurrentRequest(tedious)
+			setImmediate(() => {
+				tedious.emit('doneInProc', 2)
+				tedious.emit('doneInProc', 3)
+				tedious.emit('doneProc')
+				this.emit('done', { rowsAffected: [3] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
+	await within(adapter.execStream('UPDATE a SET x = 1; UPDATE b SET y = 2', [], (e) => events.push(e)), 5_000, 'execStream to settle after the two-UPDATE batch done')
+	const affected = events.filter((e) => e.kind === 'rowsAffected').map((e) => e.count)
+	assert.deepEqual(affected, [2, 3], 'both UPDATE counts are reported, in statement order')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish must end the batch')
+	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
+})
+
 // review3 §2.5 (mixed batch): a SELECT entry in rowsAffected is its returned-row count
 // (number), not undefined; the row events already emitted it, so only the trailing UPDATE
 // count becomes a separate DML result.
@@ -546,7 +593,7 @@ test('mssql: a mixed SELECT; UPDATE batch keeps the DML result', async () => {
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -580,7 +627,7 @@ test('mssql: a NOCOUNT-suppressed SELECT does not eat the following DML count', 
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -618,7 +665,7 @@ test('mssql: a NOCOUNT SELECT whose row count equals the following DML resolves 
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -650,7 +697,7 @@ test('mssql: a lone SELECT emits no DML result', async () => {
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -680,7 +727,7 @@ test('mssql: UPDATE; SELECT with equal counts keeps both results in order', asyn
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -714,7 +761,7 @@ test('mssql: SELECT; UPDATE; SELECT keeps the DML result in statement order', as
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
@@ -744,23 +791,22 @@ test('mssql: SELECT; UPDATE; SELECT keeps the DML result in statement order', as
 })
 
 // #12 (scan-0013): with NOCOUNT OFF SQL Server emits a separate DONEINPROC counter for
-// DML inside a trigger. The adapter submits via query() (sp_executesql), where the
-// trigger's INSERT and the UPDATE itself BOTH arrive as doneInProc — there is no top-level
-// `done`. The trigger's counter precedes the UPDATE's, so only the LAST doneInProc is the
-// statement's own count; it is flushed on doneProc. The stream must report ONE
-// rowsAffected(1) — not two results summing to 2.
+// DML inside a trigger. A parameterless statement is submitted via batch() (execSqlBatch),
+// where tedious emits a top-level `done` for the UPDATE itself and a `doneInProc` for the
+// trigger's nested INSERT — the trigger's counter precedes the statement's. The adapter
+// reads the top-level `done` and drops the trigger's `doneInProc`, so the stream must
+// report ONE rowsAffected(1) — not two results summing to 2.
 test('mssql: a trigger DML counter is not added to the top-level rowsAffected', async () => {
 	class FakeRequest extends EventEmitter {
 		stream = false
 		input(): void {}
 		_setCurrentRequest(_req: unknown): void {}
-		query(): void {
+		batch(): void {
 			const tedious = new EventEmitter()
 			this._setCurrentRequest(tedious)
 			setImmediate(() => {
 				tedious.emit('doneInProc', 1) // trigger: logged 1 row (nested, precedes the statement)
-				tedious.emit('doneInProc', 1) // UPDATE: affected 1 row (top-level, the last DONEINPROC)
-				tedious.emit('doneProc')      // end of sp_executesql — flush the last count only
+				tedious.emit('done', 1)       // UPDATE: affected 1 row (top-level `done`)
 				this.emit('done', { rowsAffected: [1, 1] })
 			})
 		}
@@ -771,6 +817,40 @@ test('mssql: a trigger DML counter is not added to the top-level rowsAffected', 
 	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
 	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
 	await within(adapter.execStream('UPDATE t SET x = 1', [], (e) => events.push(e)), 5_000, 'execStream to settle after the trigger-laden UPDATE done')
+	assert.deepEqual(
+		events.map((e) => (e.kind === 'rowsAffected' ? `rowsAffected(${e.count})` : e.kind)),
+		['schema', 'rowsAffected(1)', 'finish'],
+		'the trigger counter is dropped and only the top-level UPDATE is reported',
+	)
+})
+
+// #12 (scan-0013, parameterised): a parameterised UPDATE still runs through query()
+// (sp_executesql), where the trigger's INSERT and the UPDATE itself BOTH arrive as
+// doneInProc (no top-level `done`) and the trigger's token precedes the statement's. The
+// adapter keeps only the LAST numeric doneInProc (flushed on doneProc), so a single
+// statement still reports 1 — not the trigger's + statement's 2.
+test('mssql: a parameterised UPDATE with a trigger reports only the statement count', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		input(): void {}
+		_setCurrentRequest(_req: unknown): void {}
+		query(): void {
+			const tedious = new EventEmitter()
+			this._setCurrentRequest(tedious)
+			setImmediate(() => {
+				tedious.emit('doneInProc', 1) // trigger: logged 1 row (nested, precedes the statement)
+				tedious.emit('doneInProc', 1) // UPDATE: affected 1 row (the last DONEINPROC)
+				tedious.emit('doneProc')      // end of sp_executesql — flush the last count only
+				this.emit('done', { rowsAffected: [1, 1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number; error?: { message?: string } }[] = []
+	await within(adapter.execStream('UPDATE t SET x = :v', [{ name: 'v', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the parameterised trigger-laden UPDATE')
 	assert.deepEqual(
 		events.map((e) => (e.kind === 'rowsAffected' ? `rowsAffected(${e.count})` : e.kind)),
 		['schema', 'rowsAffected(1)', 'finish'],
@@ -1219,7 +1299,7 @@ test('mssql: hardStop closes the tracked connection, not just cancel()', async (
 		parent: { acquire(req: unknown, cb: (err: unknown, c?: unknown) => void): void } | undefined
 		input(): void {}
 		cancel(): void { order.push('cancel') }
-		query(): Promise<never> {
+		batch(): Promise<never> {
 			// Real driver shape: the connection is borrowed via parent.acquire() and held in
 			// the callback's closure — never exposed as _currentRequest.connection until the
 			// statement is sent. Here the borrow is in flight, so _currentRequest (and its

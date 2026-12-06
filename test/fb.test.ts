@@ -1042,3 +1042,55 @@ test('fb: a fire-and-forget exec with no handler does not reject unhandled', asy
 
 	assert.deepEqual(unhandled, [], 'no unhandledRejection may fire for the dropped exec() promise')
 })
+
+// scan-20261206-0001 #7: a callback that throws BEFORE calling exec() rejects inFlightAbort
+// via rejectInFlight() at teardown while no trackedExec race has subscribed to it yet, so
+// the rejection would be unhandled and crash the process on unhandledRejection — instead of
+// the normal { ok: false, error: <callback error> } result. The adapter must observe
+// inFlightAbort's own rejection (mirroring abortPromise), so the throw is reported normally
+// and no unhandledRejection fires.
+test('fb: a callback that throws before any exec does not reject unhandled', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	const fakeTx = {
+		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	// Capture any unhandledRejection (and keep it from crashing the process) so the test
+	// can assert none fired for the callback that threw before its first exec().
+	const unhandled: unknown[] = []
+	const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+	process.on('unhandledRejection', onUnhandled)
+	t.after(() => { process.off('unhandledRejection', onUnhandled) })
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async () => {
+		// Throw before calling exec(): no trackedExec race has subscribed to inFlightAbort.
+		throw new Error('boom before exec')
+	}), 'the transaction to report the callback error')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'user')
+		assert.match(r.error.message, /boom before exec/)
+	}
+
+	// unhandledRejection fires on a later macrotask; give it a few turns to surface.
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => setImmediate(resolve))
+	await new Promise((resolve) => realSetTimeout(resolve, 20))
+
+	assert.deepEqual(unhandled, [], 'no unhandledRejection may fire for the callback error')
+})

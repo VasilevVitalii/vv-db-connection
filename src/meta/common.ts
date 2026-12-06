@@ -71,18 +71,23 @@ function mssqlCategory(t: string): TypeCategory {
 }
 
 function pgCategory(t: string): TypeCategory {
-	// Strip the array suffix and the type modifier. The modifier may carry a negative
-	// scale (numeric(10,-2)) and whitespace, both of which must not defeat the strip.
-	// Collapsing whitespace afterwards turns `timestamp (3) with time zone` into
-	// `timestamp with time zone`, which the classifier below does recognise.
-	const base = t.replace(/\[\]$/, '').replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '').replace(/\s+/g, ' ').trim()
+	// Суффикс массива снимается первым: quoted-имя «"char"(3)[]» остаётся quoted и
+	// проверяется ниже ДО удаления модификатора — иначе «"char"(3)» (пользовательский
+	// тип, имя которого содержит «(3)») превратился бы во встроенный «"char"» и получил
+	// бы string вместо other.
+	const base = t.replace(/\[\]$/, '')
 	// Регистр внутри двойных кавычек значим: «"char"» — точное написание внутреннего
-	// однобайтового типа (OID 18), а «"CHAR"» / «"Char"» — пользовательские quoted-типы,
-	// категорию которых по имени определить нельзя (нужен OID). Поэтому quoted-имя не
-	// приводится к нижнему регистру; любой иной quoted identifier → 'other'.
+	// однобайтового типа (OID 18), а «"CHAR"» / «"Char"» / «"char"(3)» — пользовательские
+	// quoted-типы, категорию которых по имени определить нельзя (нужен OID). Поэтому
+	// quoted-имя не приводится к нижнему регистру, а модификатор внутри кавычек — часть
+	// имени и не срезается; любой quoted identifier, кроме точного «"char"», → 'other'.
 	if (base === '"char"') return 'string'
 	if (base.startsWith('"')) return 'other'
-	const lower = base.toLowerCase()
+	// Встроенное имя: снимаем модификатор и схлопываем пробелы. Модификатор может нести
+	// отрицательный scale (numeric(10,-2)) и пробелы, оба не должны мешать снятию; схлопывание
+	// пробелов превращает `timestamp (3) with time zone` в `timestamp with time zone`,
+	// которое распознаётся ниже.
+	const lower = base.replace(/\(\s*\d+(\s*,\s*-?\d+)?\s*\)/, '').replace(/\s+/g, ' ').trim().toLowerCase()
 	if (['smallint', 'integer', 'bigint'].includes(lower)) return 'integer'
 	if (['numeric', 'money'].includes(lower)) return 'decimal'
 	if (['real', 'double precision'].includes(lower)) return 'float'

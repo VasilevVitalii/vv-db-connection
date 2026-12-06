@@ -241,21 +241,31 @@ class MssqlStatementTracker {
 // `doneInProc`), so where the driver emits a top-level `done` the adapter reads it
 // directly and drops `doneInProc` entirely.
 //
-// The adapter submits via `query()` (sp_executesql), where tedious emits NO top-level
-// `done` — every statement, and every DML inside a trigger, arrives as `doneInProc`.
-// SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's own,
-// so the LAST numeric `doneInProc` count before `doneProc` is the top-level statement's
-// count. The adapter therefore remembers the last `doneInProc` and flushes it on
-// `doneProc` only when no top-level `done` was seen: the trigger's counts are dropped
-// (not summed), and the statement's own count survives. A NOCOUNT statement carries no
-// COUNT flag, so tedious reports `undefined` for it and it is ignored here exactly as
-// mssql's `rowsaffected` ignores it.
+// The adapter submits parameterless statements via `batch()` (execSqlBatch), where
+// tedious emits one top-level `done` per statement — a multi-statement batch therefore
+// reports EACH statement's own count, in order, and a trigger's nested DML still arrives
+// as `doneInProc` (dropped below). Parameterised statements go through `query()`
+// (sp_executesql): batch() would inline each parameter as a `declare ...; select @p =`
+// statement and inject a spurious recordset, so the driver keeps `:name` bindings through
+// `input()` instead. Under sp_executesql tedious emits NO top-level `done` — every
+// statement, and every DML inside a trigger, arrives as `doneInProc`, with the `more`
+// flag always true (only the trailing `doneProc` clears it), so the levels cannot be told
+// apart. SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's
+// own, so for a SINGLE statement the LAST numeric `doneInProc` count before `doneProc` is
+// the statement's own count. The adapter therefore remembers the last `doneInProc` and
+// flushes it on `doneProc` only when no top-level `done` was seen: the trigger's counts
+// are dropped (not summed) and the single statement's own count survives. A multi-statement
+// sp_executesql batch cannot be decomposed reliably (its `doneInProc` stream is
+// indistinguishable from trigger+statement), so it is deliberately NOT reported as a batch
+// total — an undercounted or wrong total is worse than reporting nothing. A NOCOUNT
+// statement carries no COUNT flag, so tedious reports `undefined` for it and it is ignored
+// here exactly as mssql's `rowsaffected` ignores it.
 //
 // The tedious request is stored on the mssql Request under `_currentRequest` only once
-// it is assigned after acquire — i.e. after the adapter has already handed query() to the
-// driver — so the adapter hooks `_setCurrentRequest` and attaches the listeners at the
-// exact moment the request appears, before any token streams. If `_setCurrentRequest` is
-// missing (a test double, or a driver that changed shape) no count can be produced and
+// it is assigned after acquire — i.e. after the adapter has already handed query()/batch()
+// to the driver — so the adapter hooks `_setCurrentRequest` and attaches the listeners at
+// the exact moment the request appears, before any token streams. If `_setCurrentRequest`
+// is missing (a test double, or a driver that changed shape) no count can be produced and
 // `cb` is never called: the caller then reports no rowsAffected rather than a sum that
 // may include nested statements.
 function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void): void {
@@ -564,13 +574,20 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				settle()
 			})
 
-			// The request is an EventEmitter, but query() also returns a promise: in
+			// The request is an EventEmitter, but query()/batch() also return a promise: in
 			// streaming mode the driver can reject that promise without ever emitting
 			// 'error', and an ignored rejection would strand the call (no finish). The
 			// settle is guarded by `done`, so a later 'error'/'done' cannot double-fire.
 			// Mocks using the callback-only shape return undefined - guard the chain.
 			try {
-				request.query(q)?.catch((err: unknown) => {
+				// Parameterless SQL runs as a plain batch so the driver emits one top-level
+				// `done` per statement (see onTopLevelDone): a multi-statement batch reports
+				// each statement's count in order, where sp_executesql (query()) would only
+				// ever deliver the last doneInProc. Parameters still require query(): batch()
+				// would inline them as declare/select statements that inject spurious
+				// recordsets, breaking the recordset/row/rowsaffected discriminator.
+				const submit = params.length === 0 ? request.batch(q) : request.query(q)
+				submit?.catch((err: unknown) => {
 					// The request may already have finished via 'error'/'done'/abort before this
 					// rejection landed: settle() guards the finish publication (and, with
 					// stop=true, the hard-stop), so skip the whole tail once settled rather than
@@ -1010,8 +1027,14 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// (before 'done' frees the connection); rejecting here would run the
 						// rollback below on a connection the failed request still holds. Record
 						// it and let the 'done' listener reject once the connection is free.
+						// Parameterless SQL runs as a plain batch so the driver emits one
+						// top-level `done` per statement (see onTopLevelDone): a multi-statement
+						// batch reports each statement's count, where sp_executesql (query())
+						// would only deliver the last doneInProc. Parameters still require
+						// query(): batch() would inline them as declare/select statements that
+						// inject spurious recordsets, breaking the tracker.
 						try {
-							req.query(q).catch((err) => { error.err = err; armWatchdog() })
+							(params.length === 0 ? req.batch(q) : req.query(q)).catch((err) => { error.err = err; armWatchdog() })
 						} catch (err) {
 							// A synchronous throw from query() means the request never started (a
 							// driver validation error before send): no 'done' will ever arrive, so

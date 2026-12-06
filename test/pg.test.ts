@@ -1601,3 +1601,66 @@ test('pg: connectTimeout bounds an admitted connect and returns the late client 
 	assert.equal(released, 1)
 	assert.equal(releasedArg, false, 'release(false) returns the client to the pool, not dropped')
 })
+
+
+// scan-20261206-0001 #11: form feed is PostgreSQL whitespace, but the BEGIN ATOMIC
+// detection used only [ \t\r\n], so a body written `BEGIN\fATOMIC ... END` (or a form
+// feed before CREATE) was not recognised: the body's ';' split the statement and the closing
+// END was isolated as a transaction END. The whole DDL must parse as ONE statement and reach
+// the driver.
+test('pg: BEGIN ATOMIC with form-feed separators is a single statement (#11)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		// form feed between BEGIN and ATOMIC
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN\fATOMIC SELECT 1; SELECT 2; END',
+		// form feed as leading whitespace before CREATE
+		'\fCREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
+// scan-20261206-0001 #12: the quoted-name guard required whitespace before the opening
+// quote, but PostgreSQL does not - the quote itself is the token boundary. SET/RESET with the
+// name flush against the keyword (`SET"standard_conforming_strings"`,
+// `SET SESSION"standard_conforming_strings"`, `RESET"standard_conforming_strings"`) must be
+// rejected too, or a direct change of the pinned mode slips past the guard.
+test('pg: SET/RESET of the pinned parameter with no space before the quoted name is rejected (#12)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'SET"standard_conforming_strings" = off',
+		'SET"standard_conforming_strings"=off',
+		'SET SESSION"standard_conforming_strings" = off',
+		'SET local"standard_conforming_strings" TO off',
+		'RESET"standard_conforming_strings"',
+		'RESET session"standard_conforming_strings"',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	assert.equal(connected, 0, 'the guard rejects before connect() is ever reached')
+})

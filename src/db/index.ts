@@ -252,7 +252,11 @@ export class DbConnection {
 	// Concurrent callers share one in-flight ping, so a burst after an idle does not fire
 	// one ping per call. The caller's signal only cuts short THIS caller's wait on the
 	// shared ping - the ping itself is not cancelled, other callers may still be waiting.
-	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal, startProbe = true): Promise<void> {
+	// waitBudgetMs (set only for an explicit ping, which passes its own firstDataTimeoutMs)
+	// bounds THIS waiter's join on the shared ping: the ping must not sit out the shared
+	// ping's full deadline plus its condemnation confirmation, so the budget expires the
+	// join early while the ping itself keeps running for the other waiters.
+	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal, startProbe = true, waitBudgetMs?: number): Promise<void> {
 		// An already-aborted caller must not start the ping (it has already given up on the
 		// query) nor wait out a shared one - execStream re-checks the signal right after and
 		// ends the call as aborted. Checked first so a cancelled request does not even warm
@@ -300,25 +304,52 @@ export class DbConnection {
 		// An explicit ping (startProbe=false) must not start a fresh probe; without a
 		// shared one in flight there is nothing to await.
 		if (!p) return
-		if (!signal) { await p; return }
-		// The listener is removed on both exits so a long-lived signal reused across queries
-		// (e.g. an application shutdown signal) does not accumulate abort listeners. onAbort
-		// (addAbortListener) also prevents a previously-registered listener on the same signal
-		// from blocking this wait with stopImmediatePropagation().
-		await new Promise<void>((resolve, reject) => {
-			// Re-check aborted inside the synchronous executor: the ping's own synchronous
-			// adapter call above could have aborted the external signal after the check at the
-			// top of this method but before this listener was registered, and addEventListener
-			// does not deliver an abort that already happened.
-			if (signal.aborted) { resolve(); return }
-			const off = onAbort(signal, resolve)
-			p.then(
-				() => { off(); resolve() },
-				// An unconfirmed condemnation must fail THIS caller, not just the next query:
-				// it is the one outcome the ping does not swallow (see _runLivenessPing).
-				(err) => { off(); reject(err) },
-			)
-		})
+		// Join the in-flight ping. The join settles when the shared ping does, or when the
+		// caller's signal aborts. For an explicit ping carrying its own first-phase budget
+		// (waitBudgetMs) the join is additionally raced against that budget so the ping is
+		// bounded by firstDataTimeoutMs instead of the shared ping's full deadline plus its
+		// condemnation confirmation; when the budget wins, only THIS waiter lets go early and
+		// the shared ping keeps running for the other waiters.
+		const join = ((): Promise<void> => {
+			if (!signal) return p.then(() => {})
+			return new Promise<void>((resolve, reject) => {
+				// Re-check aborted inside the synchronous executor: the ping's own synchronous
+				// adapter call above could have aborted the external signal after the check at the
+				// top of this method but before this listener was registered, and addEventListener
+				// does not deliver an abort that already happened.
+				if (signal.aborted) { resolve(); return }
+				// The listener is removed on both exits so a long-lived signal reused across
+				// queries (e.g. an application shutdown signal) does not accumulate abort
+				// listeners. onAbort (addAbortListener) also prevents a previously-registered
+				// listener on the same signal from blocking this wait with
+				// stopImmediatePropagation().
+				const off = onAbort(signal, resolve)
+				p.then(
+					() => { off(); resolve() },
+					// An unconfirmed condemnation must fail THIS caller, not just the next query:
+					// it is the one outcome the ping does not swallow (see _runLivenessPing).
+					(err) => { off(); reject(err) },
+				)
+			})
+		})()
+		if (waitBudgetMs !== undefined && waitBudgetMs > 0) {
+			// The budget bounds only THIS waiter's join, never the shared ping itself: the
+			// timer races the join and, when it wins, only this caller lets go early while the
+			// ping keeps running for the other waiters. The timer is cleared on either outcome
+			// so a large budget (a long ping deadline) does not leave a dangling timer behind
+			// after the shared ping already settled.
+			let budgetTimer: ReturnType<typeof setTimeout> | undefined
+			await Promise.race([
+				join,
+				new Promise<void>((resolve) => {
+					budgetTimer = setTimeout(resolve, waitBudgetMs)
+					budgetTimer.unref?.()
+				}),
+			])
+			if (budgetTimer) clearTimeout(budgetTimer)
+		} else {
+			await join
+		}
 	}
 
 	// The ping runs straight through the adapter (not through execStream) so it cannot
@@ -595,7 +626,11 @@ export class DbConnection {
 	}
 
 	private async _execStream(query: string, params: TDbParam[], callback: (event: TDbStreamEvent) => void, options?: TExecOptions, startProbe = true): Promise<void> {
-		const firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		// The caller's requested first-phase deadline, before the shared-probe wait may deduct
+		// from it (see the liveness block below). `let` because an explicit ping that joins a
+		// shared auto-probe passes only its unspent budget on to its own query.
+		let firstTimeout = timeoutOption(options?.firstDataTimeoutMs, FIRST_DATA_TIMEOUT_MS)
+		const requestedFirstTimeout = firstTimeout
 		const idleTimeout  = timeoutOption(options?.idleTimeoutMs, NEXT_ROW_TIMEOUT_MS)
 		// Validate the silence deadlines first, before any driver is loaded: a negative,
 		// NaN or infinite value would otherwise fire at once (or never) instead of failing
@@ -680,7 +715,17 @@ export class DbConnection {
 			// the client noticing (half-open), and the real query would otherwise hang until
 			// its silence deadline. The ping tears such a socket down so the query runs on a
 			// fresh one. Skipped when the caller already aborted.
-			await this._ensureLiveness(adapter, signal, startProbe)
+			const livenessStart = performance.now()
+			await this._ensureLiveness(adapter, signal, startProbe, startProbe ? undefined : firstTimeout)
+			// An explicit ping (startProbe=false) that joined a shared auto-probe waited with its
+			// own first-phase budget as the bound; deduct the time actually spent waiting so the
+			// ping query itself only gets the unspent remainder. The shared probe keeps running
+			// for the other waiters (see _ensureLiveness). Math.ceil over-counts the elapsed wait
+			// so the query never receives more deadline than truly remains.
+			if (!startProbe) {
+				const waited = performance.now() - livenessStart
+				firstTimeout = Math.max(0, firstTimeout - Math.ceil(waited))
+			}
 			// The epoch the query's own outcome is compared against when deciding whether its
 			// success may clear the suspicion (a suspicion raised later must not be erased).
 			const startEpoch = this._suspectEpoch
@@ -690,6 +735,25 @@ export class DbConnection {
 			// never launched, so the surrounding finally releases the slot).
 			if (signal?.aborted) {
 				invokeConsumer(callback, { kind: 'finish', error: abortError(safeReason(signal)) }, () => {})
+				return
+			}
+			// The explicit ping's first-phase budget was fully consumed waiting on the shared
+			// probe: fail now with a first-data timeout instead of running the ping query with a
+			// zero (disarmed) deadline, which would hang on a half-open socket. Guarded by
+			// requestedFirstTimeout > 0 because firstDataTimeoutMs: 0 means "no deadline" and
+			// must not be turned into an instant timeout.
+			if (!startProbe && requestedFirstTimeout > 0 && firstTimeout === 0) {
+				settled = true
+				const budgetError: TDbError = {
+					message: `timeout: no data from the database within ${humanMs(requestedFirstTimeout)} after the query was sent`,
+					kind: 'timeout',
+					code: 'TIMEOUT',
+				}
+				invokeConsumer(callback, { kind: 'finish', error: budgetError }, () => {})
+				// Mirror the normal timeout bookkeeping (a timeout leaves the connection suspect
+				// and advances the idle clock), wrapped like the inner finally's _markUsed so a
+				// throw cannot break the structural slot guarantee in the surrounding finally.
+				try { this._markUsed(budgetError, startEpoch) } catch { /* never break the structural slot guarantee */ }
 				return
 			}
 			const abort = new AbortController()

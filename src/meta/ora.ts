@@ -271,7 +271,7 @@ export const oraCatalog: CatalogAdapter = {
 			queryRows(
 				db,
 				`SELECT c.column_id AS position, c.column_name AS name,
-				        c.data_type AS data_type, c.data_type_owner AS data_type_owner, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
+				        c.data_type AS data_type, c.data_type_owner AS data_type_owner, c.data_type_mod AS data_type_mod, c.char_length AS char_len, c.char_used AS char_used, c.data_length AS data_length,
 				        c.data_precision AS num_precision, c.data_scale AS num_scale,
 				        c.nullable AS nullable, c.data_default AS default_value, c.virtual_column AS virtual_column,
 				        cc.comments AS obj_comment
@@ -317,7 +317,11 @@ export const oraCatalog: CatalogAdapter = {
 			// Пользовательский тип (DATA_TYPE_OWNER не NULL): квалифицируем владельца и имя
 			// отдельным SQL-экранированием, чтобы "A.B"."C" и "A"."B.C" не сливались в один
 			// A.B.C. Встроенный тип — в нижнем регистре; классификация ниже опирается на него.
-			const dataType = typeOwner != null ? (typeOwner ? `${qid(typeOwner)}.${qid(rawType)}` : qid(rawType)) : rawType.toLowerCase()
+			const qualified = typeOwner != null ? (typeOwner ? `${qid(typeOwner)}.${qid(rawType)}` : qid(rawType)) : rawType.toLowerCase()
+			// Колонка REF хранит имя объектного типа в DATA_TYPE, а признак ссылки — отдельно
+			// в DATA_TYPE_MOD ('REF'). Без префикса REF-колонка получила бы тот же dataType,
+			// что и колонка, хранящая объект напрямую, поэтому добавляем REF перед именем типа.
+			const dataType = S(r, 'data_type_mod')?.trim().toUpperCase() === 'REF' ? `REF ${qualified}` : qualified
 			const scale = N(r, 'num_scale')
 			const cat = typeCategory('ora', dataType, scale)
 			const charUsed = S(r, 'char_used')

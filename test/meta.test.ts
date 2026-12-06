@@ -605,6 +605,91 @@ test('meta ora: describeTable без схемы при нескольких вл
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #14–#17 (scan-20261206-0001).
+// ---------------------------------------------------------------------------
+
+// #14: колонка REF хранит имя объектного типа в DATA_TYPE, а признак ссылки — отдельно в
+// DATA_TYPE_MOD ('REF'). Без префикса REF-колонка получила бы тот же dataType, что и
+// колонка, хранящая объект напрямую, поэтому REF добавляется перед именем типа.
+test('meta ora: REF-колонка получает префикс REF перед квалифицированным именем типа', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ position: 1, name: 'OBJ', data_type: 'PERSON_T', data_type_owner: 'APP', data_type_mod: null, char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', obj_comment: null },
+			{ position: 2, name: 'REF_C', data_type: 'PERSON_T', data_type_owner: 'APP', data_type_mod: 'REF', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', obj_comment: null },
+		],
+		[],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, '"APP"."PERSON_T"')
+	assert.equal(r.result.columns[1]!.dataType, 'REF "APP"."PERSON_T"')
+	assert.ok(sqlLog[2]!.includes('data_type_mod AS data_type_mod'))
+})
+
+// #15: standalone DEFAULT (CREATE DEFAULT … AS 0;) — sys.sql_modules хранит определение
+// вместе с терминатором ';', и при подстановке в DEFAULT хвостовой ';' давал бы невалидный
+// DDL. Терминатор срезается только как отдельный SQL-токен вне строк и комментариев;
+// перевод строки после однострочного комментария сохраняется.
+test('meta mssql: standalone DEFAULT срезает завершающий терминатор «;»', async () => {
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[
+			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 0;', comment: null },
+			{ position: 2, name: 'B', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42 -- x\n;', comment: null },
+			{ position: 3, name: 'C', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: "CREATE DEFAULT dbo.d AS 'a;b';", comment: null },
+		],
+		[],
+	])
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '0')
+	assert.equal(r.result.columns[1]!.defaultValue, '42 -- x\n')
+	assert.equal(r.result.columns[2]!.defaultValue, "'a;b'")
+})
+
+// #16: CAST(ep.value AS nvarchar(4000)) молча обрезал бы комментарий длиннее 4000 символов —
+// читаем ep.value как nvarchar(max) во всех четырёх запросах (describeTable: head + cols).
+test('meta mssql: describeTable читает комментарии как nvarchar(max)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ position: 1, name: 'C1', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[0]!.includes('nvarchar(max)') && !sqlLog[0]!.includes('nvarchar(4000)'))
+	assert.ok(sqlLog[1]!.includes('nvarchar(max)') && !sqlLog[1]!.includes('nvarchar(4000)'))
+})
+
+// #16 (listTables/listViews): те же два запроса тоже читают комментарий без обрезки.
+test('meta mssql: listTables/listViews читают комментарии как nvarchar(max)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [[], []], sqlLog)
+	await mssqlCatalog.listTables(db, {})
+	await mssqlCatalog.listViews(db, {})
+	for (const sql of sqlLog) {
+		assert.ok(sql.includes('nvarchar(max)'), sql)
+		assert.ok(!sql.includes('nvarchar(4000)'), sql)
+	}
+})
+
+// #17: модификатор внутри кавычек — часть имени пользовательского типа. «"char"(3)» (и его
+// массив «"char"(3)[]») не должен превращаться во встроенный «"char"» и получать string:
+// обработка quoted-имени идёт ДО снятия модификатора и нормализации пробелов.
+test('meta pg: quoted-тип «"char"(3)» классифицируется как other, а не string', () => {
+	assert.equal(typeCategory('pg', '"char"'), 'string')
+	assert.equal(typeCategory('pg', '"char"[]'), 'string')
+	assert.equal(typeCategory('pg', '"char"(3)'), 'other')
+	assert.equal(typeCategory('pg', '"char"(3)[]'), 'other')
+	assert.equal(typeCategory('pg', 'char(3)'), 'string')
+	assert.equal(typeCategory('pg', 'character(20)'), 'string')
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

@@ -171,6 +171,7 @@ class RejectingRequest extends EventEmitter {
 	stream = false
 	input(): void {}
 	query(): Promise<never> { return Promise.reject(new Error('stream boom')) }
+	batch(): Promise<never> { return Promise.reject(new Error('stream boom')) }
 }
 
 test('mssql: a rejected streaming query promise still ends the call with one finish', async () => {
@@ -212,6 +213,7 @@ test('mssql: a late query() rejection after done does not close again or emit a 
 		stream = false
 		input(): void {}
 		query(): Promise<never> { queryEntered(); return queryPromise }
+		batch(): Promise<never> { queryEntered(); return queryPromise }
 	}
 	const req = new ControlledRequest()
 	let closes = 0

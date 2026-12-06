@@ -94,12 +94,69 @@ function defaultExpression(def: string): string {
 			// Только пробельный префикс после AS: хвост выражения сохраняется, чтобы
 			// завершающий перевод строки после однострочного комментария («-- …») не был
 			// срезан и следующий токен DDL не попал в комментарий.
-			return def.slice(i + 2).trimStart()
+			return stripTrailingSemicolon(def.slice(i + 2).trimStart())
 		} else {
 			i++
 		}
 	}
 	return def
+}
+
+// Удаляет завершающий ';' — отдельный SQL-токен вне строк и комментариев. sys.sql_modules
+// хранит определение `CREATE DEFAULT … AS <expr>;` вместе с терминатором, и при подстановке
+// выражения в DEFAULT хвостовой ';' давал бы невалидный DDL. Сканируем весь хвост с учётом
+// строковых литералов и комментариев, запоминаем последний ';' вне строк/комментариев и
+// срезаем его, только если после него идут одни пробелы. Пробелы и переводы строк перед ';'
+// (в т.ч. перевод строки после однострочного комментария «-- …») сохраняются.
+function stripTrailingSemicolon(expr: string): string {
+	let i = 0
+	const n = expr.length
+	let lastSemi = -1
+	while (i < n) {
+		const ch = expr[i]!
+		if (ch === "'") {
+			i++
+			while (i < n) {
+				if (expr[i] === "'") {
+					if (expr[i + 1] === "'") { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if (ch === '[' || ch === '"') {
+			const close = ch === '[' ? ']' : '"'
+			i++
+			while (i < n) {
+				if (expr[i] === close) {
+					if (expr[i + 1] === close) { i += 2; continue }
+					i++
+					break
+				}
+				i++
+			}
+		} else if (ch === '-' && expr[i + 1] === '-') {
+			while (i < n && expr[i] !== '\n' && expr[i] !== '\r') i++
+		} else if (ch === '/' && expr[i + 1] === '*') {
+			i += 2
+			let depth = 1
+			while (i < n && depth > 0) {
+				if (expr[i] === '/' && expr[i + 1] === '*') { depth++; i += 2 }
+				else if (expr[i] === '*' && expr[i + 1] === '/') { depth--; i += 2 }
+				else { i++ }
+			}
+		} else if (ch === ';') {
+			lastSemi = i
+			i++
+		} else {
+			i++
+		}
+	}
+	if (lastSemi === -1) return expr
+	// После последнего ';' должны идти только пробелы: иначе это не терминатор, а ';'
+	// внутри выражения (например, после него комментарий), и срезать его нельзя.
+	if (/^\s*$/.test(expr.slice(lastSemi + 1))) return expr.slice(0, lastSemi)
+	return expr
 }
 
 function columnDefault(r: Record<string, unknown>): string | null {
@@ -126,7 +183,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT s.name AS schema_name, t.name AS name,
-			        CAST(ep.value AS nvarchar(4000)) AS comment
+			        CAST(ep.value AS nvarchar(max)) AS comment
 			 FROM sys.tables t
 			 JOIN sys.schemas s ON s.schema_id = t.schema_id
 			 LEFT JOIN sys.extended_properties ep
@@ -146,7 +203,7 @@ export const mssqlCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT s.name AS schema_name, v.name AS name,
-			        CAST(ep.value AS nvarchar(4000)) AS comment
+			        CAST(ep.value AS nvarchar(max)) AS comment
 			 FROM sys.views v
 			 JOIN sys.schemas s ON s.schema_id = v.schema_id
 			 LEFT JOIN sys.extended_properties ep
@@ -171,7 +228,7 @@ export const mssqlCatalog: CatalogAdapter = {
 			db,
 			// Only the types this API actually describes: an unconstrained sys.objects
 			// lookup reported a stored procedure (type 'P') as an existing table.
-			`SELECT o.object_id AS object_id, o.type AS object_type, s.name AS schema_name, o.name AS object_name, CAST(ep.value AS nvarchar(4000)) AS comment
+			`SELECT o.object_id AS object_id, o.type AS object_type, s.name AS schema_name, o.name AS object_name, CAST(ep.value AS nvarchar(max)) AS comment
 			 FROM sys.objects o
 			 JOIN sys.schemas s ON s.schema_id = o.schema_id
 			 LEFT JOIN sys.extended_properties ep
@@ -201,7 +258,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				        bt.name AS base_type_name,
 				        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
 				        c.is_nullable AS is_nullable, dc.definition AS inline_default, sm.definition AS standalone_default,
-				        CAST(ep.value AS nvarchar(4000)) AS comment
+				        CAST(ep.value AS nvarchar(max)) AS comment
 				 FROM sys.columns c
 				 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 				 LEFT JOIN sys.types bt ON bt.user_type_id = ty.system_type_id

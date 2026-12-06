@@ -61,6 +61,7 @@ class FakeRequest {
 		}
 		this.onQuery?.()
 	}
+	batch(_q: string): void { this.query(_q) }
 }
 
 // The stream must end with exactly one finish carrying the abort error — not silence,

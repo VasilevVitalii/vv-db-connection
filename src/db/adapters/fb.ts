@@ -936,6 +936,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				// Rejecter for the tracked exec() promises still in flight at teardown time.
 				let rejectInFlight!: (error: TDbError) => void
 				const inFlightAbort = new Promise<never>((_, reject) => { rejectInFlight = reject })
+			// rejectInFlight() rejects inFlightAbort at teardown; if the callback threw
+			// before any exec() ran, no trackedExec race has subscribed to it yet, so the
+			// rejection would be unhandled and crash the process on unhandledRejection.
+			// The no-op catch keeps it observed (mirrors abortPromise above); an awaiting
+			// caller still receives the rejection through its own race result.
+			inFlightAbort.catch(() => {})
 				const exec = async (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
 					if (closed) throw toDbError(new Error('fb: transaction is closed; exec cannot be used after the callback returns'), 'tx')
 					if (signal.aborted) throw abortError(signal.reason)

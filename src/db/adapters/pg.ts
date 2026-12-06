@@ -165,15 +165,22 @@ function splitStatements(boundary: string): string[] {
 	// and the lookbehind stops an identifier that merely ends in the keyword (weekend, atbegin):
 	// `weekend` must not close a body early and `atbegin atomic` must not open a phantom one.
 	const ident = String.raw`[A-Za-z0-9_$\x80-\u{10FFFF}]`
+	// PostgreSQL treats exactly these as whitespace: space, tab, newline, carriage
+	// return and form feed. Form feed was the one the previous `[ \t\r\n]` classes
+	// missed, so a routine header/body written with it as the separator was not
+	// recognised - the body's ';' split the statement and its END was then read as the
+	// transaction END. One shared class keeps the header and body in agreement (#11).
+	const ws = String.raw`[ \t\n\r\f]`
+
 	// A BEGIN ATOMIC only opens a routine body where a CREATE FUNCTION / CREATE PROCEDURE
 	// header precedes it. The prefix up to the match is code only (atoms were flattened to
 	// 'x'/' ' by toBoundaryText) and cannot contain a ';' (one would have closed the statement
 	// first), so testing it for a CREATE-routine header is exact. Keyword boundaries use the
 	// same ident class as the scanner below: CREATE/FUNCTION/PROCEDURE must be whole tokens,
 	// never the prefix/suffix of a longer identifier.
-	const CREATE_ROUTINE = new RegExp(`^[ \	\\r\\n]*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
+	const CREATE_ROUTINE = new RegExp(`^${ws}*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
 	const re = new RegExp(
-		`(?<!${ident})BEGIN[ \	\\r\\n]+ATOMIC(?!${ident})` +
+		`(?<!${ident})BEGIN${ws}+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
 		`|(?<!${ident})CASE(?!${ident})` +
 		`|(?<!${ident})END(?!${ident})` +
@@ -263,14 +270,14 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// SET/SESSION/LOCAL and the quoted name are all matched ASCII case-insensitively:
 		// PostgreSQL accepts any casing of the keyword and resolves the quoted GUC name without
 		// regard to case, so `SET "STANDARD_CONFORMING_STRINGS" = off` is the same parameter.
-		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
 		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
 		// role/database default, which may be off even though the session started with on. ALL
 		// is matched as a whole keyword - a RESET of a different parameter whose name merely
 		// STARTS with "all" (e.g. RESET allocation) is not this and must not be blocked.
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
 		// RESET/SESSION/LOCAL and the quoted name: same ASCII case-insensitivity as SET.
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
 		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
 		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
 		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
