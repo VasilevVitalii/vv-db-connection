@@ -189,6 +189,12 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=int(env.get("SCAN_MAX_TOKENS", "24000")))
     ap.add_argument("--workers", type=int, default=int(env.get("SCAN_WORKERS", "5")),
                     help="сколько участков ревьюить параллельно")
+    ap.add_argument("--chunks", default=None,
+                    help="фильтр участков: подстроки имён через запятую "
+                         "(напр. 'лексер,фасад'); пусто = все")
+    ap.add_argument("--files", default=None,
+                    help="явный список файлов для одного участка (через запятую), "
+                         "перекрывает CHUNKS/--chunks")
     ap.add_argument("--dry-run", action="store_true",
                     help="только собрать участки и показать их размеры, без запросов к API")
     args = ap.parse_args()
@@ -201,7 +207,16 @@ def main():
     findings = _scan.read_if(args.findings) if args.findings else ""
 
     chunk_specs = []
-    for name, paths in CHUNKS:
+    if args.files:
+        specs = [("явные файлы", [f.strip() for f in args.files.split(",") if f.strip()])]
+    else:
+        specs = CHUNKS
+    want = None
+    if args.chunks:
+        want = [s.strip().lower() for s in args.chunks.split(",") if s.strip()]
+    for name, paths in specs:
+        if want and not any(w in name.lower() for w in want):
+            continue
         files = expand_files(project, paths)
         if not files:
             print(f"WARN: участок «{name}» пуст, пропущен", file=sys.stderr)
