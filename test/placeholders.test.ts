@@ -503,3 +503,38 @@ test('Firebird q-quote: a /* inside a newline-delimited literal is not a comment
 	assert.equal(maskBlockComments(sql, { qQuotes: true }).masked, sql)
 })
 
+// scan-20261206-0006 #4: the SIMILAR TO pair was recognised only between two ADJACENT regex
+// matches, and a line comment is itself a match - so in `SIMILAR -- c\n TO :pattern` the
+// SIMILAR branch peeked for TO within a slice that ended at the comment, saw none, and TO was
+// then read as an ordinary word (not an operand keyword), leaving :pattern unsubstituted. The
+// unfinished SIMILAR now survives across match boundaries: comments are skipped as whitespace
+// and only a real TO completes the operator.
+test('pg: SIMILAR TO split by a line comment still completes the operator', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' SIMILAR -- коммент\n TO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' SIMILAR -- коммент\n TO @pattern]")
+	// No space between the comment's newline and TO: the operator still completes.
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' SIMILAR -- c\nTO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' SIMILAR -- c\nTO @pattern]")
+	// NOT SIMILAR TO across a comment too.
+	assert.equal(mapPlaceholders("SELECT ARRAY['abc' NOT SIMILAR -- c\n TO :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['abc' NOT SIMILAR -- c\n TO @pattern]")
+})
+
+// scan-20261206-0006 #4: the pending SIMILAR must reset on any significant token that is not
+// TO, or a later TO would wrongly complete it. A string literal is significant: SIMILAR is
+// then a value, and a :name after the string is a slice upper bound (a column), not a bind.
+test('pg: a pending SIMILAR does not complete across a significant non-TO token', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY['a' SIMILAR 'x' :hi]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY['a' SIMILAR 'x' :hi]")
+	// Without a TO, SIMILAR is a value: the :hi after it is a slice upper bound, not a bind.
+	assert.equal(mapPlaceholders('SELECT ARRAY[similar :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[similar :hi]')
+})
+
+// scan-20261206-0006 #5: toUpperCase() applies Unicode case mapping, but PostgreSQL keywords
+// are ASCII-only. A column named `lıke` (Turkish dotless ı) folded to `LIKE`, so the slice
+// upper bound `hi` in `arr[lıke:hi]` was misread as an operand and wrongly substituted.
+// Keywords are now compared ASCII-only (keywordOf), so a non-ASCII token never equals one.
+test('pg: a non-ASCII identifier is never an ASCII keyword (lıke ≠ LIKE)', () => {
+	assert.equal(mapPlaceholders('SELECT arr[lıke:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[lıke:hi]')
+	// Same guard for the SIMILAR lookalike: `sımılar` must not start the SIMILAR TO operator.
+	assert.equal(mapPlaceholders('SELECT arr[sımılar:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[sımılar:hi]')
+	// A real (ASCII) LIKE still precedes an operand: the bind after it fires.
+	assert.equal(mapPlaceholders('SELECT ARRAY[name LIKE :p]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[name LIKE @p]')
+})
+

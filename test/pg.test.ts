@@ -1638,6 +1638,41 @@ test('pg: BEGIN ATOMIC with form-feed separators is a single statement (#11)', a
 	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
 })
 
+// scan-20261206-0006 #12: vertical tab is PostgreSQL whitespace, but the BEGIN ATOMIC
+// detection's whitespace class still lacked it, so a body written `BEGIN\vATOMIC ... END`
+// (or a vertical tab before CREATE) was not recognised: the body's ';' split the statement
+// and the closing END was isolated as a transaction END. The whole DDL must parse as ONE
+// statement and reach the driver.
+test('pg: BEGIN ATOMIC with vertical-tab separators is a single statement (#12)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		// vertical tab between BEGIN and ATOMIC
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN\vATOMIC SELECT 1; SELECT 2; END',
+		// vertical tab as leading whitespace before CREATE
+		'\vCREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
 // scan-20261206-0001 #12: the quoted-name guard required whitespace before the opening
 // quote, but PostgreSQL does not - the quote itself is the token boundary. SET/RESET with the
 // name flush against the keyword (`SET"standard_conforming_strings"`,

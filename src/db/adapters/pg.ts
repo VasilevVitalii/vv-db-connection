@@ -213,11 +213,13 @@ function splitStatements(boundary: string): string[] {
 	// `weekend` must not close a body early and `atbegin atomic` must not open a phantom one.
 	const ident = String.raw`[A-Za-z0-9_$\x80-\u{10FFFF}]`
 	// PostgreSQL treats exactly these as whitespace: space, tab, newline, carriage
-	// return and form feed. Form feed was the one the previous `[ \t\r\n]` classes
-	// missed, so a routine header/body written with it as the separator was not
+	// return, form feed and vertical tab. Form feed was the one the previous
+	// `[ 	\r\n]` classes missed, and vertical tab was still missing after that fix,
+	// so a routine header/body written with either as the separator was not
 	// recognised - the body's ';' split the statement and its END was then read as the
-	// transaction END. One shared class keeps the header and body in agreement (#11).
-	const ws = String.raw`[ \t\n\r\f]`
+	// transaction END. One shared class keeps the header and body in agreement
+	// (#11, #12).
+	const ws = String.raw`[ 	\n\r\f\v]`
 
 	// A BEGIN ATOMIC only opens a routine body where a CREATE FUNCTION / CREATE PROCEDURE
 	// header precedes it. The prefix up to the match is code only (atoms were flattened to

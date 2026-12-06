@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import sql from 'mssql'
@@ -44,6 +44,20 @@ async function bounded<T>(p: Promise<T>, what: string): Promise<T> {
 	} finally {
 		realClearTimeout(timer)
 	}
+}
+
+// The @@TRANCOUNT probe the adapter runs on the transaction's own connection right before
+// COMMIT (scan-20261206-0004 #9). Since scan-20261206-0006 #8 the adapter refuses COMMIT
+// unless the probe CONFIRMS level 1, so every test whose transaction commits must answer the
+// probe with 1. Without this mock the real query() fails against the fake connection and the
+// adapter (correctly) tears the session down instead of committing — which would fail tests
+// that model a clean transaction. Tests that exercise the probe itself (its timeout, a
+// failed read, a missing value, or a non-1 level) mock query() directly instead.
+function mockTranCountOne(t: TestContext): void {
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) return Promise.resolve({ recordset: [{ __vv_trancount: 1 }], rowsAffected: [1] })
+		throw new Error(`unexpected query(): ${cmd}`)
+	})
 }
 
 test('execTxDynamic tears the pool down when the deadline fires during connect', async (t) => {
@@ -332,6 +346,7 @@ test('execTxDynamic reports a commit failure as kind tx', async (t) => {
 	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.reject(new Error('commit failed')) })
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async () => {}), 'the commit failure to settle')
 
@@ -366,6 +381,7 @@ test('execTxDynamic exec returns rowsAffected for a DML statement', async (t) =>
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	let affected: number | undefined
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
@@ -406,6 +422,7 @@ test('execTxDynamic tx rowsAffected stays unset for a SELECT-only batch', async 
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	// Return the count as the transaction result: a closure variable starts undefined, so
 	// it would not catch a transaction that failed before the callback even ran.
@@ -444,6 +461,7 @@ test('execTxDynamic tx rowsAffected reports 0 for a DML that touched no rows', a
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('UPDATE t SET x = 1; SELECT 1', [])).rowsAffected
@@ -483,6 +501,7 @@ test('execTxDynamic tx rowsAffected survives a NOCOUNT-suppressed SELECT', async
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
@@ -523,6 +542,7 @@ test('execTxDynamic tx rowsAffected reports the DML count when it coincides with
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('SELECT v FROM t; UPDATE b SET x = 2', [])).rowsAffected
@@ -567,6 +587,7 @@ test('execTxDynamic tx rowsAffected stays unset for an ambiguous NOCOUNT-suppres
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
@@ -602,6 +623,7 @@ test('execTxDynamic tx rowsAffected ignores a trigger DML counter', async (t) =>
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('UPDATE t SET x = 1', [])).rowsAffected
@@ -637,7 +659,8 @@ test('execTxDynamic tx rowsAffected sums every DML statement, not just the last'
 			})
 		})
 	})
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) return Promise.resolve({ recordset: [{ __vv_trancount: 1 }], rowsAffected: [1] })
 		// The pre-fix sp_executesql stream: both statements conflated into doneInProc.
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -675,7 +698,8 @@ test('execTxDynamic tx rowsAffected omits the partial count of a parameterised m
 	})
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
-	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request) {
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) return Promise.resolve({ recordset: [{ __vv_trancount: 1 }], rowsAffected: [1] })
 		// The sp_executesql stream: both statements conflated into doneInProc.
 		return new Promise((resolve) => {
 			setImmediate(() => {
@@ -731,6 +755,7 @@ test('execTxDynamic tx rowsAffected survives a NOCOUNT SELECT whose own done clo
 		})
 	})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async (exec) => {
 		return (await exec('SET NOCOUNT ON; SELECT v FROM t; SET NOCOUNT OFF; UPDATE b SET x = 2', [])).rowsAffected
@@ -751,6 +776,7 @@ test('execTxDynamic returns the callback value as result', async (t) => {
 	t.mock.method(sql.Transaction.prototype, 'commit', () => Promise.resolve())
 	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	const r = await bounded(adapter.execTxDynamic(async () => 42), 'the callback-value transaction to settle')
 
@@ -1962,6 +1988,7 @@ test('an external abort during the COMMIT fallback does not close the pool twice
 	const setT = t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { watchdog = fn; return { fn } })
 	const clearT = t.mock.method(globalThis, 'clearTimeout', () => {})
 
+	mockTranCountOne(t)
 	const adapter = new MssqlAdapter(conn)
 	external = new AbortController()
 	const p = adapter.execTxDynamic(async () => {}, undefined, external.signal)
@@ -2122,4 +2149,78 @@ test('execTxDynamic tears down and fails before COMMIT when the @@TRANCOUNT prob
 		clearT.mock.restore()
 	}
 	if (failed) throw caught
+})
+
+// scan-20261206-0006 #8 (regression): a failed @@TRANCOUNT read used to fall back to 1 and
+// let COMMIT through. A COMMIT over an unverified level is dangerous: at nesting level 2 SQL
+// Server would decrement 2 -> 1 without committing the callback's work, and the closing
+// session would roll it back AFTER success was reported. A failed read is NOT evidence that
+// the level is 1 — the transaction must end WITHOUT COMMIT (teardown + tx error).
+test('execTxDynamic refuses COMMIT when the @@TRANCOUNT probe errors', async (t) => {
+	let destroyed = 0
+	let closed = 0
+	let commits = 0
+
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => { closed += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() { destroyed += 1 } } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	// The pre-COMMIT @@TRANCOUNT probe fails with a driver error: no usable value comes back.
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) {
+			return Promise.reject(new Error('connection lost'))
+		}
+		return Promise.resolve({ recordset: undefined, rowsAffected: [0] } as never)
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async () => 'success'), 'the failed-probe refusal to settle')
+
+	assert.equal(r.ok, false, 'success must not be reported over an unverifiable nesting level')
+	if (r.ok) return
+	assert.equal(r.error.kind, 'tx', 'the refusal is a transaction error')
+	assert.match(r.error.message, /@@TRANCOUNT/, 'the error names the failed @@TRANCOUNT check')
+	assert.equal(commits, 0, 'COMMIT must not be sent when the probe did not confirm level 1')
+	assert.equal(destroyed, 1, 'the session socket must be destroyed so the uncommitted work rolls back')
+	assert.equal(closed, 1, 'the dedicated pool must be closed')
+})
+
+// scan-20261206-0006 #8: a probe that answers WITHOUT a usable @@TRANCOUNT value (an empty
+// recordset) must also refuse COMMIT — the old adapter read the missing value as 1 and
+// committed. Only a CONFIRMED 1 allows COMMIT.
+test('execTxDynamic refuses COMMIT when the @@TRANCOUNT probe returns no usable value', async (t) => {
+	let destroyed = 0
+	let closed = 0
+	let commits = 0
+
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => { closed += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() { destroyed += 1 } } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	// The pre-COMMIT @@TRANCOUNT probe returns an empty recordset: no row, no usable value.
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) {
+			return Promise.resolve({ recordset: [], rowsAffected: [0] } as never)
+		}
+		return Promise.resolve({ recordset: undefined, rowsAffected: [0] } as never)
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async () => 'success'), 'the missing-value refusal to settle')
+
+	assert.equal(r.ok, false, 'success must not be reported over an unverifiable nesting level')
+	if (r.ok) return
+	assert.equal(r.error.kind, 'tx', 'the refusal is a transaction error')
+	assert.match(r.error.message, /@@TRANCOUNT/, 'the error names the failed @@TRANCOUNT check')
+	assert.equal(commits, 0, 'COMMIT must not be sent when the probe did not confirm level 1')
+	assert.equal(destroyed, 1, 'the session socket must be destroyed so the uncommitted work rolls back')
+	assert.equal(closed, 1, 'the dedicated pool must be closed')
 })

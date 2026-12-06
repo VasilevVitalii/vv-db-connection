@@ -432,7 +432,8 @@ export const fbCatalog: CatalogAdapter = {
 				db,
 				`SELECT rf.RDB$FIELD_POSITION AS field_position, rf.RDB$FIELD_NAME AS name,
 				        f.RDB$FIELD_TYPE AS field_type, f.RDB$FIELD_SUB_TYPE AS field_sub_type,
-				        f.RDB$CHARACTER_LENGTH AS char_len, f.RDB$FIELD_PRECISION AS field_precision,
+				        f.RDB$CHARACTER_LENGTH AS char_len, f.RDB$CHARACTER_SET_ID AS charset_id,
+				        f.RDB$FIELD_PRECISION AS field_precision,
 				        f.RDB$FIELD_SCALE AS scale, f.RDB$DIMENSIONS AS dimensions,
 				        COALESCE(rf.RDB$NULL_FLAG, f.RDB$NULL_FLAG) AS null_flag,
 				        rf.RDB$DEFAULT_SOURCE AS column_default_source,
@@ -505,6 +506,12 @@ export const fbCatalog: CatalogAdapter = {
 			// полного имени с суффиксом массива — иначе char[1:10] потерял бы длину элемента,
 			// а typeCategory('fb', 'integer[]') не распознал бы integer.
 			const elemType = fbDataType(N(r, 'field_type'), N(r, 'field_sub_type'))
+			// RDB$CHARACTER_SET_ID = 1 — OCTETS: CHAR/VARCHAR хранят байты, а не текст, и
+			// потребитель не отличит двоичный столбец от текстового по голому имени типа.
+			// Отражаем OCTETS в объявленном типе и двоичной категории, сохраняя длину.
+			const isChar = elemType === 'char' || elemType === 'varchar'
+			const isOctets = isChar && N(r, 'charset_id') === 1
+			const declaredElem = isOctets ? `${elemType} octets` : elemType
 			// Массив Firebird: границы измерений из RDB$FIELD_DIMENSIONS (по порядку
 			// измерений). Если каталог сообщает RDB$DIMENSIONS > 0, но строк границ нет,
 			// откатываемся к суффиксу «[]» без границ.
@@ -517,11 +524,10 @@ export const fbCatalog: CatalogAdapter = {
 			const fullBounds = bounds.length > 0 && bounds.length === dimsCount
 			const dataType =
 				fullBounds
-					? `${elemType}[${bounds.map((b) => `${b.lower}:${b.upper}`).join(',')}]`
-					: elemType + (dimsCount > 0 ? '[]'.repeat(dimsCount) : '')
-			const cat = typeCategory('fb', elemType)
+					? `${declaredElem}[${bounds.map((b) => `${b.lower}:${b.upper}`).join(',')}]`
+					: declaredElem + (dimsCount > 0 ? '[]'.repeat(dimsCount) : '')
+			const cat = isOctets ? ('binary' as const) : typeCategory('fb', elemType)
 			const fieldScale = N(r, 'scale')
-			const isChar = elemType === 'char' || elemType === 'varchar'
 			const nullFlag = N(r, 'null_flag')
 			const colDefault = DS(r, 'column_default_source')
 			// DEFAULT домена (f.RDB$DEFAULT_SOURCE) действует только для таблиц: колонка

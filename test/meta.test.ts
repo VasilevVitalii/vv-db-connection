@@ -927,6 +927,65 @@ test('meta mssql: standalone DEFAULT с «--» без перевода стро�
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #14–#16 (scan-20261206-0006).
+// ---------------------------------------------------------------------------
+
+// #14: частичный уникальный индекс хранит предикат в pg_index.indpred, а IndexInfo не может
+// его нести (паритет vv-db-mcp) — unique:true без предиката выдал бы индекс за покрывающий
+// всю таблицу. Исключаем частичные индексы из результата.
+test('meta pg: listIndexes исключает частичные индексы (indpred IS NULL)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[]], sqlLog)
+	const r = await pgCatalog.listIndexes(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[0]!.includes('ix.indpred IS NULL'))
+})
+
+// #15: при объявлении триггера на секционированной таблице PostgreSQL клонирует его на
+// секции (tgparentid ≠ 0); NOT t.tgisinternal такие клоны не отсекает, и выгрузка схемы
+// получила бы конфликтующий CREATE TRIGGER на секции. Перечисляем только самостоятельно
+// объявленные триггеры (tgparentid = 0).
+test('meta pg: listTriggers перечисляет только самостоятельно объявленные триггеры (tgparentid = 0)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[]], sqlLog)
+	const r = await pgCatalog.listTriggers(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[0]!.includes('t.tgparentid = 0'))
+})
+
+// #16: CHAR(16) CHARACTER SET OCTETS и текстовый CHAR(16) имели одинаковые метаданные.
+// OCTETS хранит байты, а не текст — отражаем его в объявленном типе и двоичной категории,
+// сохраняя длину.
+test('meta fb: CHAR CHARACTER SET OCTETS — тип «char octets» и двоичная категория', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [
+		[{ relation_name: 'OCT_T', is_view: 0, comment: null }],
+		[
+			{ field_position: 0, name: 'BIN', field_type: 14, field_sub_type: 0, char_len: 16, field_precision: null, scale: null, dimensions: 0, null_flag: 0, column_default_source: null, domain_default_source: null, charset_id: 1, comment: null },
+			{ field_position: 1, name: 'TXT', field_type: 14, field_sub_type: 0, char_len: 16, field_precision: null, scale: null, dimensions: 0, null_flag: 0, column_default_source: null, domain_default_source: null, charset_id: 4, comment: null },
+			{ field_position: 2, name: 'VBIN', field_type: 37, field_sub_type: 0, char_len: 32, field_precision: null, scale: null, dimensions: 0, null_flag: 0, column_default_source: null, domain_default_source: null, charset_id: 1, comment: null },
+		],
+		[],
+		[],
+	], sqlLog)
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'OCT_T' })
+	assert.ok(r.ok)
+	const [bin, txt, vbin] = r.result.columns
+	assert.equal(bin!.dataType, 'char octets')
+	assert.equal(bin!.typeCategory, 'binary')
+	assert.equal(bin!.length, 16)
+	assert.equal(txt!.dataType, 'char')
+	assert.equal(txt!.typeCategory, 'string')
+	assert.equal(txt!.length, 16)
+	assert.equal(vbin!.dataType, 'varchar octets')
+	assert.equal(vbin!.typeCategory, 'binary')
+	assert.equal(vbin!.length, 32)
+	assert.ok(sqlLog[1]!.includes('RDB$CHARACTER_SET_ID'))
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

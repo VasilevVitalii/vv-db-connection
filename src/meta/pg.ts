@@ -395,7 +395,8 @@ export const pgCatalog: CatalogAdapter = {
 			 JOIN pg_namespace n ON n.oid = t.relnamespace
 			 CROSS JOIN LATERAL unnest(ix.indkey::int2[], ix.indoption::int2[]) WITH ORDINALITY AS u(attnum, opt, ord)
 			 LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
-			 WHERE t.relname::text = :table AND n.nspname::text = :schema AND ix.indisvalid AND u.ord <= ix.indnkeyatts
+			 WHERE t.relname::text = :table AND n.nspname::text = :schema AND ix.indisvalid
+			   AND ix.indpred IS NULL AND u.ord <= ix.indnkeyatts
 			 ORDER BY i.relname, u.ord`,
 			[p('table', o.table), p('schema', schema)],
 			o,
@@ -560,7 +561,7 @@ export const pgCatalog: CatalogAdapter = {
 			 FROM pg_trigger t
 			 JOIN pg_class c ON c.oid = t.tgrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE NOT t.tgisinternal ${schemaClause} ${tableClause}`,
+			 WHERE NOT t.tgisinternal AND t.tgparentid = 0 ${schemaClause} ${tableClause}`,
 			params,
 			o,
 		)

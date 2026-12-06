@@ -264,6 +264,45 @@ test('mssql: execStream query() clears the saved count on a NOCOUNT doneInProc (
 	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 0, 'a NOCOUNT statement must not publish a nested statement count')
 })
 
+// scan-20261206-0006 #7: a parameterised EXEC of a stored procedure also runs through the
+// query() (sp_executesql) path, so it passes the old "single statement" check. But the
+// procedure's own statements stream back as doneInProc, and the LAST numeric one may belong
+// to a statement INSIDE the procedure, not the EXEC call itself — the `more` flag decides
+// only WHEN to flush the saved count, not WHOSE it is. Publishing it would report the
+// procedure's internal UPDATE as the outer call's rowsAffected. The fallback must therefore
+// apply only to a recognised single DML statement and never publish a count for EXEC.
+test('mssql: execStream query() does not publish a stored procedure internal count for EXEC', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 3)                    // the procedure's internal UPDATE
+				this.tedious.emit('doneProc', undefined, true)        // the procedure returned
+				this.tedious.emit('doneProc', undefined, false)       // the outer EXEC call completed
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number; error?: unknown }[] = []
+	await within(adapter.execStream('EXEC dbo.proc @id = :id', [{ name: 'id', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the EXEC doneProc')
+
+	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 0, 'the procedure internal count must not be published as the outer call rowsAffected')
+	const finishes = events.filter((e) => e.kind === 'finish')
+	assert.equal(finishes.length, 1, 'exactly one finish ends the call')
+	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
+})
+
 // scan-0014 #4: the recordset/row handlers must check `done` before touching the tracker, so
 // a late event after the request has settled cannot flip the SELECT/DML boundary for the next
 // reuse or append a spurious schema/row to the journal (the schema/row emit was already
@@ -1685,6 +1724,13 @@ test('mssql: a hung COMMIT is bounded by a fallback reporting COMMIT_TIMEOUT (no
 		commit() { return new Promise<never>(() => {}) }
 		request() { return new EventEmitter() as never }
 	}
+	// The pre-COMMIT @@TRANCOUNT probe (scan-20261206-0006 #8) must confirm level 1 before the
+	// adapter sends COMMIT; without this the real query() fails against the FakeTx and the
+	// adapter tears down before the COMMIT watchdog is ever armed.
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) return Promise.resolve({ recordset: [{ __vv_trancount: 1 }], rowsAffected: [1] })
+		throw new Error(`unexpected query(): ${cmd}`)
+	})
 	try {
 		;(sql as unknown as { ConnectionPool: typeof sql.ConnectionPool }).ConnectionPool = FakePool as unknown as typeof sql.ConnectionPool
 		;(sql as unknown as { Transaction: typeof sql.Transaction }).Transaction = FakeTx as unknown as typeof sql.Transaction

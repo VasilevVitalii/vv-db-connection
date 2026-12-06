@@ -133,6 +133,50 @@ function countMssqlStatements(sql: string): number {
 	return statements
 }
 
+// The only single-statement form whose doneInProc fallback is trustworthy in the
+// sp_executesql (query()) path: a top-level DML command. SQL Server sends a trigger's
+// DONEINPROC token BEFORE the triggering statement's own, so for a single DML statement the
+// LAST numeric doneInProc before doneProc is that statement's own count. Any other
+// single-statement form has no count we can attribute: a SELECT is handled by its recordset,
+// and an EXEC of a stored procedure streams the procedure's own statements as doneInProc — the
+// last numeric one may belong to a statement INSIDE the procedure, not the EXEC call itself
+// (the `more` flag decides only WHEN to flush the saved count, not WHOSE it is). Publishing it
+// would report the procedure's internal DML as the outer call's rowsAffected
+// (scan-20261206-0006 #7). The leading word is read after skipping whitespace, `;` and
+// comments; a string, quoted or bracket identifier in the leading position is not a DML
+// keyword, so the statement is left unrecognised and no count is published.
+const MSSQL_DML_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
+
+function isSingleDmlStatement(sql: string): boolean {
+	if (countMssqlStatements(sql) !== 1) return false
+	const { masked, skip } = maskBlockComments(sql, { brackets: true })
+	let i = 0
+	while (i < masked.length) {
+		const tokenEnd = skip(masked, i)
+		if (tokenEnd !== -1) { i = tokenEnd; continue }
+		const c = masked[i]
+		if (c === ';' || c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+		SQL_ATOM_MSSQL_STICKY.lastIndex = i
+		const atom = SQL_ATOM_MSSQL_STICKY.exec(masked)
+		if (atom !== null) {
+			// A `--` (or a stray `/*`) is not code; a string / quoted / bracket identifier in
+			// the leading position cannot be the statement's keyword.
+			if (atom[0].startsWith('--') || atom[0].startsWith('/*')) { i += atom[0].length; continue }
+			return false
+		}
+		// First plain code character: read the leading word and match it against the DML set.
+		let end = i + 1
+		while (end < masked.length) {
+			const cc = masked.charCodeAt(end)
+			const ident = (cc >= 0x41 && cc <= 0x5a) || (cc >= 0x61 && cc <= 0x7a) || (cc >= 0x30 && cc <= 0x39) || cc === 0x5f
+			if (!ident) break
+			end += 1
+		}
+		return MSSQL_DML_KEYWORDS.has(masked.slice(i, end).toUpperCase())
+	}
+	return false
+}
+
 // A forced parameter type (TDbParam.type) maps a driver-native type name ('DateTime2',
 // 'NVarChar', ...) to the mssql type factory. Without it the driver infers the type from
 // the JS value - a Date becomes DateTime (losing sub-second precision) and a long string
@@ -323,25 +367,29 @@ class MssqlStatementTracker {
 // statement, and every DML inside a trigger, arrives as `doneInProc`, with the `more`
 // flag always true (only the trailing `doneProc` clears it), so the levels cannot be told
 // apart. SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's
-// own, so for a SINGLE statement the LAST numeric `doneInProc` count before `doneProc` is
+// own, so for a single DML statement the LAST numeric `doneInProc` count before `doneProc` is
 // the statement's own count. The adapter therefore remembers the last `doneInProc` and
 // flushes it exactly ONCE, on the `doneProc` that closes the OUTER call (`more === false`),
-// and only when no top-level `done` was seen AND the query is a single statement
-// (`singleStatement`): the trigger's counts are dropped (not summed), a nested procedure's
-// `doneProc` (`more === true`) never flushes the saved count, and a `doneInProc` with no
-// count (NOCOUNT) clears the saved number so a suppressed finishing statement cannot leak a
-// nested statement's count out as its own. The single statement's own count survives. A
-// multi-statement sp_executesql batch cannot be
+// and only when no top-level `done` was seen AND the query is a recognised single DML
+// statement (`singleDml`): the trigger's counts are dropped (not summed), a nested
+// procedure's `doneProc` (`more === true`) never flushes the saved count, and a `doneInProc`
+// with no count (NOCOUNT) clears the saved number so a suppressed finishing statement cannot
+// leak a nested statement's count out as its own. The single DML statement's own count
+// survives. A multi-statement sp_executesql batch cannot be
 // decomposed reliably (its `doneInProc` stream is indistinguishable from
 // trigger+statement), so it is deliberately NOT reported as a batch total — an undercounted
 // or wrong total is worse than reporting nothing; the last doneInProc would be only the
-// final statement's partial count. `singleStatement` is decided by counting top-level `;` in
-// the query text (countMssqlStatements), the one reliable-enough marker short of a full SQL
-// parser. A `done` with `count === undefined` (a NOCOUNT statement) is forwarded to the
-// tracker exactly like a numbered one: tedious still emits the completion, and the tracker
-// must close the current recordset on it, or a NOCOUNT-suppressed SELECT leaves its
-// recordset open and the following DML's count is swallowed as the SELECT's own when the
-// counts collide.
+// final statement's partial count. Nor is every single-statement form eligible: an EXEC of a
+// stored procedure streams the procedure's own statements as doneInProc, and its last numeric
+// count may belong to a statement INSIDE the procedure, not the EXEC call itself — publishing
+// it would report the procedure's internal DML as the outer call's rowsAffected
+// (scan-20261206-0006 #7). `singleDml` is decided by isSingleDmlStatement — a single
+// top-level statement whose first word is a DML keyword (INSERT/UPDATE/DELETE/MERGE), the one
+// reliable-enough marker short of a full SQL parser. A `done` with `count === undefined` (a
+// NOCOUNT statement) is forwarded to the tracker exactly like a numbered one: tedious still
+// emits the completion, and the tracker must close the current recordset on it, or a
+// NOCOUNT-suppressed SELECT leaves its recordset open and the following DML's count is
+// swallowed as the SELECT's own when the counts collide.
 //
 // The tedious request is stored on the mssql Request under `_currentRequest` only once
 // it is assigned after acquire — i.e. after the adapter has already handed query()/batch()
@@ -350,7 +398,7 @@ class MssqlStatementTracker {
 // is missing (a test double, or a driver that changed shape) no count can be produced and
 // `cb` is never called: the caller then reports no rowsAffected rather than a sum that
 // may include nested statements.
-function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void, singleStatement: boolean): void {
+function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) => void, singleDml: boolean): void {
 	const r = request as unknown as { _setCurrentRequest?: (req: unknown) => void }
 	const orig = r._setCurrentRequest
 	if (typeof orig !== 'function') return
@@ -393,7 +441,7 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 			// flushing on every `doneProc` would publish it more than once (and, in a
 			// transaction, add it to rowsAffected more than once). `flushed` guarantees
 			// the counter goes out at most once per request (scan-20261206-0004 #8).
-			if (!flushed && !topLevelDone && singleStatement && !more && typeof lastInProc === 'number') {
+			if (!flushed && !topLevelDone && singleDml && !more && typeof lastInProc === 'number') {
 				flushed = true
 				cb(lastInProc)
 			}
@@ -655,7 +703,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					if (done) return
 					callback({ kind: 'rowsAffected', count: dml })
 				}
-			}, countMssqlStatements(q) <= 1)
+			}, isSingleDmlStatement(q))
 			request.on('error', (err: Error) => {
 				// conn.close() inside hardStop() synchronously re-emits 'error'; the guard
 				// must sit above settle() (which now also stops the request) so the
@@ -982,13 +1030,17 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// counter without committing the callback's inner work, and the closing session
 				// would roll the inner work back while the adapter reports success
 				// (scan-20261206-0004 #9). A failed read (no live connection in a unit test, or
-				// a transient driver error) is NOT evidence of nesting: fall through to 1 and let
-				// COMMIT itself be authoritative — a genuinely broken connection makes COMMIT
-				// fail and tear the session down through the existing COMMIT error handling. A
-				// TIMED-OUT read is different: the probe SELECT is still active on the connection
-				// and COMMIT would be refused for it, so readTranCount re-throws a marker that
-				// tears the session down BEFORE the COMMIT phase (scan-20261206-0005 #4).
-				const readTranCount = async (): Promise<number> => {
+				// a transient driver error) or a result WITHOUT a usable value is NOT evidence
+				// that the level is 1: COMMIT is then refused and the session torn down instead.
+				// A successful COMMIT answer is not a substitute for the check — at nesting
+				// level 2 SQL Server would decrement 2 -> 1 without committing the callback's
+				// work, and the closing session would roll it back AFTER success was returned
+				// (scan-20261206-0006 #8). A TIMED-OUT read is different: the probe SELECT is
+				// still active on the connection and COMMIT would be refused for it, so
+				// readTranCount re-throws a marker that tears the session down BEFORE the COMMIT
+				// phase (scan-20261206-0005 #4). `undefined` means "unconfirmed": the caller
+				// tears the session down without COMMIT.
+				const readTranCount = async (): Promise<number | undefined> => {
 					let timer: ReturnType<typeof setTimeout> | undefined
 					try {
 						const req = new sql.Request(transaction)
@@ -1003,18 +1055,22 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						const value = row === undefined ? undefined : row['__vv_trancount']
 						if (typeof value === 'number') return value
 						const parsed = typeof value === 'string' ? Number(value) : NaN
-						return Number.isNaN(parsed) ? 1 : parsed
+						// A value that cannot be read as a number is not "confirmed 1": return
+						// undefined so the caller refuses COMMIT rather than committing over an
+						// unverifiable level (scan-20261206-0006 #8).
+						return Number.isNaN(parsed) ? undefined : parsed
 					} catch (err) {
 						// A timed-out probe SELECT is still active on the connection (the timer only
 						// released this wait, not the driver's request), so it is NOT "no evidence of
 						// nesting": re-throw the marker and let the caller tear the session down BEFORE
 						// COMMIT (scan-20261206-0005 #4). An abort also surfaces here as a rejection,
-						// but the abort handler already owns the teardown, so fall through and let the
-						// caller's signal.aborted re-check win. Any other failure (a driver error, no
-						// live connection in a unit test) is not evidence of nesting: fall through to 1
-						// and let COMMIT be authoritative.
+						// but the abort handler already owns the teardown, so return undefined and let
+						// the caller's signal.aborted re-check win. Any other failure (a driver error,
+						// no live connection in a unit test) is NOT evidence that the level is 1:
+						// return undefined so the caller tears the session down without COMMIT
+						// (scan-20261206-0006 #8).
 						if (err instanceof MssqlTranCountProbeTimeout && !signal.aborted) throw err
-						return 1
+						return undefined
 					} finally {
 						if (timer !== undefined) clearTimeout(timer)
 					}
@@ -1096,7 +1152,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						if (settled) return
 						const dml = tracker.rowsAffected(count)
 						if (dml !== null) { hasDml = true; dmlTotal += dml }
-					}, countMssqlStatements(q) <= 1)
+					}, isSingleDmlStatement(q))
 					// stream: true routes success to the 'done' event and failures to the
 					// 'error' event (the query() promise alone does not carry a stream
 					// error). But the 'error' event fires while the connection is still
@@ -1306,7 +1362,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// roll it back while the adapter reports success. Read @@TRANCOUNT on the
 					// same connection right before COMMIT and refuse success on any level the
 					// adapter's own begin() did not produce (scan-20261206-0004 #9).
-					let tranCount: number
+					let tranCount: number | undefined
 					try {
 						tranCount = await readTranCount()
 					} catch (err) {
@@ -1330,8 +1386,16 @@ export class MssqlAdapter implements IDbAdapterInternal {
 						// Tear the whole session down, not rollback(): the driver's rollback() issues
 						// a single ROLLBACK that only decrements the counter one level, leaving the
 						// callback's inner transaction uncommitted. Destroying the socket rolls back
-						// every level and closes the connection.
-						tornDown = toDbError(new Error(`mssql: refused COMMIT - the callback left the transaction at nesting level ${tranCount} (expected 1); the session was torn down so the uncommitted work rolls back`), 'tx')
+						// every level and closes the connection. `undefined` means the probe did not
+						// confirm level 1 — the transaction still ends WITHOUT COMMIT, because a
+						// successful COMMIT over an unverified level could decrement 2 -> 1 and leave
+						// the work to be rolled back by the session close after success was reported
+						// (scan-20261206-0006 #8).
+						tornDown = toDbError(new Error(
+							tranCount === undefined
+								? 'mssql: refused COMMIT - the @@TRANCOUNT check did not confirm nesting level 1; the session was torn down so the uncommitted work rolls back'
+								: `mssql: refused COMMIT - the callback left the transaction at nesting level ${tranCount} (expected 1); the session was torn down so the uncommitted work rolls back`
+						), 'tx')
 						disposeTeardown()
 						teardown()
 						return { ok: false, error: tornDown }

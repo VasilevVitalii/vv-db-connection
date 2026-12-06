@@ -219,10 +219,11 @@ function isOperatorChar(code: number): boolean {
 }
 
 // Keywords that precede an expression: after one, the next :name inside [ ... ] is in operand
-// position (a bind) - ARRAY[CASE WHEN x THEN :v END] binds :v. Matched case-insensitively
-// because pg folds unquoted identifiers, and every word here is reserved, so a bare
-// identifier can never collide with one. `CASE` precedes the case operand (simple CASE) or
-// the first WHEN.
+// position (a bind) - ARRAY[CASE WHEN x THEN :v END] binds :v. Compared via keywordOf
+// (ASCII-only uppercase), because pg folds unquoted identifiers and every word here is
+// reserved, so a bare identifier can never collide with one - and neither can a non-ASCII
+// token (e.g. `lıke`, whose Turkish dotless ı uppercase-folds to I). `CASE` precedes the
+// case operand (simple CASE) or the first WHEN.
 const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'ILIKE', 'IS'])
 // An identifier-continuation code unit for the token scan in mapPlaceholders: ASCII letters,
 // digits, `_` and `$`, plus any non-ASCII code unit (pg continues an identifier on every byte
@@ -232,6 +233,23 @@ const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', '
 function isIdentCont(code: number): boolean {
 	return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) ||
 		(code >= 0x61 && code <= 0x7a) || code === 0x5f || code === 0x24 || code >= 0x80
+}
+
+// PostgreSQL keywords are ASCII-only: the server folds unquoted identifiers byte-wise and
+// none of the words compared against keywords carries a non-ASCII character. JS toUpperCase()
+// applies Unicode case mapping, so a non-ASCII token like `lıke` (Turkish dotless ı) would
+// fold to `LIKE` and a column named `lıke` would be misread as the keyword. keywordOf()
+// therefore returns the ASCII-uppercased word only when every code unit is an ASCII letter;
+// anything else (digits, `_`, `$`, any non-ASCII byte) returns null - never a keyword.
+function keywordOf(word: string): string | null {
+	let up = ''
+	for (let i = 0; i < word.length; i++) {
+		const c = word.charCodeAt(i)
+		if (c >= 0x61 && c <= 0x7a) up += String.fromCharCode(c - 0x20)
+		else if (c >= 0x41 && c <= 0x5a) up += word[i]
+		else return null
+	}
+	return up
 }
 
 export function mapPlaceholders(query: string, fn: (name: string) => string, to?: number, atom: RegExp = SQL_ATOM, quoted = false, standardConformingStrings = true, skip?: (s: string, i: number) => number): string {
@@ -266,6 +284,11 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	const bracketParen: number[] = []
 	let last = 0
 	let operandExpected = true
+	// An unfinished SIMILAR awaiting its TO, carried ACROSS match boundaries: a line comment
+	// is itself an atom match, so `SIMILAR -- c\n TO :p` splits SIMILAR and TO into two
+	// different `between` slices. The flag lets the TO (skipping comments as whitespace) still
+	// complete the operator; any other significant token resets it (SIMILAR was a value).
+	let pendingSimilar = false
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
@@ -288,6 +311,27 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			}
 			const ch = between.charAt(k)
 			if (ch === ' ' || ch === '	' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') { k++; continue }
+			if (pendingSimilar) {
+				// An unfinished SIMILAR waits for its TO. Comments were skipped as whitespace
+				// (a line comment is itself an atom match and so never lands in `between`; a
+				// masked block-comment token was skipped above), so the first significant token
+				// decides: a literal TO completes the operator, anything else means SIMILAR was
+				// an ordinary identifier (a value) and the pending state is dropped.
+				const pc = between.charCodeAt(k)
+				if (isIdentCont(pc)) {
+					let wEnd = k
+					while (wEnd < between.length && isIdentCont(between.charCodeAt(wEnd))) wEnd++
+					if (keywordOf(between.slice(k, wEnd)) === 'TO') {
+						operandExpected = true
+						pendingSimilar = false
+						k = wEnd
+						continue
+					}
+				}
+				pendingSimilar = false
+				operandExpected = false
+				// Fall through: process this significant token normally (it may re-set the flag).
+			}
 			if (ch === '[') { depth++; bracketParen.push(paren); operandExpected = true; k++; continue }
 			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; k++; continue }
 			if (ch === '(') { paren++; operandExpected = true; k++; continue }
@@ -296,40 +340,23 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			if (isIdentCont(code)) {
 				let end = k
 				while (end < between.length && isIdentCont(between.charCodeAt(end))) end++
-				const word = between.slice(k, end).toUpperCase()
+				// keywordOf returns the ASCII-uppercased word, or null when the token carries a
+				// non-ASCII code unit - which can never equal an ASCII keyword (see its comment).
+				const word = keywordOf(between.slice(k, end))
 				if (word === 'SIMILAR') {
 					// SIMILAR TO is one multi-word operator: the pattern after it is an operand,
-					// so a :name there binds. Peek past whitespace (and a masked block-comment
-					// token, which pg reads as whitespace) for the following word - only a literal
-					// TO completes the operator, and the pair is consumed as one token. TO must NOT
-					// join OPERAND_KEYWORDS on its own: it is never a bare operand keyword, so a
-					// context-blind single keyword would misfire wherever the word TO appears.
-					let j = end
-					let sawTo = false
-					for (;;) {
-						if (skip) {
-							const tokenEnd = skip(between, j)
-							if (tokenEnd !== -1) { j = tokenEnd; continue }
-						}
-						const c = between.charAt(j)
-						if (c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { j++; continue }
-						if (c !== '' && isIdentCont(between.charCodeAt(j))) {
-							let wEnd = j
-							while (wEnd < between.length && isIdentCont(between.charCodeAt(wEnd))) wEnd++
-							sawTo = between.slice(j, wEnd).toUpperCase() === 'TO'
-							if (sawTo) k = wEnd
-						}
-						break
-					}
-					// Without a following TO the word is an ordinary identifier (e.g. a
-					// column named `similar`), not the SIMILAR TO operator: consume it so the
-					// outer loop advances. Leaving k at the S would re-read the same SIMILAR
-					// word forever and hang the event loop.
-					if (!sawTo) k = end
-					operandExpected = sawTo
+					// so a :name there binds. Record the unfinished SIMILAR and defer the decision
+					// to the pendingSimilar check above - only a following TO completes the
+					// operator, and it may sit past a comment (i.e. in the next match slice).
+					// Without a TO the word is an ordinary identifier (a value), so a :name right
+					// after it inside [ ... ] is a slice separator, not a bind. Advancing k past
+					// the word also guarantees the loop terminates (re-reading SIMILAR would hang).
+					pendingSimilar = true
+					operandExpected = false
+					k = end
 					continue
 				}
-				operandExpected = OPERAND_KEYWORDS.has(word)
+				operandExpected = word !== null && OPERAND_KEYWORDS.has(word)
 				k = end
 				continue
 			}
@@ -346,9 +373,13 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		}
 		last = offset + match.length
 		if (groups.ph === undefined) {
-			// An atom match: a comment is whitespace (leaves operandExpected untouched), a
-			// string/quoted identifier (any other atom) is a significant token - a value.
-			if (!match.startsWith('--') && !match.startsWith('/*')) operandExpected = false
+			// An atom match: a comment is whitespace (leaves operandExpected and a pending
+			// SIMILAR untouched), a string/quoted identifier (any other atom) is a significant
+			// token - a value - so it clears both.
+			if (!match.startsWith('--') && !match.startsWith('/*')) {
+				operandExpected = false
+				pendingSimilar = false
+			}
 			return match
 		}
 		if (to !== undefined && offset >= to) return match
@@ -356,11 +387,16 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		// in operand position (after `[`, `,`, an operator or `(`) it is a bind. The separator
 		// exists only at the subscript's own level: inside a nested call the current paren
 		// depth exceeds the depth recorded when this `[` opened (bracketParen), so a colon
-		// there is never a slice separator and EXTRACT(YEAR FROM :d) still binds :d.
-		if (depth > 0 && paren === bracketParen[depth - 1] && !operandExpected) return match
+		// there is never a slice separator and EXTRACT(YEAR FROM :d) still binds :d. A
+		// placeholder is itself a significant token, so it drops any pending SIMILAR.
+		if (depth > 0 && paren === bracketParen[depth - 1] && !operandExpected) {
+			pendingSimilar = false
+			return match
+		}
 		// A bind parameter is a significant token (a value): after :lo the next colon in
 		// arr[:lo:hi] is a slice separator (hi names a column), not another bind.
 		operandExpected = false
+		pendingSimilar = false
 		return fn(groups.ph)
 	})
 }
