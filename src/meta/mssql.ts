@@ -269,6 +269,20 @@ export const mssqlCatalog: CatalogAdapter = {
 			return { ok: false, error: { message: `catalog row without object id: ${schema}.${o.table}`, kind: 'query', code: 'UNKNOWN' } }
 		}
 
+		// Скрытые столбцы (sys.columns.is_hidden, напр. PERIOD FOR SYSTEM_TIME HIDDEN) — не
+		// видимые пользователю колонки, а ColumnInfo не может нести признак «скрытый» (паритет
+		// vv-db-mcp/types.ts): columns описывает только видимые, поэтому скрытые исключаем из
+		// выборки. is_hidden появился в sys.columns в SQL Server 2016 — на старых серверах
+		// столбца нет, поэтому его наличие узнаём из каталога (COL_LENGTH), а не по версии.
+		const hid = await queryRows(
+			db,
+			`SELECT CASE WHEN COL_LENGTH('sys.columns', 'is_hidden') IS NULL THEN 0 ELSE 1 END AS has_hidden`,
+			[],
+			o,
+		)
+		if (!hid.ok) return hid
+		const hasHidden = Number(hid.result[0]?.has_hidden) === 1
+
 		const [cols, pk] = await Promise.all([
 			queryRows(
 				db,
@@ -289,7 +303,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				 LEFT JOIN sys.sql_modules sm ON sm.object_id = NULLIF(c.default_object_id, 0)
 				 LEFT JOIN sys.extended_properties ep
 				   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' AND ep.class = 1
-				 WHERE c.object_id = :object_id
+				 WHERE c.object_id = :object_id ${hasHidden ? 'AND c.is_hidden = 0' : ''}
 				 ORDER BY c.column_id`,
 				[p('object_id', objectId)],
 				o,

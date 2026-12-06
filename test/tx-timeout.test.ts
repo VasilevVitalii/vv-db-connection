@@ -304,6 +304,35 @@ test('execTxDynamic reports a begin failure as kind tx', async (t) => {
 	if (!r.ok) assert.equal(r.error.kind, 'tx')
 })
 
+// scan-20261206-0008 #7 (regression): the mssql driver nulls `_acquiredConnection`
+// (not undefined) once a failed BEGIN has already handed the borrow back to the pool.
+// forceReleaseTx() checked only `undefined`, so on a begin() failure it dereferenced
+// `c.socket` on null — the error handler itself threw, and teardown() never reached
+// pool.close(), leaking the dedicated pool. Treating null as "absent" lets the handler
+// fall through to pool.close() and keep the original begin failure as the reported error.
+test('execTxDynamic closes the pool when begin() rejects after the driver nulls the acquired connection', async (t) => {
+	let closed = 0
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => { closed += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		// Model the driver's failure path: it already returned the borrow to the pool and
+		// NULLED the field (mssql uses null, not undefined, for a released connection).
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = null
+		return Promise.reject(new Error('begin failed'))
+	})
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async () => {}), 'the begin failure to settle')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'tx')
+		assert.ok(r.error.message.includes('begin failed'), 'the original begin failure must survive, not the null-deref TypeError')
+	}
+	assert.equal(closed, 1, 'teardown() must reach pool.close() even when the driver nulled _acquiredConnection')
+})
+
 // review3 §2.1: buildMssqlQuery/mssqlInput throw synchronously on a missing/out/unknown
 // param, before the promise is built. exec() must not throw synchronously (so
 // exec(...).catch(...) works) and must classify the failure as 'query', not 'user' — the

@@ -81,6 +81,7 @@ test('meta ora: виртуальная колонка не выдаёт DATA_DEF
 test('meta pg: пользовательский тип квалифицируется схемой, встроенный массив сохраняет имя', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[{ relkind: 'r', comment: null }],
 		[
 			{ position: 1, name: 'status', data_type: '"app"."Status"', base_oid: 1043, char_len: 20, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null },
@@ -94,7 +95,7 @@ test('meta pg: пользовательский тип квалифицируе�
 	assert.equal(r.result.columns[0]!.typeCategory, 'string')
 	assert.equal(r.result.columns[1]!.dataType, 'integer[]')
 	assert.equal(r.result.columns[1]!.typeCategory, 'integer')
-	const colsSql = sqlLog[1]!
+	const colsSql = sqlLog[2]!
 	assert.ok(colsSql.includes('quote_ident(tn.nspname)'))
 	assert.ok(colsSql.includes('LEFT JOIN pg_type et ON et.oid = t.typelem'))
 	assert.ok(!colsSql.includes('format_type(a.atttypid, a.atttypmod) AS fmt_type'))
@@ -228,6 +229,7 @@ test('meta ora: bitmap join index — чужая колонка не выдаё�
 test('meta pg: массив — по typarray элемента, встроенный тип — format_type', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[{ relkind: 'r', comment: null }],
 		[{ position: 1, name: 'b', data_type: 'bit(8)', base_oid: 1560, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
 		[],
@@ -235,7 +237,7 @@ test('meta pg: массив — по typarray элемента, встроенн
 	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
 	assert.ok(r.ok)
 	assert.equal(r.result.columns[0]!.dataType, 'bit(8)')
-	const colsSql = sqlLog[1]!
+	const colsSql = sqlLog[2]!
 	assert.ok(colsSql.includes('et.typarray = t.oid'))
 	assert.ok(!colsSql.includes("typcategory = 'A'"))
 	assert.ok(colsSql.includes('format_type(a.atttypid, a.atttypmod)'))
@@ -258,6 +260,7 @@ test('meta pg: listRoutines — массив по typarray, не по typcategor
 test('meta mssql: standalone DEFAULT сохраняет хвостовой перевод строки после «-- …»', async () => {
 	const db = metaDb('mssql', [
 		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
 		[{ position: 1, name: 'C1', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT d AS 42 -- x\n', comment: null }],
 		[],
 	])
@@ -352,13 +355,14 @@ test('meta ora: describeTable не исключает секционирован
 test('meta pg: relname/nspname сравниваются как text (без обрезания до 63 байт)', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[{ relkind: 'r', comment: null }],
 		[{ position: 1, name: 'id', data_type: 'integer', base_oid: 23, char_len: null, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null }],
 		[],
 	], sqlLog)
 	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
 	assert.ok(r.ok)
-	for (const sql of sqlLog) {
+	for (const sql of sqlLog.slice(1)) {
 		assert.ok(sql.includes('c.relname::text = :table'), `relname must be compared as text: ${sql}`)
 		assert.ok(sql.includes('n.nspname::text = :schema'), `nspname must be compared as text: ${sql}`)
 		assert.ok(!sql.includes('c.relname = :table'), `relname must not be compared as name: ${sql}`)
@@ -636,6 +640,7 @@ test('meta ora: REF-колонка получает префикс REF пере�
 test('meta mssql: standalone DEFAULT срезает завершающий терминатор «;»', async () => {
 	const db = metaDb('mssql', [
 		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
 		[
 			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 0;', comment: null },
 			{ position: 2, name: 'B', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42 -- x\n;', comment: null },
@@ -656,13 +661,14 @@ test('meta mssql: describeTable читает комментарии как nvarc
 	const sqlLog: string[] = []
 	const db = metaDb('mssql', [
 		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
 		[{ position: 1, name: 'C1', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: null, comment: null }],
 		[],
 	], sqlLog)
 	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
 	assert.ok(r.ok)
 	assert.ok(sqlLog[0]!.includes('nvarchar(max)') && !sqlLog[0]!.includes('nvarchar(4000)'))
-	assert.ok(sqlLog[1]!.includes('nvarchar(max)') && !sqlLog[1]!.includes('nvarchar(4000)'))
+	assert.ok(sqlLog[2]!.includes('nvarchar(max)') && !sqlLog[2]!.includes('nvarchar(4000)'))
 })
 
 // #16 (listTables/listViews): те же два запроса тоже читают комментарий без обрезки.
@@ -771,6 +777,7 @@ test('meta ora: listSequences исключает identity-последовате
 test('meta pg: nullable определяется только attnotnull — доменный NOT NULL не учитывается', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[{ relkind: 'r', comment: null }],
 		[{ position: 1, name: 'email', data_type: '"app"."email"', base_oid: 1043, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
 		[],
@@ -779,7 +786,7 @@ test('meta pg: nullable определяется только attnotnull — д�
 	assert.ok(r.ok)
 	assert.equal(r.result.objectType, 'table')
 	assert.equal(r.result.columns[0]!.nullable, true)
-	const colsSql = sqlLog[1]!
+	const colsSql = sqlLog[2]!
 	assert.ok(colsSql.includes('CASE WHEN a.attnotnull THEN'))
 	assert.ok(!colsSql.includes('typnotnull'))
 	// DEFAULT домена по-прежнему ограничен таблицами (relkind NOT IN ('v','m')) — #15.
@@ -796,6 +803,7 @@ test('meta pg: nullable определяется только attnotnull — д�
 test('meta pg: view не наследует DEFAULT домена — defaultValue остаётся null', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
 		[{ relkind: 'v', comment: null }],
 		[{ position: 1, name: 'email', data_type: '"app"."email"', base_oid: 1043, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
 		[],
@@ -804,7 +812,7 @@ test('meta pg: view не наследует DEFAULT домена — defaultValu
 	assert.ok(r.ok)
 	assert.equal(r.result.objectType, 'view')
 	assert.equal(r.result.columns[0]!.defaultValue, null)
-	const colsSql = sqlLog[1]!
+	const colsSql = sqlLog[2]!
 	assert.ok(colsSql.includes("CASE WHEN c.relkind NOT IN ('v','m') THEN bt.dom_default"))
 	assert.ok(!colsSql.includes('COALESCE(pg_get_expr(d.adbin, d.adrelid), bt.dom_default)'))
 })
@@ -832,6 +840,7 @@ test('meta pg: listForeignKeys агрегирует confdelsetcols как text[]
 test('meta mssql: standalone DEFAULT срезает «;» даже при комментарии после терминатора', async () => {
 	const db = metaDb('mssql', [
 		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
 		[
 			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42; /* пояснение */', comment: null },
 			{ position: 2, name: 'B', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 7; -- trailing\n', comment: null },
@@ -916,6 +925,7 @@ test('meta fb: таблица без собственного DEFAULT насле
 test('meta mssql: standalone DEFAULT с «--» без перевода строки получает хвостовой перевод строки', async () => {
 	const db = metaDb('mssql', [
 		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
 		[
 			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42; -- пояснение', comment: null },
 		],
@@ -945,14 +955,26 @@ test('meta pg: listIndexes исключает частичные индексы 
 // #15: при объявлении триггера на секционированной таблице PostgreSQL клонирует его на
 // секции (tgparentid ≠ 0); NOT t.tgisinternal такие клоны не отсекает, и выгрузка схемы
 // получила бы конфликтующий CREATE TRIGGER на секции. Перечисляем только самостоятельно
-// объявленные триггеры (tgparentid = 0).
+// объявленные триггеры (tgparentid = 0) — но лишь в ОБЩЕМ списке (без фильтра table).
 test('meta pg: listTriggers перечисляет только самостоятельно объявленные триггеры (tgparentid = 0)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[]], sqlLog)
+	const r = await pgCatalog.listTriggers(db, { schema: 'public' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[0]!.includes('t.tgparentid = 0'))
+})
+
+// #15 (scan-20261206-0008): при запросе триггеров КОНКРЕТНОЙ таблицы (секции) унаследованные
+// клоны (tgparentid ≠ 0) — это триггеры, реально срабатывающие на ней, поэтому они
+// включаются; фильтр tgparentid = 0 для такого запроса опускается.
+test('meta pg: listTriggers по конкретной таблице включает унаследованные клоны (без tgparentid = 0)', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('pg', [[]], sqlLog)
 	const r = await pgCatalog.listTriggers(db, { schema: 'public', table: 't' })
 	assert.ok(r.ok)
 	assert.deepEqual(r.result, [])
-	assert.ok(sqlLog[0]!.includes('t.tgparentid = 0'))
+	assert.ok(!sqlLog[0]!.includes('tgparentid'))
 })
 
 // #16: CHAR(16) CHARACTER SET OCTETS и текстовый CHAR(16) имели одинаковые метаданные.
@@ -1079,6 +1101,103 @@ test('meta pg: тип name и name[] классифицируются как str
 	assert.equal(typeCategory('pg', 'name[]'), 'string')
 	assert.equal(pgCategoryByOid(19), 'string')
 	assert.equal(pgCategoryByOid(1003), 'string')
+})
+
+// ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #14–#17 (scan-20261206-0008).
+// ---------------------------------------------------------------------------
+
+// #14: PostgreSQL 18 вводит временные PRIMARY KEY/UNIQUE (WITHOUT OVERLAPS) с
+// pg_constraint.conperiod = true; TableDescription/ColumnInfo не могут нести признак PERIOD
+// (паритет vv-db-mcp/types.ts), поэтому временный PK нельзя выдавать за обычный первичный
+// ключ — он исключается из primaryKey describeTable на 18+.
+test('meta pg: describeTable на PG 18+ исключает временный PK (conperiod) из primaryKey', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 180000 }],
+		[{ relkind: 'r', comment: null }],
+		[{ position: 1, name: 'id', data_type: 'integer', base_oid: 23, char_len: null, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.primaryKey, [])
+	assert.equal(r.result.columns[0]!.isPrimaryKey, false)
+	const pkSql = sqlLog[3]!
+	assert.ok(pkSql.includes('conperiod'))
+	assert.ok(pkSql.includes('NOT EXISTS'))
+})
+
+// #14 (guard): на PG <18 столбца conperiod нет — describeTable не должен ссылаться на него.
+test('meta pg: describeTable на PG <18 не обращается к conperiod', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 170000 }],
+		[{ relkind: 'r', comment: null }],
+		[{ position: 1, name: 'id', data_type: 'integer', base_oid: 23, char_len: null, num_precision: null, num_scale: null, is_nullable: 'NO', default_value: null, comment: null }],
+		[{ name: 'id' }],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 't' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.primaryKey, ['id'])
+	assert.equal(r.result.columns[0]!.isPrimaryKey, true)
+	assert.ok(!sqlLog[3]!.includes('conperiod'))
+})
+
+// #14 (listConstraints): временные PK/UNIQUE исключаются на 18+ через conperiod.
+test('meta pg: listConstraints на PG 18+ исключает временные PK/UNIQUE (conperiod)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 180000 }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.listConstraints(db, { schema: 'public', table: 't', type: 'primary_key' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[1]!.includes('AND NOT con.conperiod'))
+})
+
+// #14 (guard): на PG <18 listConstraints не ссылается на conperiod.
+test('meta pg: listConstraints на PG <18 не обращается к conperiod', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 170000 }],
+		[{ name: 't_pk', type: 'p', column_name: 'id' }],
+	], sqlLog)
+	const r = await pgCatalog.listConstraints(db, { schema: 'public', table: 't', type: 'primary_key' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((c) => c.name), ['t_pk'])
+	assert.ok(!sqlLog[1]!.includes('conperiod'))
+})
+
+// #16: скрытые столбцы (sys.columns.is_hidden, напр. PERIOD FOR SYSTEM_TIME HIDDEN) — не
+// видимые пользователю колонки и должны исключаться из describeTable; на серверах без
+// is_hidden (≤SQL Server 2016) ссылаться на столбец нельзя.
+test('meta mssql: describeTable исключает скрытые столбцы (is_hidden = 0)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 1 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[1]!.includes('COL_LENGTH'))
+	assert.ok(sqlLog[2]!.includes('c.is_hidden = 0'))
+})
+
+test('meta mssql: describeTable без is_hidden (старый сервер) не обращается к столбцу', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[{ has_hidden: 0 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.ok(!sqlLog[2]!.includes('is_hidden'))
 })
 
 // ---------------------------------------------------------------------------

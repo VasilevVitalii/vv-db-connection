@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers'
-import { Client, Pool, Query, type PoolClient } from 'pg'
+import { Client, Pool, Query, DatabaseError, type PoolClient } from 'pg'
 import { DbConnection } from '../src/index'
 import { PgAdapter, PG_TYPE_NAME, toSchema } from '../src/db/adapters/pg'
 import type { TConnPg } from '../src/db/connection'
@@ -2028,7 +2028,7 @@ test('pg: a localized COMMIT ERROR still rolls back and surfaces the server erro
 		query: async (arg: unknown): Promise<unknown> => {
 			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
 			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
-			if (text === 'COMMIT') throw Object.assign(new Error('update or delete on table "t" violates check constraint "ck"'), { severity: 'ERREUR', code: '23514' })
+			if (text === 'COMMIT') throw Object.assign(new DatabaseError('update or delete on table "t" violates check constraint "ck"', 0, 'error'), { severity: 'ERREUR', code: '23514' })
 			if (text === 'ROLLBACK') { rollbackCount += 1; return { rows: [], rowCount: null, command: 'ROLLBACK' } }
 			return { rows: [], rowCount: 0, command: 'SELECT' }
 		},
@@ -2052,8 +2052,8 @@ test('pg: a localized COMMIT ERROR still rolls back and surfaces the server erro
 
 test('pg: a FATAL or connection-lost COMMIT stays ambiguous (COMMIT_ABORTED) (#14)', async (t) => {
 	const cases: Array<{ name: string; error: unknown }> = [
-		{ name: 'FATAL', error: Object.assign(new Error('terminating connection due to administrator command'), { severity: 'FATAL', code: '57P01' }) },
-		{ name: 'PANIC', error: Object.assign(new Error('the database system is in recovery mode'), { severity: 'PANIC', code: 'XX000' }) },
+		{ name: 'FATAL', error: Object.assign(new DatabaseError('terminating connection due to administrator command', 0, 'error'), { severity: 'FATAL', code: '57P01' }) },
+		{ name: 'PANIC', error: Object.assign(new DatabaseError('the database system is in recovery mode', 0, 'error'), { severity: 'PANIC', code: 'XX000' }) },
 		{ name: 'lost connection', error: Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }) },
 		{ name: 'no SQLSTATE', error: new Error('socket hang up') },
 	]
@@ -2089,4 +2089,45 @@ test('pg: a FATAL or connection-lost COMMIT stays ambiguous (COMMIT_ABORTED) (#1
 		assert.equal(released, 1, `${c.name}: the client is released exactly once`)
 		assert.equal(releasedArg, true, `${c.name}: the client is dropped, not returned to the pool`)
 	}
+})
+
+// scan-20261206-0008 #13: the confirmed-refusal branch required a digit-led SQLSTATE, so a
+// deferred trigger ending in RAISE EXCEPTION (SQLSTATE P0001) at COMMIT was misread as an
+// ambiguous COMMIT_ABORTED and the original SQLSTATE was lost. A server ErrorResponse is now
+// detected by the driver's error type (a pg-protocol DatabaseError), not by the first letter
+// of the SQLSTATE: P0001 is a confirmed refusal - the server evaluated the COMMIT and said no,
+// so nothing was applied - and must roll back and surface the server's own code, while the
+// connection/resource/operator/system/internal classes stay ambiguous.
+test('pg: a deferred-trigger P0001 COMMIT refusal rolls back and keeps the SQLSTATE (#13)', async (t) => {
+	let rollbackCount = 0
+	let released = 0
+	let releasedArg: unknown
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(arg?: unknown): void { released += 1; releasedArg = arg },
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') throw Object.assign(new DatabaseError('Deferred trigger raised an exception', 0, 'error'), { severity: 'ERROR', code: 'P0001' })
+			if (text === 'ROLLBACK') { rollbackCount += 1; return { rows: [], rowCount: null, command: 'ROLLBACK' } }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1', [])
+		return undefined
+	})
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'tx', 'the server error is a tx error')
+		assert.equal(r.error.code, 'P0001', 'the P0001 SQLSTATE survives, not COMMIT_ABORTED')
+		assert.match(r.error.message ?? '', /Deferred trigger raised an exception/, 'the server message survives')
+	}
+	assert.equal(rollbackCount, 1, 'a confirmed refusal rolls back')
+	assert.equal(released, 1, 'the client is released exactly once')
+	assert.equal(releasedArg, false, 'the client returns to the pool healthy (not dropped)')
 })

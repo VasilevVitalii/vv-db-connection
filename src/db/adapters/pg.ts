@@ -1,4 +1,4 @@
-import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult } from 'pg'
+import { Client, Pool, Query, DatabaseError, type FieldDef, type PoolClient, type QueryResult } from 'pg'
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
@@ -1403,41 +1403,46 @@ export class PgAdapter implements IDbAdapterInternal {
 						}
 						return { ok: false, error: abortError(signal.reason) }
 					}
-					// A COMMIT answered with an ERROR usually means the server evaluated it and
-					// refused (e.g. a deferred constraint violation) - nothing was applied, so roll
-					// back and surface the server's own error. But two SQLSTATEs mean the server
-					// could NOT confirm the outcome (08007 transaction_resolution_unknown, 40003
-					// statement_completion_unknown): the transaction may or may not have been
-					// committed - exactly the ambiguous case. Report COMMIT_ABORTED and drop the
-					// client instead of rolling back, since a ROLLBACK cannot clarify the outcome
-					// and only delays the error.
-					const sqlstate = (err as { code?: unknown }).code
-					if (typeof sqlstate === 'string' && (sqlstate === '08007' || sqlstate === '40003')) {
+					// A server ErrorResponse to COMMIT is a confirmed response: the server evaluated
+					// it and answered. Distinguish that from a transport failure by the DRIVER's error
+					// type - node-postgres wraps a backend ErrorResponse in a pg-protocol DatabaseError
+					// (severity/code/detail/... set), while a lost connection or socket error is a
+					// plain Error (often a Node system code such as ECONNRESET). The first letter of
+					// the SQLSTATE must not decide this: a deferred trigger ending in RAISE EXCEPTION
+					// answers P0001, which is a confirmed refusal, not an unknown outcome. The
+					// localized `severity` field cannot help either (PostgreSQL sends it in the
+					// client's lc_messages language - 'ERREUR', 'FEHLER', ... - and node-postgres does
+					// not expose the protocol's non-localized 'V' severity), so classify a server
+					// response by its SQLSTATE CLASS.
+					const server = err instanceof DatabaseError
+					const sqlstate = server ? (err as DatabaseError).code : undefined
+					// A server ErrorResponse whose SQLSTATE means the outcome cannot be confirmed:
+					// 08007 transaction_resolution_unknown and 40003 statement_completion_unknown say
+					// so explicitly, and the connection (08), insufficient-resource (53),
+					// operator-intervention (57), system-error (58) and internal-error (XX, e.g. a
+					// PANIC) classes mean the session died or the server could not complete the
+					// COMMIT, so it may already have been applied. Report COMMIT_ABORTED and drop the
+					// client instead of rolling back: a ROLLBACK cannot clarify the outcome and only
+					// delays the error.
+					if (server && typeof sqlstate === 'string' && (sqlstate === '08007' || sqlstate === '40003' || /^(08|53|57|58|XX)/.test(sqlstate))) {
 						broken = true
 						const msg = err instanceof Error ? err.message : String(err)
 						return { ok: false, error: { message: `pg: COMMIT outcome unknown (${sqlstate}); the server could not confirm whether the transaction was committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 					}
-					// 'severity' does not prove the server refused COMMIT: it is LOCALIZED (the server
-					// sends it in the client's lc_messages language - 'ERREUR', 'FEHLER', ...), so
-					// comparing it to the English 'ERROR' misreads a confirmed refusal on a non-English
-					// server, and a FATAL/PANIC (the session was terminated before the ack arrived)
-					// also carries a severity. node-postgres does not expose the protocol's
-					// non-localized 'V' severity either. Classify by SQLSTATE instead: a digit-led
-					// SQLSTATE outside the connection (08), insufficient-resource (53), operator-
-					// intervention (57) and system-error (58) classes is a normal ERROR - the server
-					// evaluated the COMMIT and answered "no" (e.g. a deferred constraint), so nothing
-					// was applied: roll back and surface the server's own error.
-					if (typeof sqlstate === 'string' && /^[0-9][0-9A-Z]{4}$/.test(sqlstate) && !/^(08|53|57|58)/.test(sqlstate)) {
+					// Any OTHER server ErrorResponse is a confirmed refusal: the server evaluated the
+					// COMMIT and answered "no" (a deferred constraint violation, a deferred trigger's
+					// RAISE EXCEPTION P0001, ...), so nothing was applied - roll back and surface the
+					// server's own error, keeping its SQLSTATE as the error code.
+					if (server && typeof sqlstate === 'string') {
 						await rollback()
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
-					// FATAL/PANIC (the session died), a lost connection (no SQLSTATE, or a Node
-					// system code such as ECONNRESET, which is never digit-led) or an excluded
-					// resource/shutdown/system class (the server could not complete the COMMIT): the
-					// server may already have committed, so this is an ambiguous outcome, NOT a
-					// confirmed failure (distinguish it from COMMIT_ROLLED_BACK, where the server said
-					// nothing was applied). Drop the client without ROLLBACK - a ROLLBACK on a dead
-					// socket cannot clarify the outcome and only delays the error.
+					// Not a server ErrorResponse: a lost connection (no SQLSTATE, or a Node system
+					// code such as ECONNRESET). The server may already have committed, so this is an
+					// ambiguous outcome, NOT a confirmed failure (distinguish it from
+					// COMMIT_ROLLED_BACK, where the server said nothing was applied). Drop the client
+					// without ROLLBACK - a ROLLBACK on a dead socket cannot clarify the outcome and
+					// only delays the error.
 					broken = true
 					const msg = err instanceof Error ? err.message : String(err)
 					return { ok: false, error: { message: `pg: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }

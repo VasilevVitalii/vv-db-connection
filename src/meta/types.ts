@@ -46,11 +46,21 @@ export interface TableDescription {
 	objectType: 'table' | 'view'
 	comment: string | null
 	columns: ColumnInfo[]
+	/**
+	 * Имена колонок ОБЫЧНОГО первичного ключа. Временный PK PostgreSQL 18
+	 * (PRIMARY KEY … WITHOUT OVERLAPS) сюда не попадает — он исключается как не
+	 * представимый в ColumnInfo (см. describeTable).
+	 */
 	primaryKey: string[]
 }
 
 export type ReferentialAction = 'NO ACTION' | 'CASCADE' | 'SET NULL' | 'SET DEFAULT' | 'RESTRICT'
 
+/**
+ * Временные внешние ключи PostgreSQL 18 (FOREIGN KEY … PERIOD, pg_constraint.conperiod)
+ * из результата ИСКЛЮЧЕНЫ: ForeignKey не несёт признак PERIOD (паритет vv-db-mcp/types.ts),
+ * и выдавать их за обычные ключи нельзя. Отдельного поля поэтому нет — см. listForeignKeys.
+ */
 export interface ForeignKey {
 	name: string
 	schema: string | null
@@ -106,6 +116,12 @@ export interface IndexInfo {
 	filterDefinition?: string | null
 }
 
+/**
+ * Временные ограничения PostgreSQL 18 (PRIMARY KEY/UNIQUE … WITHOUT OVERLAPS,
+ * pg_constraint.conperiod) из результата ИСКЛЮЧЕНЫ: ConstraintInfo не несёт признак PERIOD
+ * (паритет vv-db-mcp/types.ts), и выдавать их за обычные нельзя. Отдельного поля поэтому
+ * нет — см. listConstraints.
+ */
 export interface ConstraintInfo {
 	name: string
 	type: 'primary_key' | 'unique' | 'check'

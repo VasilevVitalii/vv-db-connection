@@ -297,6 +297,20 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	// the next token in operand position, and any other significant token drops it (IS was a
 	// plain operand keyword: IS NULL / IS NOT NULL).
 	let pendingIs: 0 | 1 | 2 | 3 = 0
+	// An unfinished AT awaiting its TIME ZONE, carried ACROSS match boundaries the same way
+	// as pendingSimilar: `AT -- c\n TIME ZONE :z` splits the operator across slices because a
+	// comment is itself an atom match and never lands in `between`. State 1 = after AT,
+	// 2 = after AT TIME (awaiting ZONE); ZONE completes the operator and leaves the next token
+	// in operand position. ZONE is NOT an unconditional operand marker - a bare `zone` can be
+	// a column name - so only the pending state (a real AT TIME before it) arms it.
+	let pendingAt: 0 | 1 | 2 = 0
+	// A matching operator (LIKE/ILIKE/SIMILAR TO) has been seen and its predicate is still
+	// open, so a following ESCAPE keyword (that operator's escape clause) leaves its escape
+	// character in operand position: ARRAY[x LIKE :p ESCAPE :e] binds both. ESCAPE is NOT an
+	// operand keyword either - a bare `escape` can be a column name - so it fires only while
+	// this flag is armed, and the flag is dropped by any token that ends the predicate (a
+	// comma, `]`, or another operand keyword).
+	let pendingEscape = false
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
@@ -332,6 +346,9 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					if (keywordOf(between.slice(k, wEnd)) === 'TO') {
 						operandExpected = true
 						pendingSimilar = false
+						// SIMILAR TO is a matching operator: its pattern may carry an ESCAPE
+						// clause, so arm the escape flag exactly like LIKE/ILIKE do.
+						pendingEscape = true
 						k = wEnd
 						continue
 					}
@@ -366,8 +383,36 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					pendingIs = 0
 				}
 			}
+			if (pendingAt !== 0) {
+				// An unfinished AT awaits its TIME ZONE. The first significant token decides:
+				// TIME (after AT) and ZONE (after AT TIME) continue the compound; ZONE
+				// completes it and leaves the next token in operand position. Anything else
+				// means AT was an ordinary token (a value), so the pending state is dropped
+				// and the token is processed normally below.
+				const pc = between.charCodeAt(k)
+				if (isIdentCont(pc)) {
+					let wEnd = k
+					while (wEnd < between.length && isIdentCont(between.charCodeAt(wEnd))) wEnd++
+					const w = keywordOf(between.slice(k, wEnd))
+					if (pendingAt === 1 && w === 'TIME') {
+						pendingAt = 2
+						k = wEnd
+						continue
+					}
+					if (pendingAt === 2 && w === 'ZONE') {
+						operandExpected = true
+						pendingAt = 0
+						k = wEnd
+						continue
+					}
+					pendingAt = 0
+					// Fall through: the identifier branch below reads the same word.
+				} else {
+					pendingAt = 0
+				}
+			}
 			if (ch === '[') { depth++; bracketParen.push(paren); operandExpected = true; k++; continue }
-			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; k++; continue }
+			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; pendingEscape = false; k++; continue }
 			if (ch === '(') { paren++; operandExpected = true; k++; continue }
 			if (ch === ')') { if (paren > 0) paren--; operandExpected = false; k++; continue }
 			const code = between.charCodeAt(k)
@@ -390,15 +435,37 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					k = end
 					continue
 				}
+				// ESCAPE is not an operand keyword: only in the escape-clause of a matching
+				// operator (LIKE/ILIKE/SIMILAR TO) does it precede an operand. pendingEscape is
+				// armed by those operators and drops once the escape character is positioned.
+				if (pendingEscape && word === 'ESCAPE') {
+					operandExpected = true
+					pendingEscape = false
+					k = end
+					continue
+				}
 				operandExpected = word !== null && OPERAND_KEYWORDS.has(word)
+				// LIKE and ILIKE are matching operators whose pattern may carry an ESCAPE
+				// clause; arm the escape flag so a later ESCAPE leaves its operand in bind
+				// position. Any OTHER operand keyword starts a new expression and ends the
+				// predicate, so it disarms the flag (a column named `escape` after AND/OR is
+				// not an escape clause).
+				if (word === 'LIKE' || word === 'ILIKE') {
+					pendingEscape = true
+				} else if (operandExpected) {
+					pendingEscape = false
+				}
 				// IS also opens the IS [NOT] DISTINCT FROM compound (tracked by pendingIs): IS
 				// alone still precedes an operand (it stays in OPERAND_KEYWORDS), and the pending
 				// state lets NOT/DISTINCT/FROM complete the operator across comments.
 				if (word === 'IS') pendingIs = 1
+				// AT opens the AT TIME ZONE compound (tracked by pendingAt): AT alone is a
+				// value, and only a following TIME then ZONE completes the operator.
+				if (word === 'AT') pendingAt = 1
 				k = end
 				continue
 			}
-			if (code === 0x2c /* , */) { operandExpected = true; k++; continue }
+			if (code === 0x2c /* , */) { operandExpected = true; pendingEscape = false; k++; continue }
 			if (isOperatorChar(code)) {
 				// The whole operator token - one char or a user-defined run like #, ->>
 				// or <@ - is followed by an operand, so the next :name binds.
@@ -418,6 +485,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 				operandExpected = false
 				pendingSimilar = false
 				pendingIs = 0
+				pendingAt = 0
 			}
 			return match
 		}
@@ -431,6 +499,8 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		if (depth > 0 && paren === bracketParen[depth - 1] && !operandExpected) {
 			pendingSimilar = false
 			pendingIs = 0
+			pendingAt = 0
+			pendingEscape = false
 			return match
 		}
 		// A bind parameter is a significant token (a value): after :lo the next colon in
@@ -438,6 +508,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		operandExpected = false
 		pendingSimilar = false
 		pendingIs = 0
+		pendingAt = 0
 		return fn(groups.ph)
 	})
 }

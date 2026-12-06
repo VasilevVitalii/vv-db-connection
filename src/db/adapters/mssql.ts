@@ -954,7 +954,12 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// release on the already-closed connection without closing it a second time.
 			const forceReleaseTx = (): void => {
 				const conn = (tx as { _acquiredConnection?: unknown } | undefined)?._acquiredConnection
-				if (conn === undefined || conn === releasedConn) return
+				// The driver nulls _acquiredConnection (not undefined) once it has already
+				// handed the borrow back to the pool — e.g. a BEGIN failure that returned the
+				// connection before rejecting. Treating null as "absent" keeps the error
+				// handler from dereferencing `c.socket` on null (which would throw before
+				// teardown() could reach pool.close(), leaking the dedicated pool).
+				if (conn == null || conn === releasedConn) return
 				const c = conn as { socket?: { destroy(): void }; close?: () => void }
 				if (conn !== excludedConn) {
 					let excluded = false

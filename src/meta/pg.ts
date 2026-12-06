@@ -111,6 +111,14 @@ export const pgCatalog: CatalogAdapter = {
 
 	async describeTable(db, o) {
 		const schema = o.schema ?? 'public'
+		// PostgreSQL 18 вводит временные PRIMARY KEY/UNIQUE (WITHOUT OVERLAPS) с
+		// pg_constraint.conperiod = true: TableDescription/ColumnInfo не могут нести признак
+		// PERIOD (паритет vv-db-mcp/types.ts), поэтому временный PK нельзя выдавать за обычный
+		// первичный ключ — исключаем его из primaryKey на 18+. На старых версиях столбца
+		// conperiod нет, и ссылка на него роняла бы любой describeTable.
+		const ver = await pgServerMajor(db, o)
+		if (!ver.ok) return ver
+		const hasConperiod = ver.result >= 18
 		// Описание читается несколькими запросами без общего снимка каталога: конкурентный
 		// DDL между ними может «порвать» описание (чтение не атомарно).
 		const [head, cols, pk] = await Promise.all([
@@ -209,6 +217,7 @@ export const pgCatalog: CatalogAdapter = {
 			 CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
 			 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum
 			 WHERE c.relname::text = :table AND n.nspname::text = :schema AND i.indisprimary AND u.ord <= i.indnkeyatts
+			   ${hasConperiod ? 'AND NOT EXISTS (SELECT 1 FROM pg_constraint pc WHERE pc.conindid = i.indexrelid AND pc.conperiod)' : ''}
 			 ORDER BY u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
@@ -427,18 +436,26 @@ export const pgCatalog: CatalogAdapter = {
 		const want = o.type
 
 		if (want === undefined || want === 'primary_key' || want === 'unique') {
+			// PostgreSQL 18 вводит временные PRIMARY KEY/UNIQUE (WITHOUT OVERLAPS) с
+			// pg_constraint.conperiod = true: ConstraintInfo не может нести признак PERIOD
+			// (паритет vv-db-mcp/types.ts), поэтому такое ограничение нельзя выдавать за обычное —
+			// исключаем его на 18+. На старых версиях столбца conperiod нет, и ссылка на него
+			// роняла бы listConstraints.
+			const ver = await pgServerMajor(db, o)
+			if (!ver.ok) return ver
+			const hasConperiod = ver.result >= 18
 			const rows = await queryRows(
 				db,
 				`SELECT con.conname AS name, con.contype AS type, a.attname AS column_name
-				 FROM pg_constraint con
-				 JOIN pg_class t ON t.oid = con.conrelid
-				 JOIN pg_namespace n ON n.oid = t.relnamespace
-				 JOIN pg_index i ON i.indexrelid = con.conindid
-				 CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(col, ord)
-				 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.col
-				 WHERE t.relname::text = :table AND n.nspname::text = :schema AND con.contype IN ('p','u')
-				   AND u.ord <= i.indnkeyatts
-				 ORDER BY con.conname, u.ord`,
+			 FROM pg_constraint con
+			 JOIN pg_class t ON t.oid = con.conrelid
+			 JOIN pg_namespace n ON n.oid = t.relnamespace
+			 JOIN pg_index i ON i.indexrelid = con.conindid
+			 CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(col, ord)
+			 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.col
+			 WHERE t.relname::text = :table AND n.nspname::text = :schema AND con.contype IN ('p','u')
+			   AND u.ord <= i.indnkeyatts ${hasConperiod ? 'AND NOT con.conperiod' : ''}
+			 ORDER BY con.conname, u.ord`,
 				[p('table', o.table), p('schema', schema)],
 				o,
 			)
@@ -559,6 +576,12 @@ export const pgCatalog: CatalogAdapter = {
 		if (o.schema !== undefined) params.push(p('schema', o.schema))
 		if (o.table !== undefined) params.push(p('table', o.table))
 
+		// Клон триггера на секции (tgparentid <> 0) — не самостоятельный объект DDL: в общем
+		// списке (без фильтра table) исключаем его, иначе выгрузка схемы получила бы
+		// конфликтующий CREATE TRIGGER на секции. При запросе триггеров КОНКРЕТНОЙ таблицы
+		// (секции) клон — это триггер, реально срабатывающий на ней, поэтому включаем его,
+		// иначе триггеры секции потерялись бы вовсе.
+		const parentClause = o.table === undefined ? 'AND t.tgparentid = 0' : ''
 		const rows = await queryRows(
 			db,
 			`SELECT n.nspname AS schema_name, t.tgname AS name, c.relname AS table_name,
@@ -566,7 +589,7 @@ export const pgCatalog: CatalogAdapter = {
 			 FROM pg_trigger t
 			 JOIN pg_class c ON c.oid = t.tgrelid
 			 JOIN pg_namespace n ON n.oid = c.relnamespace
-			 WHERE NOT t.tgisinternal AND t.tgparentid = 0 ${schemaClause} ${tableClause}`,
+			 WHERE NOT t.tgisinternal ${parentClause} ${schemaClause} ${tableClause}`,
 			params,
 			o,
 		)

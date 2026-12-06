@@ -568,3 +568,67 @@ test('pg: IS alone (IS NULL / IS NOT NULL) is not the DISTINCT FROM operator', (
 	assert.equal(mapPlaceholders('SELECT ARRAY[x IS NOT NULL]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x IS NOT NULL]')
 })
 
+// scan-20261206-0008 #5: LIKE/ILIKE/SIMILAR TO take an optional ESCAPE clause, and the
+// escape character after ESCAPE is in operand position - so a :name there binds inside
+// [ ... ]. ESCAPE was read as an ordinary identifier (a value), leaving the escape char
+// misread as a slice upper bound. ESCAPE is recognised only in the matching-operator
+// context (armed by LIKE/ILIKE/SIMILAR TO): a bare `escape` can be a column name.
+test('pg: a bind after the ESCAPE clause of LIKE/ILIKE/SIMILAR TO binds', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE :pattern ESCAPE :escape_char]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE @pattern ESCAPE @escape_char]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x ILIKE :pattern ESCAPE :escape_char]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x ILIKE @pattern ESCAPE @escape_char]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x NOT LIKE :pattern ESCAPE :escape_char]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x NOT LIKE @pattern ESCAPE @escape_char]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x SIMILAR TO :pattern ESCAPE :escape_char]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x SIMILAR TO @pattern ESCAPE @escape_char]')
+	// A string escape character is a value, not a bind: the pattern binds, the string stays text.
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE :pattern ESCAPE '!']", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE @pattern ESCAPE '!']")
+})
+
+// scan-20261206-0008 #5: ESCAPE is armed by the matching operator and kept across match
+// boundaries (a line comment is itself an atom match), so a comment between the pattern and
+// ESCAPE is whitespace and the escape character still binds.
+test('pg: ESCAPE split by a comment still marks the escape character operand', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[x LIKE :pattern -- c\n ESCAPE :escape_char]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x LIKE @pattern -- c\n ESCAPE @escape_char]")
+})
+
+// scan-20261206-0008 #5: a bare `escape` is a column name, not an escape clause - only a
+// matching operator arms the flag, so a :name after `escape` in a slice is the upper bound
+// (a column), not a bind.
+test('pg: a bare escape is a column name, not an escape clause', () => {
+	assert.equal(mapPlaceholders('SELECT arr[escape:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[escape:hi]')
+	// Once the predicate ends (a comma), a following `escape` is a column again.
+	assert.equal(mapPlaceholders('SELECT ARRAY[x LIKE :p, escape:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x LIKE @p, escape:hi]')
+})
+
+// scan-20261206-0008 #5: AT TIME ZONE is one multi-word operator, so the timezone operand
+// after ZONE is in operand position and a :name there binds inside [ ... ]. The old lexer
+// read AT, TIME and ZONE as ordinary identifiers, so ZONE reset operandExpected and the
+// :zone after it was misread as a slice separator. ZONE is recognised only as the third
+// word of AT TIME ZONE - a bare `zone` can be a column name.
+test('pg: a bind after AT TIME ZONE inside brackets binds', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[ts AT TIME ZONE :zone]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[ts AT TIME ZONE @zone]')
+	// Whitespace between the operator's words is irrelevant.
+	assert.equal(mapPlaceholders('SELECT ARRAY[ts AT	TIME	ZONE :zone]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[ts AT	TIME	ZONE @zone]')
+	// A string timezone is a value, not a bind: it stays text and a trailing bind still fires.
+	assert.equal(mapPlaceholders("SELECT ARRAY[ts AT TIME ZONE 'UTC', :v]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[ts AT TIME ZONE 'UTC', @v]")
+})
+
+// scan-20261206-0008 #5: the operator's words can be split by comments (whitespace): the
+// pending AT state must survive match boundaries and only a real TIME then ZONE completes
+// the operator.
+test('pg: AT TIME ZONE split by a comment still binds the timezone operand', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[ts AT -- c\n TIME ZONE :zone]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[ts AT -- c\n TIME ZONE @zone]")
+	assert.equal(mapPlaceholders("SELECT ARRAY[ts AT TIME -- c\n ZONE :zone]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[ts AT TIME -- c\n ZONE @zone]")
+	// The masked-comment path (the real pg adapter): a block comment between the operator's
+	// words is whitespace and the operator still completes.
+	const { masked, restore, skip } = maskPgBlockComments('SELECT ARRAY[ts AT /* c */ TIME ZONE :zone]')
+	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), 'SELECT ARRAY[ts AT /* c */ TIME ZONE @zone]')
+})
+
+// scan-20261206-0008 #5: a bare `zone` is a column name, not the tail of AT TIME ZONE - only
+// a real AT TIME before it arms the pending state, so a :name after `zone` in a slice is the
+// upper bound (a column), not a bind. A lone AT that is never followed by TIME ZONE drops the
+// pending state the same way.
+test('pg: a bare zone (or a lone AT) is not the AT TIME ZONE operator', () => {
+	assert.equal(mapPlaceholders('SELECT arr[zone:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[zone:hi]')
+	assert.equal(mapPlaceholders('SELECT arr[at:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[at:hi]')
+})
+
