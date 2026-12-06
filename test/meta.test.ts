@@ -786,10 +786,11 @@ test('meta ora: listTriggers исключает триггеры вложенн�
 	assert.ok(sqlLog[0]!.includes('t.column_name IS NULL'))
 })
 
-// #37 (scan-20261206-0046): встроенный XMLTYPE принадлежит схеме SYS, но DATA_TYPE_OWNER при
-// этом не NULL — признак «пользовательский тип» для него не работает. Точная пара SYS+XMLTYPE
-// классифицируется как встроенная (dataType='xmltype'), одноимённый пользовательский тип из
-// другой схемы остаётся квалифицированным (иначе бы стёрлось различие с встроенным).
+// #37 (scan-20261206-0046) + #40 (scan-20261206-0049 #1): встроенный XMLTYPE принадлежит
+// схеме SYS, но DATA_TYPE_OWNER при этом не NULL — признак «пользовательский тип» для него не
+// работает. Точная пара SYS+XMLTYPE классифицируется как встроенная (dataType='xmltype');
+// одноимённый пользовательский тип (в т.ч. с регистром в кавычках — "Sys"."XmlType") остаётся
+// квалифицированным, т.к. встроенные каталожные имена всегда в верхнем регистре.
 test('meta ora: встроенный XMLTYPE схемы SYS не квалифицируется владельцем', async () => {
 	const db = metaDb('ora', [
 		[{ name: 'APP' }],
@@ -797,6 +798,7 @@ test('meta ora: встроенный XMLTYPE схемы SYS не квалифи�
 		[
 			{ position: 1, name: 'DOC', data_type: 'XMLTYPE', data_type_owner: 'SYS', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 			{ position: 2, name: 'CUSTOM', data_type: 'XMLTYPE', data_type_owner: 'APP', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 3, name: 'QUOTED', data_type: 'XmlType', data_type_owner: 'Sys', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 		],
 		[{ name: 'ID' }],
 	])
@@ -804,11 +806,14 @@ test('meta ora: встроенный XMLTYPE схемы SYS не квалифи�
 	assert.ok(r.ok)
 	assert.equal(r.result.columns[0]!.dataType, 'xmltype')
 	assert.equal(r.result.columns[1]!.dataType, '"APP"."XMLTYPE"')
+	assert.equal(r.result.columns[2]!.dataType, '"Sys"."XmlType"')
 })
 
-// #38 (scan-20261206-0047) + #39 (scan-20261206-0048): precision/scale берутся из каталога
-// независимо от категории — NUMBER(5,0) → integer сохраняет 5/0, FLOAT(p) сохраняет объявленную
-// двоичную точность p (scale — null). TIMESTAMP пишет дробные секунды в DATA_SCALE — их не берём.
+// #38 (scan-20261206-0047) + #39 (scan-20261206-0048) + #41 (scan-20261206-0049 #2):
+// precision/scale берутся из каталога независимо от категории и ТОЛЬКО для встроенных
+// NUMBER/FLOAT (DATA_TYPE_OWNER NULL) — NUMBER(5,0) → integer сохраняет 5/0, FLOAT(p) —
+// двоичную точность p (scale — null). TIMESTAMP хранит дробные секунды в DATA_SCALE, а Oracle
+// заполняет DATA_SCALE нулём и у нечисловых типов — поэтому пользовательские типы не выдаём.
 test('meta ora: NUMBER(5,0) сохраняет precision/scale в категории integer', async () => {
 	const db = metaDb('ora', [
 		[{ name: 'APP' }],
@@ -818,6 +823,7 @@ test('meta ora: NUMBER(5,0) сохраняет precision/scale в категор
 			{ position: 2, name: 'DECV', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: 5, num_scale: 2, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 			{ position: 3, name: 'FLT', data_type: 'FLOAT', data_type_owner: null, char_len: null, data_length: 22, num_precision: 126, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 			{ position: 4, name: 'TSTZ', data_type: 'TIMESTAMP(6)', data_type_owner: null, char_len: null, data_length: 11, num_precision: null, num_scale: 6, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 5, name: 'USRNUM', data_type: 'Number', data_type_owner: 'APP', char_len: null, data_length: null, num_precision: null, num_scale: 0, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 		],
 		[{ name: 'ID' }],
 	])
@@ -834,6 +840,8 @@ test('meta ora: NUMBER(5,0) сохраняет precision/scale в категор
 	assert.equal(r.result.columns[2]!.scale, null)
 	assert.equal(r.result.columns[3]!.precision, null)
 	assert.equal(r.result.columns[3]!.scale, null)
+	assert.equal(r.result.columns[4]!.precision, null)
+	assert.equal(r.result.columns[4]!.scale, null)
 })
 
 // #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО

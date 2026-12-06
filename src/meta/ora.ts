@@ -323,9 +323,10 @@ export const oraCatalog: CatalogAdapter = {
 			// A.B.C. Встроенный тип — в нижнем регистре; классификация ниже опирается на него.
 			// Исключение: встроенный XMLTYPE принадлежит схеме SYS, но это не пользовательский
 			// тип — точная пара SYS+XMLTYPE остаётся встроенной (xmltype), иначе dataType стал
-			// бы "SYS"."XMLTYPE" и LOB/классификатор не узнали бы встроенный тип. Одноимённый
-			// пользовательский тип из другой схемы по-прежнему квалифицируется.
-			const builtinXml = typeOwner != null && typeOwner.toUpperCase() === 'SYS' && rawType.toUpperCase() === 'XMLTYPE'
+			// бы "SYS"."XMLTYPE" и LOB/классификатор не узнали бы встроенный тип. Регистр важен:
+			// встроенные имена всегда в верхнем регистре, поэтому "Sys"."XmlType" (пользовательский
+			// тип) остаётся квалифицированным.
+			const builtinXml = typeOwner === 'SYS' && rawType === 'XMLTYPE'
 			const qualified = builtinXml ? rawType.toLowerCase() : typeOwner != null ? (typeOwner ? `${qid(typeOwner)}.${qid(rawType)}` : qid(rawType)) : rawType.toLowerCase()
 			// Колонка REF хранит имя объектного типа в DATA_TYPE, а признак ссылки — отдельно
 			// в DATA_TYPE_MOD ('REF'). Без префикса REF-колонка получила бы тот же dataType,
@@ -342,11 +343,12 @@ export const oraCatalog: CatalogAdapter = {
 				typeCategory: cat,
 				length: oraLength(dataType, cat, N(r, 'char_len'), N(r, 'data_length'), charUsed),
 				charUsed: charUsed === 'B' || charUsed === 'C' ? charUsed : undefined,
-				// precision/scale — из каталога независимо от категории: NUMBER(5,0) → integer
-				// сохраняет 5/0; FLOAT(p) — объявленную двоичную точность p (scale — null).
-				// TIMESTAMP пишет дробные секунды в DATA_SCALE, поэтому scale берём только для NUMBER.
-				precision: (rawType.toUpperCase() === 'NUMBER' || rawType.toUpperCase() === 'FLOAT') ? N(r, 'num_precision') : null,
-				scale: rawType.toUpperCase() === 'NUMBER' ? scale : null,
+				// precision/scale — только для встроенных NUMBER/FLOAT (DATA_TYPE_OWNER NULL),
+				// независимо от категории: NUMBER(5,0) → integer сохраняет 5/0; FLOAT(p) — двоичную
+				// точность p. Пользовательские типы и TIMESTAMP — null (Oracle заполняет DATA_SCALE
+				// нулём и у нечисловых, TIMESTAMP хранит там дробные секунды).
+				precision: typeOwner == null && (rawType === 'NUMBER' || rawType === 'FLOAT') ? N(r, 'num_precision') : null,
+				scale: typeOwner == null && rawType === 'NUMBER' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
 				// DATA_DEFAULT хранит и выражение виртуальной колонки, и вызов NEXTVAL внутренней
 				// последовательности identity-колонки (ISEQ$$_… для GENERATED AS IDENTITY) — ни то,
