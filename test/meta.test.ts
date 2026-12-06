@@ -806,9 +806,9 @@ test('meta ora: встроенный XMLTYPE схемы SYS не квалифи�
 	assert.equal(r.result.columns[1]!.dataType, '"APP"."XMLTYPE"')
 })
 
-// #38 (scan-20261206-0047): precision/scale сохраняются для NUMBER независимо от категории —
-// NUMBER(5,0) классифицируется как integer, но его точность 5 и масштаб 0 значимы для DDL.
-// Прочие типы (FLOAT — бинарная точность) precision/scale не выдают.
+// #38 (scan-20261206-0047) + #39 (scan-20261206-0048): precision/scale берутся из каталога
+// независимо от категории — NUMBER(5,0) → integer сохраняет 5/0, FLOAT(p) сохраняет объявленную
+// двоичную точность p (scale — null). TIMESTAMP пишет дробные секунды в DATA_SCALE — их не берём.
 test('meta ora: NUMBER(5,0) сохраняет precision/scale в категории integer', async () => {
 	const db = metaDb('ora', [
 		[{ name: 'APP' }],
@@ -817,6 +817,7 @@ test('meta ora: NUMBER(5,0) сохраняет precision/scale в категор
 			{ position: 1, name: 'INTV', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: 5, num_scale: 0, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 			{ position: 2, name: 'DECV', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: 5, num_scale: 2, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 			{ position: 3, name: 'FLT', data_type: 'FLOAT', data_type_owner: null, char_len: null, data_length: 22, num_precision: 126, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 4, name: 'TSTZ', data_type: 'TIMESTAMP(6)', data_type_owner: null, char_len: null, data_length: 11, num_precision: null, num_scale: 6, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
 		],
 		[{ name: 'ID' }],
 	])
@@ -829,8 +830,10 @@ test('meta ora: NUMBER(5,0) сохраняет precision/scale в категор
 	assert.equal(r.result.columns[1]!.precision, 5)
 	assert.equal(r.result.columns[1]!.scale, 2)
 	assert.equal(r.result.columns[2]!.typeCategory, 'float')
-	assert.equal(r.result.columns[2]!.precision, null)
+	assert.equal(r.result.columns[2]!.precision, 126)
 	assert.equal(r.result.columns[2]!.scale, null)
+	assert.equal(r.result.columns[3]!.precision, null)
+	assert.equal(r.result.columns[3]!.scale, null)
 })
 
 // #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО
