@@ -1357,7 +1357,12 @@ test('close() returns while a timed-out probe still hangs', async (t) => {
 	dbAny._createAdapter = async () => adapter()
 
 	now = 31_000
-	const r = await db.exec('SELECT 2', []) // pings, times out, teardown never confirmed -> fails
+	// The condemned-socket teardown confirmation (and the probe grace that precedes it) are
+	// unref'd timers, so a bare await here leaves the event loop with no ref'd handle during
+	// the ~30 ms confirmation window. On Node 22 the runner's beforeExit then fires mid-test
+	// and cancels the rest of the file. settleWithin arms a ref'd wall-clock watchdog that
+	// keeps the loop alive until the connect error lands.
+	const r = await settleWithin(db.exec('SELECT 2', []), 'the condemned-socket query to fail once the teardown is never confirmed')
 	assert.equal(r.ok, false, 'the query fails when the condemned socket never confirms its teardown')
 	assert.equal(r.error?.kind, 'connect', 'the failure is reported as a connection error')
 	// The ping really ran (its adapter call still hangs) and the real query never followed it.
