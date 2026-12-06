@@ -285,9 +285,10 @@ function splitStatements(boundary: string): string[] {
 	// body's closing END), and `SELECT 1 case` is an alias, not a CASE expression. An alias
 	// always FOLLOWS an expression, so the code right before it (whitespace only) is a value: an
 	// identifier/number/keyword (left as-is by toBoundaryText), a string/quoted identifier/
-	// dollar-quote (flattened to 'x'), or a closing ')'/']'. A closing END is preceded by ';' or
-	// nothing, an opening CASE by a clause keyword or ','/'('/operator - never by a value. (#12, #25)
-	const VALUE_END = new RegExp(`(?:${ident}|\\)|\\])${ws}*$`, 'u')
+	// dollar-quote (flattened to 'x'), a closing ')'/']', or the trailing '.' of a float literal
+	// (`SELECT 1. end`). A closing END is preceded by ';' or nothing, an opening CASE by a clause
+	// keyword or ','/'('/operator - never by a value. (#12, #25, #26)
+	const VALUE_END = new RegExp(`(?:${ident}|\\)|\\]|\\.)${ws}*$`, 'u')
 	const re = new RegExp(
 		`(?<!${ident})BEGIN${ws}+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
@@ -385,8 +386,10 @@ function changesStandardConformingStrings(sql: string): boolean {
 	for (const rawStmt of splitStatements(boundary)) {
 		const stmt = rawStmt.replace(/^\s+/, '')
 		// SET [ SESSION | LOCAL ] <name> [ = | TO ] ... (any value: the mode is pinned to on,
-		// so even a redundant = on is rejected as unsupported)
-		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		// so even a redundant = on is rejected as unsupported). A dotted name is a DIFFERENT
+		// (custom) parameter - the boundary must also reject '.', or `standard_conforming_strings.example`
+		// would be read as the pinned setting. (#26)
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s+standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}.])/iu.test(stmt)) return true
 		// SET/SESSION/LOCAL and the quoted name are all matched ASCII case-insensitively:
 		// PostgreSQL accepts any casing of the keyword and resolves the quoted GUC name without
 		// regard to case, so `SET "STANDARD_CONFORMING_STRINGS" = off` is the same parameter.
@@ -394,15 +397,15 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// following identifier character (a second, unquoted token glued to the quote) and a
 		// following double quote - `""` is an escaped quote, so the identifier is longer than
 		// the pinned name (`"standard_conforming_strings""` is a DIFFERENT parameter). (#11)
-		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}"])/iu.test(stmt)) return true
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}".])/iu.test(stmt)) return true
 		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
 		// role/database default, which may be off even though the session started with on. ALL
 		// is matched as a whole keyword - a RESET of a different parameter whose name merely
 		// STARTS with "all" (e.g. RESET allocation) is not this and must not be blocked.
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}.]))/iu.test(stmt)) return true
 		// RESET/SESSION/LOCAL and the quoted name: same ASCII case-insensitivity as SET, and
 		// the same closing-quote boundary check (a following `"` is an escaped quote). (#11)
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}"])/iu.test(stmt)) return true
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}".])/iu.test(stmt)) return true
 		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
 		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
 		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true

@@ -2009,6 +2009,60 @@ test('pg: a bare (no-AS) END/CASE alias inside a BEGIN ATOMIC body is not a stru
 	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
 })
 
+// scan-20261206-0026 #1: `SELECT 1. end` - the '.' terminates a float literal, so `end` is still
+// a bare column alias; the scanner must not read it as the body's closing END. Same for `1. case`.
+test('pg: a bare END/CASE alias after a float literal (trailing dot) inside a BEGIN ATOMIC body is not structural (#26)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1. end; END',
+		'CREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1. case; SELECT 2; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
+// scan-20261206-0026 #2: a dotted GUC name is a DIFFERENT (custom) parameter, not the pinned
+// standard_conforming_strings. The boundary accepted '.' as the end of the name, so
+// `SET standard_conforming_strings.example = 'on'` was rejected as a pinned-mode change. The
+// dotted name (quoted first component included) must reach connect(), not be rejected.
+test('pg: a dotted custom parameter is not the pinned standard_conforming_strings (#26)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'SET standard_conforming_strings.example = \'on\'',
+		'SET standard_conforming_strings.off = \'on\'',
+		'RESET standard_conforming_strings.example',
+		'SET "standard_conforming_strings".example = \'on\'',
+		'RESET "standard_conforming_strings".example',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: a different parameter must not be rejected`)
+	}
+	assert.equal(connected, 5, 'only the dotted parameters reached connect()')
+})
+
 // scan-20261206-0025 #1 (reverse): a bare `case` alias must not swallow the ';' after the body's
 // real END, which would hide a trailing COMMIT from tx control.
 test('pg: a bare (no-AS) CASE alias inside a BEGIN ATOMIC body does not hide a trailing COMMIT (#25)', async (t) => {
