@@ -3,6 +3,7 @@ import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
+	DefinitionInfo,
 	ForeignKey,
 	IndexColumn,
 	IndexInfo,
@@ -775,6 +776,48 @@ export const mssqlCatalog: CatalogAdapter = {
 		if (!rows.ok) return rows
 		const out: SequenceRef[] = []
 		for (const r of rows.result) out.push({ schema: S(r, 'schema_name'), name: String(r.name) })
+		return { ok: true, result: out }
+	},
+
+	async getDdl(db, o) {
+		const typeClause: Record<DefinitionInfo['objectType'], string> = {
+			view: "o.type = 'V'",
+			// CLR-рутины (PC/FS/FT/AF) listRoutines возвращает; здесь включаем те же типы,
+			// чтобы существующий объект не отвечал пустым списком (текст для них — null).
+			procedure: "o.type IN ('P','PC')",
+			function: "o.type IN ('FN','IF','TF','FS','FT','AF')",
+			trigger: "o.type = 'TR'",
+		}
+		const tableClause = o.objectType === 'trigger' && o.table !== undefined ? 'AND t.name = :table' : ''
+		const schemaClause = o.schema !== undefined ? 'AND s.name = :schema' : `AND ${NON_SYSTEM}`
+		const params: TDbParam[] = [p('name', o.name)]
+		if (o.schema !== undefined) params.push(p('schema', o.schema))
+		if (o.objectType === 'trigger' && o.table !== undefined) params.push(p('table', o.table))
+
+		const rows = await queryRows(
+			db,
+			`SELECT s.name AS schema_name, o.name AS name, o.type AS type,
+			        m.definition AS definition, t.name AS table_name
+			 FROM sys.objects o
+			 JOIN sys.schemas s ON s.schema_id = o.schema_id
+			 LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+			 LEFT JOIN sys.objects t ON t.object_id = o.parent_object_id AND t.type IN ('U','V')
+			 WHERE ${typeClause[o.objectType]} AND o.name = :name ${schemaClause} ${tableClause}`,
+			params,
+			o,
+		)
+		if (!rows.ok) return rows
+		const out: DefinitionInfo[] = []
+		for (const r of rows.result) {
+			out.push({
+				schema: S(r, 'schema_name'),
+				name: String(r.name),
+				table: S(r, 'table_name'),
+				objectType: o.objectType,
+				definition: S(r, 'definition'),
+				definitionKind: 'full',
+			})
+		}
 		return { ok: true, result: out }
 	},
 }

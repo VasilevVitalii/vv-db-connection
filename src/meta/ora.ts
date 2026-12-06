@@ -4,6 +4,7 @@ import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
+	DefinitionInfo,
 	ForeignKey,
 	IndexInfo,
 	MetaOpts,
@@ -57,6 +58,22 @@ function oraLength(dataType: string, cat: string, charLen: number | null, dataLe
 const bin = (col: string, bind: string): string => `NLSSORT(${col}, 'NLS_SORT=BINARY') = NLSSORT(${bind}, 'NLS_SORT=BINARY')`
 // SQL-экранирование идентификатора Oracle: двойные кавычки с удвоением вложенных.
 const qid = (id: string): string => `"${id.replace(/"/g, '""')}"`
+
+// Собирает полный CREATE OR REPLACE из строк ALL_SOURCE (типы PROCEDURE/FUNCTION, только
+// standalone): склеивает тело через \n (граница строк значима — без разделителя
+// `PROCEDURE p IS` + `BEGIN` сливались бы в невалидный `ISBEGIN`) и квалифицирует имя в
+// заголовке схемой владельца, иначе CREATE OR REPLACE создал бы рутину чужого владельца
+// в текущей схеме вызывающего. Имя берём из каталога (канонический регистр), а остаток
+// сигнатуры первой строки (IS/AS, аргументы, RETURN) сохраняем как есть. Если заголовок
+// не удалось разобрать (или нет схемы) — возвращаем null, а не неквалифицированный DDL,
+// который при выполнении создал бы объект в чужой схеме.
+function oraRoutineDdl(schema: string | null, name: string, lines: string[]): string | null {
+	const body = lines.join('\n')
+	if (schema == null) return null
+	const head = /^(PROCEDURE|FUNCTION)\s+("(?:[^"]|"")*"|[\p{L}][\p{L}\p{N}_$#]*)/iu.exec(body)
+	if (!head) return null
+	return `CREATE OR REPLACE ${head[1]} ${qid(schema)}.${qid(name)}${body.slice(head[0].length)}`
+}
 
 // ALL_TABLES содержит и служебные таблицы хранения: overflow-сегмент и mapping-таблицу
 // индекс-организованной таблицы (IOT_TYPE IN ('IOT_OVERFLOW','IOT_MAPPING')), таблицу
@@ -844,6 +861,131 @@ export const oraCatalog: CatalogAdapter = {
 		if (!rows.ok) return rows
 		const out: SequenceRef[] = []
 		for (const r of rows.result) out.push({ schema: S(r, 'schema_name'), name: S(r, 'name')! })
+		return { ok: true, result: out }
+	},
+
+	async getDdl(db, o) {
+		const out: DefinitionInfo[] = []
+		switch (o.objectType) {
+			case 'view': {
+				// Точное имя + resolveOraSchema, как в listViews/listRoutines: UPPER()
+				// слил бы APP.FOO и APP."Foo".
+				const params: TDbParam[] = [p('name', o.name)]
+				let schemaClause = ''
+				if (o.schema !== undefined) {
+					const owner = await resolveOraSchema(db, o, o.schema)
+					if (!owner.ok) return owner
+					if (owner.result === null) return { ok: true, result: [] }
+					schemaClause = `AND ${bin('v.owner', ':schema')}`
+					params.push(p('schema', owner.result))
+				}
+				const rows = await queryRows(
+					db,
+					`SELECT v.owner AS schema_name, v.view_name AS name, v.text AS definition
+					 FROM all_views v
+					 WHERE ${bin('v.view_name', ':name')} ${schemaClause}`,
+					params,
+					o,
+				)
+				if (!rows.ok) return rows
+				for (const r of rows.result) {
+					out.push({
+						schema: S(r, 'schema_name'),
+						name: S(r, 'name')!,
+						table: null,
+						objectType: 'view',
+						definition: S(r, 'definition'),
+						definitionKind: 'body',
+					})
+				}
+				break
+			}
+			case 'procedure':
+			case 'function': {
+				const type = o.objectType === 'procedure' ? 'PROCEDURE' : 'FUNCTION'
+				const params: TDbParam[] = [p('name', o.name)]
+				let schemaClause = ''
+				if (o.schema !== undefined) {
+					const owner = await resolveOraSchema(db, o, o.schema)
+					if (!owner.ok) return owner
+					if (owner.result === null) return { ok: true, result: [] }
+					schemaClause = `AND ${bin('s.owner', ':schema')}`
+					params.push(p('schema', owner.result))
+				}
+				const rows = await queryRows(
+					db,
+					`SELECT s.owner AS schema_name, s.name AS name, s.text AS text, s.line AS line
+					 FROM all_source s
+					 WHERE ${bin('s.name', ':name')} AND s.type = :src_type ${schemaClause}
+					 ORDER BY s.line`,
+					[...params, p('src_type', type)],
+					o,
+				)
+				if (!rows.ok) return rows
+				const byName = new Map<string, { schema: string | null; name: string; lines: string[] }>()
+				for (const r of rows.result) {
+					const schema = S(r, 'schema_name')
+					const name = S(r, 'name')!
+					const key = `${schema}\u0000${name}`
+					let e = byName.get(key)
+					if (!e) {
+						e = { schema, name, lines: [] }
+						byName.set(key, e)
+					}
+					e.lines.push(S(r, 'text')!)
+				}
+				for (const e of byName.values()) {
+					out.push({
+						schema: e.schema,
+						name: e.name,
+						table: null,
+						objectType: o.objectType,
+						definition: oraRoutineDdl(e.schema, e.name, e.lines),
+						definitionKind: 'full',
+					})
+				}
+				break
+			}
+			case 'trigger': {
+				// Как listTriggers: при фильтре по таблице схема — владелец ТАБЛИЦЫ
+				// (t.table_owner), без таблицы — владелец триггера (t.owner).
+				const params: TDbParam[] = [p('name', o.name)]
+				let filters = ''
+				if (o.table !== undefined) {
+					const obj = await resolveOraObject(db, { signal: o.signal, schema: o.schema ?? null, table: o.table })
+					if (!obj.ok) return obj
+					filters = `AND ${bin('t.table_owner', ':owner')} AND ${bin('t.table_name', ':table_name')}`
+					params.push(p('owner', S(obj.result, 'schema_name')!), p('table_name', S(obj.result, 'object_name')!))
+				} else if (o.schema !== undefined) {
+					const owner = await resolveOraSchema(db, o, o.schema)
+					if (!owner.ok) return owner
+					if (owner.result === null) return { ok: true, result: [] }
+					filters = `AND ${bin('t.owner', ':schema')}`
+					params.push(p('schema', owner.result))
+				}
+				const rows = await queryRows(
+					db,
+					`SELECT t.owner AS schema_name, t.trigger_name AS name, t.table_name AS table_name,
+					        t.trigger_body AS definition
+					 FROM all_triggers t
+					 WHERE ${bin('t.trigger_name', ':name')} ${filters}`,
+					params,
+					o,
+				)
+				if (!rows.ok) return rows
+				for (const r of rows.result) {
+					out.push({
+						schema: S(r, 'schema_name'),
+						name: S(r, 'name')!,
+						table: S(r, 'table_name'),
+						objectType: 'trigger',
+						definition: S(r, 'definition'),
+						definitionKind: 'body',
+					})
+				}
+				break
+			}
+		}
 		return { ok: true, result: out }
 	},
 }

@@ -175,6 +175,22 @@ export interface SequenceRef {
 }
 
 /**
+ * Текст определения объекта БД (view/процедура/функция/триггер). Возвращается массивом,
+ * потому что имя не всегда уникально: перегрузки функций PostgreSQL и одноимённые
+ * триггеры разных таблиц — легитимный случай, адаптер возвращает все совпадения.
+ */
+export interface DefinitionInfo {
+	schema: string | null
+	name: string
+	table: string | null
+	objectType: 'view' | 'procedure' | 'function' | 'trigger'
+	/** Текст определения; null, если недоступен (шифрование, нет прав). */
+	definition: string | null
+	/** 'full' — полный CREATE, 'body' — только тело. */
+	definitionKind: 'full' | 'body'
+}
+
+/**
  * Контракт адаптера каталога.
  *
  * Семантика `schema: null` у Oracle различается по методам:
@@ -216,4 +232,8 @@ export interface CatalogAdapter {
 	listRoutines(db: DbConnection, o: MetaOpts & { schema?: string; kind?: 'procedure' | 'function' }): Promise<TResult<RoutineRef[], TDbError>>
 	listTriggers(db: DbConnection, o: MetaOpts & { schema?: string; table?: string }): Promise<TResult<TriggerInfo[], TDbError>>
 	listSequences(db: DbConnection, o: MetaOpts & { schema?: string }): Promise<TResult<SequenceRef[], TDbError>>
+	getDdl(
+		db: DbConnection,
+		o: MetaOpts & { schema?: string; name: string; objectType: 'view' | 'procedure' | 'function' | 'trigger'; table?: string },
+	): Promise<TResult<DefinitionInfo[], TDbError>>
 }

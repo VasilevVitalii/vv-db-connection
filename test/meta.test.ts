@@ -1352,6 +1352,136 @@ test('meta mssql: describeTable без is_hidden (старый сервер) н�
 })
 
 // ---------------------------------------------------------------------------
+// getDdl — текст определения объекта (view/процедура/функция/триггер).
+// ---------------------------------------------------------------------------
+
+test('meta pg: getDdl view возвращает тело (pg_get_viewdef) и definitionKind=body', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ schema_name: 'public', name: 'V', table_name: null, definition: 'SELECT 1' }],
+	], sqlLog)
+	const r = await pgCatalog.getDdl(db, { schema: 'public', name: 'V', objectType: 'view' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [
+		{ schema: 'public', name: 'V', table: null, objectType: 'view', definition: 'SELECT 1', definitionKind: 'body' },
+	])
+	assert.ok(sqlLog[0]!.includes('pg_get_viewdef'))
+	assert.ok(sqlLog[0]!.includes("c.relkind IN ('v','m')"))
+})
+
+test('meta pg: getDdl function отдаёт полный текст через pg_get_functiondef', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ schema_name: 'public', name: 'f', table_name: null, definition: 'CREATE OR REPLACE FUNCTION public.f() RETURNS int' }],
+	], sqlLog)
+	const r = await pgCatalog.getDdl(db, { schema: 'public', name: 'f', objectType: 'function' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.definitionKind, 'full')
+	assert.ok(sqlLog[0]!.includes('pg_get_functiondef'))
+	assert.ok(sqlLog[0]!.includes("p.prokind IN ('f','w')"))
+})
+
+test('meta mssql: getDdl trigger привязывает таблицу и фильтрует по ней', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('mssql', [
+		[{ schema_name: 'dbo', name: 'trg', type: 'TR', table_name: 'T', definition: 'CREATE TRIGGER trg ON T ...' }],
+	], sqlLog)
+	const r = await mssqlCatalog.getDdl(db, { schema: 'dbo', name: 'trg', objectType: 'trigger', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.definitionKind, 'full')
+	assert.equal(r.result[0]!.table, 'T')
+	assert.ok(sqlLog[0]!.includes("o.type = 'TR'"))
+	assert.ok(sqlLog[0]!.includes('AND t.name = :table'))
+	// Родитель триггера — sys.objects (а не sys.tables), чтобы INSTEAD OF-триггер
+	// на представлении не терялся.
+	assert.ok(sqlLog[0]!.includes("LEFT JOIN sys.objects t ON t.object_id = o.parent_object_id AND t.type IN ('U','V')"))
+})
+
+test('meta ora: getDdl procedure собирает CREATE OR REPLACE из all_source по line', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }], // resolveOraSchema → owner
+		[
+			{ schema_name: 'APP', name: 'P', text: 'PROCEDURE p IS', line: 1 },
+			{ schema_name: 'APP', name: 'P', text: 'BEGIN NULL; END;', line: 2 },
+		],
+	], sqlLog)
+	const r = await oraCatalog.getDdl(db, { schema: 'APP', name: 'P', objectType: 'procedure' })
+	assert.ok(r.ok)
+	assert.equal(r.result.length, 1)
+	// Имя квалифицируется схемой владельца, а граница строк all_source сохраняется (`IS\nBEGIN`):
+	// без разделителя строки склеились бы в невалидный `ISBEGIN`.
+	assert.equal(r.result[0]!.definition, 'CREATE OR REPLACE PROCEDURE "APP"."P" IS\nBEGIN NULL; END;')
+	assert.equal(r.result[0]!.definitionKind, 'full')
+	// Схема резолвится точно (resolveOraSchema), имя — бинарно (bin/NLSSORT), без UPPER.
+	assert.ok(sqlLog[1]!.includes('s.type = :src_type'))
+	assert.ok(sqlLog[1]!.includes('ORDER BY s.line'))
+	assert.ok(sqlLog[1]!.includes('NLSSORT'))
+	assert.ok(!sqlLog[1]!.includes('UPPER(s.name)'))
+})
+
+test('meta fb: getDdl view декодирует blob и возвращает schema=null', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [
+		[{ name: 'V', table_name: null, definition: Buffer.from('SELECT 1 FROM T') }],
+	], sqlLog)
+	const r = await fbCatalog.getDdl(db, { name: 'V', objectType: 'view' })
+	assert.ok(r.ok)
+	assert.equal(r.result[0]!.schema, null)
+	assert.equal(r.result[0]!.definition, 'SELECT 1 FROM T')
+	assert.equal(r.result[0]!.definitionKind, 'body')
+	assert.ok(sqlLog[0]!.includes('RDB$VIEW_SOURCE'))
+})
+
+test('meta fb: getDdl procedure разбирает pkg.routine и ищет точно', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [[{ name: 'ROUTINE', definition: Buffer.from('BEGIN END') }]], sqlLog)
+	const r = await fbCatalog.getDdl(db, { name: 'PKG.ROUTINE', objectType: 'procedure' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[0]!.includes('p.RDB$PACKAGE_NAME = :pkg'))
+	assert.ok(sqlLog[0]!.includes('p.RDB$PROCEDURE_NAME = :routine'))
+	assert.ok(!sqlLog[0]!.includes('UPPER(p.RDB$PROCEDURE_NAME)'))
+})
+
+test('meta fb: getDdl procedure standalone ищет без пакета (точное имя)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [[{ name: 'P', definition: Buffer.from('BEGIN END') }]], sqlLog)
+	const r = await fbCatalog.getDdl(db, { name: 'P', objectType: 'procedure' })
+	assert.ok(r.ok)
+	assert.ok(sqlLog[0]!.includes('p.RDB$PACKAGE_NAME IS NULL'))
+	assert.ok(sqlLog[0]!.includes('p.RDB$PROCEDURE_NAME = :routine'))
+})
+
+test('meta DbMeta: getDdl сортирует по schema, затем name, table', async () => {
+	const db = metaDb('pg', [[
+		{ schema_name: 'b', name: 'z', table_name: null, definition: 'b1' },
+		{ schema_name: 'a', name: 'z', table_name: 'T2', definition: 'a2' },
+		{ schema_name: 'a', name: 'z', table_name: 'T1', definition: 'a1' },
+		{ schema_name: 'a', name: 'a', table_name: null, definition: 'a0' },
+	]])
+	const m = new DbMeta(db)
+	const r = await m.getDdl({ name: 'x', objectType: 'trigger' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((d) => `${d.schema}:${d.name}:${d.table ?? ''}`), [
+		'a:a:',
+		'a:z:T1',
+		'a:z:T2',
+		'b:z:',
+	])
+})
+
+test('meta DbMeta: getDdl tie-break по definition для перегрузок без сигнатуры', async () => {
+	const db = metaDb('pg', [[
+		{ schema_name: 'public', name: 'f', table_name: null, definition: 'B' },
+		{ schema_name: 'public', name: 'f', table_name: null, definition: 'A' },
+	]])
+	const m = new DbMeta(db)
+	const r = await m.getDdl({ name: 'f', objectType: 'function' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result.map((d) => d.definition), ['A', 'B'])
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 
@@ -1572,6 +1702,26 @@ for (const name of providers) {
 					// даже при полностью проигнорированном фильтре table.
 					const leaked = r.result.some((t) => t.name.toLowerCase() === secondTriggerName.toLowerCase())
 					assert.equal(leaked, false, 'listTriggers must not return triggers of another table')
+
+					// getDdl читает текст определения созданного триггера (фильтр table
+					// изолирует одноимённые триггеры разных таблиц; fb без схем — schema=null).
+					// Имя передаём каноническим из listTriggers: Oracle/FB хранят имена
+					// триггеров в верхнем регистре, а getDdl сравнивает точно.
+					const def = await db.meta.getDdl({
+						name: trg.name,
+						objectType: 'trigger',
+						schema: found.schema ?? undefined,
+						table: found.name,
+					})
+					assert.equal(def.ok, true, def.ok ? '' : def.error.message)
+					if (def.ok) {
+						const d = def.result.find((x) => x.name.toLowerCase() === triggerName.toLowerCase())
+						assert.ok(d, 'trigger definition not found by name')
+						if (d) {
+							assert.ok((d.definition ?? '').length > 0, 'trigger definition text is empty')
+							if (name === 'fb') assert.equal(d.schema, null)
+						}
+					}
 
 					// Позитивная проверка: триггер второй таблицы реально виден по ней, иначе
 					// отрицательная проверка выше прошла бы вхолостую.

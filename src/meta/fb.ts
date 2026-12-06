@@ -4,6 +4,7 @@ import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
+	DefinitionInfo,
 	ForeignKey,
 	IndexInfo,
 	MetaOpts,
@@ -104,6 +105,35 @@ const FB_RESERVED = new Set(
 	('ADD ADMIN ALL ALTER AND ANY AS ASC AT AUTO AVG BEGIN BETWEEN BIGINT BIT_LENGTH BLOB BOOLEAN BOTH BY CASE CAST CHAR CHARACTER CHARACTER_LENGTH CHAR_LENGTH CHECK CLOSE COLLATE COLUMN COMMIT CONNECT CONSTRAINT CORR COUNT COVAR_POP COVAR_SAMP CREATE CROSS CURRENT CURRENT_CONNECTION CURRENT_DATE CURRENT_ROLE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_TRANSACTION CURRENT_USER CURSOR DATABASE DATE DAY DEC DECIMAL DECLARE DEFAULT DELETE DELETING DESC DETERMINISTIC DISCONNECT DISTINCT DO DOMAIN DOUBLE DROP ELSE END ESCAPE EXCEPT EXECUTE EXISTS EXTERNAL EXTRACT FALSE FETCH FILTER FIRST FLOAT FOR FOREIGN FROM FULL FUNCTION GDSCODE GENERATED GLOBAL GRANT GROUP HAVING HOUR IF IN INDEX INNER INSENSITIVE INSERT INSERTING INT INTEGER INTO IS JOIN KEY LAST LEADING LEFT LIKE LONG LOWER MATCHING MAX MERGE MIN MINUTE MONTH NATIONAL NATURAL NCHAR NO NOT NULL NUMERIC OCTET_LENGTH OF OFFSET ON ONLY OPEN OR ORDER OUTER OVER PARAMETER PLAN POSITION POST_EVENT PRECISION PRIMARY PROCEDURE RDB$DB_KEY RDB$RECORD_VERSION REAL RECORD_VERSION RECREATE RECURSIVE REFERENCES REGR_AVGX REGR_AVGY REGR_COUNT REGR_INTERCEPT REGR_R2 REGR_SLOPE REGR_SXX REGR_SXY REGR_SYY RELEASE RETURN RETURNING RETURNING_VALUES RETURNS REVOKE RIGHT ROLLBACK ROW ROWS ROW_COUNT SAVEPOINT SCROLL SECOND SELECT SENSITIVE SET SIMILAR SMALLINT SOME SQLCODE SQLSTATE START STDDEV_POP STDDEV_SAMP SUM TABLE THEN TIME TIMESTAMP TO TRAILING TRIGGER TRIM TRUE UNION UNIQUE UNKNOWN UPDATE UPDATING UPPER USER USING VALUE VALUES VARCHAR VARIABLE VARYING VAR_POP VAR_SAMP VIEW WHEN WHERE WHILE WITH YEAR').split(' '),
 )
 const qident = (id: string): string => (PLAIN_IDENT.test(id) && !FB_RESERVED.has(id) ? id : `"${id.replace(/"/g, '""')}"`)
+
+// Разбирает имя рутины формата listRoutines (pkg.routine, где компоненты кодируются
+// qident: обычные имена как есть, иначе в двойных кавычках с удвоением внутренних) в
+// канонические компоненты. Возвращает 1 компонент (standalone) или 2 (пакетная рутина);
+// незакрытая кавычка — невалидное имя, возвращаем пустой массив (результат пуст).
+function splitRoutineIdent(ident: string): string[] {
+	const parts: string[] = []
+	let cur = ''
+	let quoted = false
+	for (let i = 0; i < ident.length; i++) {
+		const ch = ident[i]!
+		if (quoted) {
+			if (ch === '"') {
+				if (ident[i + 1] === '"') { cur += '"'; i++ }
+				else quoted = false
+			} else cur += ch
+		} else if (ch === '"') {
+			quoted = true
+		} else if (ch === '.') {
+			parts.push(cur)
+			cur = ''
+		} else {
+			cur += ch
+		}
+	}
+	if (quoted) return []
+	parts.push(cur)
+	return parts
+}
 
 // Колонки строки каталога RDB$RELATIONS, нужные вызывающим: имя (для фильтра и результата)
 // и признак представления. Комментарий (RDB$DESCRIPTION — текстовый BLOB) читается только
@@ -886,6 +916,106 @@ export const fbCatalog: CatalogAdapter = {
 		for (const r of rows.result) {
 			const name = FSN(r, 'name')
 			if (name !== null) out.push({ schema: null, name })
+		}
+		return { ok: true, result: out }
+	},
+
+	async getDdl(db, o) {
+		let params: TDbParam[] = [p('name', o.name)]
+		let sql: string
+		switch (o.objectType) {
+			case 'view':
+				// Точное имя, как в listViews: UPPER() слил бы REPORT и "Report".
+				sql = `SELECT r.RDB$RELATION_NAME AS name, r.RDB$VIEW_SOURCE AS definition
+				       FROM RDB$RELATIONS r WHERE r.RDB$RELATION_NAME = :name AND r.RDB$VIEW_BLR IS NOT NULL`
+				break
+			case 'procedure': {
+				// Имя из listRoutines — `pkg.routine` (пакетная) или `routine` (standalone,
+				// возможно quoted): разбираем на компоненты и ищем точно. UPPER(:name) не
+				// отличил бы пакетную рутину от standalone и слил бы quoted-регистр.
+				const parts = splitRoutineIdent(o.name)
+				if (parts.length === 2) {
+					params = [p('routine', parts[1]!), p('pkg', parts[0]!)]
+					sql = `SELECT p.RDB$PROCEDURE_NAME AS name, p.RDB$PACKAGE_NAME AS package_name,
+					              p.RDB$PROCEDURE_SOURCE AS definition
+					       FROM RDB$PROCEDURES p
+					       WHERE p.RDB$PACKAGE_NAME = :pkg AND p.RDB$PROCEDURE_NAME = :routine
+					         AND (p.RDB$SYSTEM_FLAG IS NULL OR p.RDB$SYSTEM_FLAG = 0)`
+				} else if (parts.length === 1) {
+					params = [p('routine', parts[0]!)]
+					sql = `SELECT p.RDB$PROCEDURE_NAME AS name, p.RDB$PROCEDURE_SOURCE AS definition
+					       FROM RDB$PROCEDURES p
+					       WHERE p.RDB$PROCEDURE_NAME = :routine AND p.RDB$PACKAGE_NAME IS NULL
+					         AND (p.RDB$SYSTEM_FLAG IS NULL OR p.RDB$SYSTEM_FLAG = 0)`
+				} else {
+					// Невалидное имя (незакрытая кавычка) — не ищем.
+					params = []
+					sql = `SELECT p.RDB$PROCEDURE_NAME AS name, p.RDB$PROCEDURE_SOURCE AS definition
+					       FROM RDB$PROCEDURES p WHERE 1 = 0`
+				}
+				break
+			}
+			case 'function': {
+				const parts = splitRoutineIdent(o.name)
+				if (parts.length === 2) {
+					params = [p('routine', parts[1]!), p('pkg', parts[0]!)]
+					sql = `SELECT f.RDB$FUNCTION_NAME AS name, f.RDB$PACKAGE_NAME AS package_name,
+					              f.RDB$FUNCTION_SOURCE AS definition
+					       FROM RDB$FUNCTIONS f
+					       WHERE f.RDB$PACKAGE_NAME = :pkg AND f.RDB$FUNCTION_NAME = :routine
+					         AND (f.RDB$SYSTEM_FLAG IS NULL OR f.RDB$SYSTEM_FLAG = 0)`
+				} else if (parts.length === 1) {
+					params = [p('routine', parts[0]!)]
+					sql = `SELECT f.RDB$FUNCTION_NAME AS name, f.RDB$FUNCTION_SOURCE AS definition
+					       FROM RDB$FUNCTIONS f
+					       WHERE f.RDB$FUNCTION_NAME = :routine AND f.RDB$PACKAGE_NAME IS NULL
+					         AND f.RDB$MODULE_NAME IS NULL
+					         AND (f.RDB$SYSTEM_FLAG IS NULL OR f.RDB$SYSTEM_FLAG = 0)`
+				} else {
+					params = []
+					sql = `SELECT f.RDB$FUNCTION_NAME AS name, f.RDB$FUNCTION_SOURCE AS definition
+					       FROM RDB$FUNCTIONS f WHERE 1 = 0`
+				}
+				break
+			}
+			case 'trigger': {
+				// Точное разрешение имени таблицы, как в listTriggers: UPPER() слил бы объекты,
+				// различающиеся только регистром (quoted identifiers сохраняют регистр).
+				let resolved: string | undefined
+				if (o.table !== undefined) {
+					const r = await resolveRelationName(db, o, o.table)
+					if (!r.ok) return r
+					resolved = r.result
+				}
+				const tableClause = resolved !== undefined ? 'AND t.RDB$RELATION_NAME = :table' : ''
+				if (resolved !== undefined) params.push(p('table', resolved))
+				sql = `SELECT t.RDB$TRIGGER_NAME AS name, t.RDB$RELATION_NAME AS table_name,
+				              t.RDB$TRIGGER_SOURCE AS definition
+				       FROM RDB$TRIGGERS t
+				       WHERE t.RDB$TRIGGER_NAME = :name
+				         AND t.RDB$RELATION_NAME IS NOT NULL
+				         AND (t.RDB$SYSTEM_FLAG IS NULL OR t.RDB$SYSTEM_FLAG = 0) ${tableClause}`
+				break
+			}
+		}
+
+		const rows = await queryRows(db, sql, params, o)
+		if (!rows.ok) return rows
+		const out: DefinitionInfo[] = []
+		for (const r of rows.result) {
+			const name = FSN(r, 'name')
+			if (name === null) continue
+			// Пакетную рутину возвращаем с квалификатором пакета, как listRoutines,
+			// иначе PKG_A.RUN и PKG_B.RUN получили бы одинаковый идентификатор RUN.
+			const pkg = FSN(r, 'package_name')
+			out.push({
+				schema: null,
+				name: pkg !== null ? `${qident(pkg)}.${qident(name)}` : name,
+				table: FSN(r, 'table_name'),
+				objectType: o.objectType,
+				definition: toText(ci(r, 'definition')),
+				definitionKind: 'body',
+			})
 		}
 		return { ok: true, result: out }
 	},

@@ -41,4 +41,5 @@ export type {
 	RoutineRef,
 	TriggerInfo,
 	SequenceRef,
+	DefinitionInfo,
 } from './meta'

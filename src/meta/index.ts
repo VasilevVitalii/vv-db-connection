@@ -4,6 +4,7 @@ import type { TResult, TDbError } from '../db/types'
 import type {
 	CatalogAdapter,
 	ConstraintInfo,
+	DefinitionInfo,
 	ForeignKey,
 	IndexInfo,
 	MetaOpts,
@@ -32,6 +33,7 @@ export type {
 	RoutineRef,
 	TriggerInfo,
 	SequenceRef,
+	DefinitionInfo,
 } from './types'
 
 const catalogs: Record<TDbKind, CatalogAdapter> = {
@@ -67,6 +69,7 @@ function unsupportedCatalog(kind: TDbKind): CatalogAdapter {
 		listRoutines: fail,
 		listTriggers: fail,
 		listSequences: fail,
+		getDdl: fail,
 	}
 }
 
@@ -143,6 +146,22 @@ const bySchemaNameKind = <T extends { schema: string | null; name: string; kind:
 		if (x !== y) return x < y ? -1 : 1
 	}
 	return aa.length < ab.length ? -1 : aa.length > ab.length ? 1 : 0
+}
+// Определения объектов: tie-break по table (одноимённые триггеры разных таблиц), а затем
+// по тексту определения — DefinitionInfo не несёт сигнатуру аргументов, поэтому
+// перегрузки функций pg по (schema, name) неразличимы, и без tie-break по тексту их
+// взаимный порядок зависел бы от драйвера.
+const bySchemaNameTableDef = <
+	T extends { schema: string | null; name: string; table: string | null; definition: string | null },
+>(a: T, b: T): number => {
+	const base = bySchemaName(a, b)
+	if (base !== 0) return base
+	const ta = a.table ?? ''
+	const tb = b.table ?? ''
+	if (ta !== tb) return ta < tb ? -1 : 1
+	const da = a.definition ?? ''
+	const db = b.definition ?? ''
+	return da === db ? 0 : da < db ? -1 : 1
 }
 
 // Обязательный аргумент `table` у describeTable/listIndexes/listConstraints проверяется
@@ -240,5 +259,18 @@ export class DbMeta {
 	async listSequences(o: MetaOpts & { schema?: string | null } = {}): Promise<TResult<SequenceRef[], TDbError>> {
 		const r = await this.#catalog.listSequences(this._db, { signal: o.signal, schema: o.schema ?? undefined })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
+	}
+
+	async getDdl(
+		o: MetaOpts & { schema?: string | null; name: string; objectType: 'view' | 'procedure' | 'function' | 'trigger'; table?: string },
+	): Promise<TResult<DefinitionInfo[], TDbError>> {
+		const r = await this.#catalog.getDdl(this._db, {
+			signal: o.signal,
+			schema: o.schema ?? undefined,
+			name: o.name,
+			objectType: o.objectType,
+			table: o.table,
+		})
+		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTableDef) } : r
 	}
 }

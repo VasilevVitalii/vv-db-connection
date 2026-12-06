@@ -4,6 +4,7 @@ import type {
 	CatalogAdapter,
 	ColumnInfo,
 	ConstraintInfo,
+	DefinitionInfo,
 	ForeignKey,
 	IndexInfo,
 	MetaOpts,
@@ -640,6 +641,60 @@ export const pgCatalog: CatalogAdapter = {
 		if (!rows.ok) return rows
 		const out: SequenceRef[] = []
 		for (const r of rows.result) out.push({ schema: S(r, 'schema_name'), name: String(r.name) })
+		return { ok: true, result: out }
+	},
+
+	async getDdl(db, o) {
+		let sql: string
+		const params: TDbParam[] = [p('name', o.name)]
+		if (o.schema !== undefined) params.push(p('schema', o.schema))
+		const schemaClause = o.schema !== undefined ? 'AND n.nspname::text = :schema' : `AND ${NON_SYSTEM}`
+
+		switch (o.objectType) {
+			case 'view':
+				sql = `SELECT n.nspname AS schema_name, c.relname AS name, pg_get_viewdef(c.oid, true) AS definition
+				       FROM pg_class c
+				       JOIN pg_namespace n ON n.oid = c.relnamespace
+				       WHERE c.relkind IN ('v','m') AND c.relname::text = :name ${schemaClause}`
+				break
+			case 'procedure':
+			case 'function': {
+				const kindClause = o.objectType === 'procedure' ? "p.prokind = 'p'" : "p.prokind IN ('f','w')"
+				sql = `SELECT n.nspname AS schema_name, p.proname AS name, pg_get_functiondef(p.oid) AS definition
+				       FROM pg_proc p
+				       JOIN pg_namespace n ON n.oid = p.pronamespace
+				       WHERE ${kindClause} AND p.proname::text = :name ${schemaClause}`
+				break
+			}
+			case 'trigger': {
+				const tableClause = o.table !== undefined ? 'AND c.relname::text = :table' : ''
+				// Клоны триггеров на секциях (tgparentid <> 0) без фильтра table исключаем,
+				// как в listTriggers, иначе выгрузка получила бы конфликтующий CREATE TRIGGER.
+				const parentClause = o.table === undefined ? 'AND t.tgparentid = 0' : ''
+				if (o.table !== undefined) params.push(p('table', o.table))
+				sql = `SELECT n.nspname AS schema_name, t.tgname AS name, c.relname AS table_name,
+				              pg_get_triggerdef(t.oid) AS definition
+				       FROM pg_trigger t
+				       JOIN pg_class c ON c.oid = t.tgrelid
+				       JOIN pg_namespace n ON n.oid = c.relnamespace
+				       WHERE NOT t.tgisinternal AND t.tgname::text = :name ${schemaClause} ${tableClause} ${parentClause}`
+				break
+			}
+		}
+
+		const rows = await queryRows(db, sql, params, o)
+		if (!rows.ok) return rows
+		const out: DefinitionInfo[] = []
+		for (const r of rows.result) {
+			out.push({
+				schema: S(r, 'schema_name'),
+				name: String(r.name),
+				table: S(r, 'table_name'),
+				objectType: o.objectType,
+				definition: S(r, 'definition'),
+				definitionKind: o.objectType === 'view' ? 'body' : 'full',
+			})
+		}
 		return { ok: true, result: out }
 	},
 }
