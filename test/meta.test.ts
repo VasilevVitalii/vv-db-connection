@@ -786,6 +786,26 @@ test('meta ora: listTriggers исключает триггеры вложенн�
 	assert.ok(sqlLog[0]!.includes('t.column_name IS NULL'))
 })
 
+// #37 (scan-20261206-0046): встроенный XMLTYPE принадлежит схеме SYS, но DATA_TYPE_OWNER при
+// этом не NULL — признак «пользовательский тип» для него не работает. Точная пара SYS+XMLTYPE
+// классифицируется как встроенная (dataType='xmltype'), одноимённый пользовательский тип из
+// другой схемы остаётся квалифицированным (иначе бы стёрлось различие с встроенным).
+test('meta ora: встроенный XMLTYPE схемы SYS не квалифицируется владельцем', async () => {
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ position: 1, name: 'DOC', data_type: 'XMLTYPE', data_type_owner: 'SYS', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 2, name: 'CUSTOM', data_type: 'XMLTYPE', data_type_owner: 'APP', char_len: null, data_length: null, num_precision: null, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+		],
+		[{ name: 'ID' }],
+	])
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.dataType, 'xmltype')
+	assert.equal(r.result.columns[1]!.dataType, '"APP"."XMLTYPE"')
+})
+
 // #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО
 // собственным флагом a.attnotnull. NOT NULL домена не гарантирует отсутствия NULL в колонке:
 // значение уже доменного типа (напр. NULL из скалярного подзапроса без строк) записывается
