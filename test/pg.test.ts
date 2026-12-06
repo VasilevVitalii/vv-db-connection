@@ -1974,6 +1974,107 @@ test('pg: a CASE alias inside a BEGIN ATOMIC body does not hide a trailing COMMI
 	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
 })
 
+// scan-20261206-0025 #1: PostgreSQL also allows a reserved keyword as a bare column alias
+// WITHOUT AS, so inside a BEGIN ATOMIC body `SELECT 1 end` and `SELECT 1 case` are aliases, not
+// the body's closing END / a CASE expression. The scanner used to close the body on the bare
+// `end` (leaving the real END to be read as transaction control) and to push a phantom CASE on
+// the bare `case`. Both must be recognised as aliases: the whole DDL parses as ONE statement.
+test('pg: a bare (no-AS) END/CASE alias inside a BEGIN ATOMIC body is not a structural keyword (#25)', async (t) => {
+	const sent: string[] = []
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text ?? ''
+			sent.push(text)
+			if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK') return { rows: [], rowCount: null, command: text }
+			return { rows: [], rowCount: 0, command: 'CREATE' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const ddls = [
+		'CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 end; END',
+		'CREATE FUNCTION g() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 case; SELECT 2; END',
+		// a bare alias after a parenthesised expression (closing ')') is an alias too
+		'CREATE FUNCTION h() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT (1) end; END',
+	]
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const ddl of ddls) await exec(ddl, [])
+		return undefined
+	})
+	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
+	for (const ddl of ddls) assert.ok(sent.includes(ddl), `the DDL reached the driver: ${ddl}`)
+})
+
+// scan-20261206-0025 #1 (reverse): a bare `case` alias must not swallow the ';' after the body's
+// real END, which would hide a trailing COMMIT from tx control.
+test('pg: a bare (no-AS) CASE alias inside a BEGIN ATOMIC body does not hide a trailing COMMIT (#25)', async (t) => {
+	let commitSent = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitSent += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') return { rows: [], rowCount: null, command: 'ROLLBACK' }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	let caught: { kind?: string; message?: string } | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		try {
+			await exec('CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 case; SELECT 2; END; COMMIT', [])
+		} catch (err) {
+			caught = err as { kind?: string; message?: string }
+		}
+		return undefined
+	})
+
+	assert.ok(caught, 'exec() must reject the batch whose COMMIT follows a bare-alias body')
+	assert.equal(caught!.kind, 'tx')
+	assert.match(caught!.message ?? '', /transaction-control statement \(COMMIT\)/)
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx', 'the transaction reports the tx-control rejection')
+	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
+})
+
+// scan-20261206-0025 #2: the RowDescription marker was written as an enumerable field, so a
+// consumer's own pg results (same process, same Query.prototype patch) gained `_vvRowDescription`
+// in JSON.stringify / Object.keys. The marker must stay readable by the adapter but non-enumerable.
+test('pg: the RowDescription marker is set non-enumerably (#25)', async () => {
+	const mk = (text: string): {
+		_result: Record<string, unknown>
+		handleRowDescription(msg: { fields: unknown[] }): void
+		handleCommandComplete(msg: { command: string }): void
+	} => new Query(text) as unknown as {
+		_result: Record<string, unknown>
+		handleRowDescription(msg: { fields: unknown[] }): void
+		handleCommandComplete(msg: { command: string }): void
+	}
+	// the adapter patched Query.prototype.handleRowDescription at import time
+	const q = mk('SELECT 1 AS a')
+	q.handleRowDescription({ fields: [{ name: 'a', dataTypeID: 23 }] })
+	const result = q._result
+	assert.equal(result._vvRowDescription, true, 'the marker is set for receivedRowDescription to read')
+	assert.ok(!Object.keys(result).includes('_vvRowDescription'), 'the marker is non-enumerable and stays out of serialization')
+
+	// a result that completes without a RowDescription is marked false, also non-enumerably
+	const q2 = mk('SELECT 1 AS a')
+	q2.handleCommandComplete({ command: 'SELECT 1' })
+	const result2 = q2._result
+	assert.equal(result2._vvRowDescription, false, 'a completed-without-RowDescription result is marked false')
+	assert.ok(!Object.keys(result2).includes('_vvRowDescription'), 'the false marker is non-enumerable too')
+})
+
 // scan-20261206-0004 #13: the quoted-name guard recognised only the standard `"..."` spelling,
 // so a SET/RESET written with PostgreSQL's Unicode-escape quoted identifier `U&"..."` (with the
 // default backslash escapes or a UESCAPE-named escape character) slipped through and could flip

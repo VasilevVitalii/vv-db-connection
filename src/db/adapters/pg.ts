@@ -280,14 +280,14 @@ function splitStatements(boundary: string): string[] {
 	// never the prefix/suffix of a longer identifier.
 	const CREATE_ROUTINE = new RegExp(`^${ws}*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
 	// END and CASE act as a terminator/opener only by syntactic role, never by the bare token:
-	// PostgreSQL lets a reserved keyword be an output/table alias after AS, so inside a
-	// BEGIN ATOMIC body `SELECT 1 AS end` is a column alias (not the body's closing END) and
-	// `SELECT 1 AS case` is a column alias (not a CASE expression). A whole-token AS
-	// immediately before (whitespace only) marks the keyword as an alias: a closing END is
-	// never preceded by AS, and a CASE alias must not open a phantom CASE whose END would pop
-	// the body off the stack, leaving the body's own END to be read as a transaction END.
-	// (#12)
-	const AS_ALIAS = new RegExp(`(?<!${ident})AS${ws}+$`, 'iu')
+	// PostgreSQL lets a reserved keyword be an output/table alias with or without AS, so inside
+	// a BEGIN ATOMIC body both `SELECT 1 AS end` and `SELECT 1 end` are column aliases (not the
+	// body's closing END), and `SELECT 1 case` is an alias, not a CASE expression. An alias
+	// always FOLLOWS an expression, so the code right before it (whitespace only) is a value: an
+	// identifier/number/keyword (left as-is by toBoundaryText), a string/quoted identifier/
+	// dollar-quote (flattened to 'x'), or a closing ')'/']'. A closing END is preceded by ';' or
+	// nothing, an opening CASE by a clause keyword or ','/'('/operator - never by a value. (#12, #25)
+	const VALUE_END = new RegExp(`(?:${ident}|\\)|\\])${ws}*$`, 'u')
 	const re = new RegExp(
 		`(?<!${ident})BEGIN${ws}+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
@@ -313,14 +313,20 @@ function splitStatements(boundary: string): string[] {
 			// fails the CREATE-routine test and stays tx control.
 			if (CREATE_ROUTINE.test(boundary.slice(start, m.index))) stack.push('atomic')
 		} else if (tok === 'CASE') {
-			// Skip a CASE that is an alias (`AS case`): it must not open a phantom CASE whose
-			// END would pop the atomic body off the stack, leaving the body's own END to be
-			// read as a transaction END. (#12)
-			if (!AS_ALIAS.test(boundary.slice(0, m.index))) stack.push('case')
+			// A CASE that follows a value is a bare alias (`SELECT 1 case`): it must not open a
+			// phantom CASE whose END would pop the atomic body off the stack, leaving the body's
+			// own END to be read as a transaction END. (#12, #25)
+			if (!VALUE_END.test(boundary.slice(0, m.index))) stack.push('case')
 		} else if (tok === 'END') {
-			// Skip an END that is an alias (`AS end`): it must not close the atomic body or
-			// pop a CASE. A closing END is never preceded by AS. (#12)
-			if (!AS_ALIAS.test(boundary.slice(0, m.index))) stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
+			// A closing END follows ';'/nothing (a statement boundary), an alias follows a value
+			// (`SELECT 1 end`), and a CASE's END also follows a value. Only a structural END pops:
+			// a CASE's END pops 'case', a body's END (open 'atomic') pops it, a top-level END
+			// leaves the stack empty for txControlStatement. An alias must not pop anything. (#12, #25)
+			if (VALUE_END.test(boundary.slice(0, m.index))) {
+				if (stack[stack.length - 1] === 'case') stack.pop()
+			} else {
+				stack.pop() // body's closing END (open 'atomic') or a top-level END (empty stack)
+			}
 		}
 	}
 	parts.push(boundary.slice(start))
@@ -479,7 +485,8 @@ function isDmlCommand(command: string): boolean {
 // result that completed WITHOUT one to false. The marker is the authoritative recordset
 // signal for real pg results; non-pg mock results (no marker) fall back to the old
 // column/command-tag heuristic below. Additive only - the wrapped hooks call their
-// originals first, so nothing else changes.
+// originals first, so nothing else changes. The marker is written non-enumerably so a
+// consumer's own pg results keep their serialization shape (#25).
 const VV_ROW_DESCRIPTION = '_vvRowDescription'
 ;(function trackPgRowDescription(): void {
 	type PgQueryProto = {
@@ -492,12 +499,23 @@ const VV_ROW_DESCRIPTION = '_vvRowDescription'
 	proto.__vvRowDescriptionPatch = true
 	const current = (q: Query): Record<string, unknown> | undefined =>
 		(q as unknown as { _result?: Record<string, unknown> })._result
+	// Non-enumerable so the marker stays out of JSON.stringify / Object.keys of a consumer's
+	// own pg results: importing this adapter must not change the shape of results it does not
+	// own. (#25)
+	const mark = (result: Record<string, unknown>, value: boolean): void => {
+		Object.defineProperty(result, VV_ROW_DESCRIPTION, {
+			value,
+			enumerable: false,
+			writable: true,
+			configurable: true,
+		})
+	}
 	const originalRowDescription = proto.handleRowDescription
 	if (originalRowDescription) {
 		proto.handleRowDescription = function (this: Query, msg: unknown): void {
 			originalRowDescription.call(this, msg)
 			const result = current(this)
-			if (result) result[VV_ROW_DESCRIPTION] = true
+			if (result) mark(result, true)
 		}
 	}
 	const originalCommandComplete = proto.handleCommandComplete
@@ -508,7 +526,7 @@ const VV_ROW_DESCRIPTION = '_vvRowDescription'
 			// it false so a real CTAS (tag SELECT, no RowDescription) is not read as a
 			// recordset. Only default - a result that did receive one already holds true.
 			const result = current(this)
-			if (result && result[VV_ROW_DESCRIPTION] === undefined) result[VV_ROW_DESCRIPTION] = false
+			if (result && result[VV_ROW_DESCRIPTION] === undefined) mark(result, false)
 		}
 	}
 })()
