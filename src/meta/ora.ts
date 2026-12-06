@@ -766,10 +766,10 @@ export const oraCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT t.owner AS schema_name, t.trigger_name AS name, t.table_name AS table_name, t.table_owner AS table_schema,
-			        t.trigger_type AS trigger_type, t.status AS status, t.triggering_event AS triggering_event
+			        t.trigger_type AS trigger_type, t.status AS status, t.triggering_event AS triggering_event, t.column_name AS column_name
 			 FROM all_triggers t
 			 JOIN all_users u ON ${bin('u.username', 't.owner')} AND u.oracle_maintained = 'N'
-			 WHERE 1=1 AND t.table_name IS NOT NULL AND t.column_name IS NULL ${where}`,
+			 WHERE 1=1 AND t.table_name IS NOT NULL ${where}`,
 			params,
 			o,
 		)
@@ -797,6 +797,7 @@ export const oraCatalog: CatalogAdapter = {
 				name: S(r, 'name')!,
 				table: S(r, 'table_name')!,
 				tableSchema: S(r, 'table_schema'),
+				column: S(r, 'column_name'),
 				timing,
 				events,
 				enabled: S(r, 'status')!.toUpperCase() === 'ENABLED',

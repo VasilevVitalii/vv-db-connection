@@ -752,6 +752,7 @@ export const mssqlCatalog: CatalogAdapter = {
 				name,
 				table: String(r.table_name),
 				tableSchema: S(r, 'table_schema'),
+				column: null,
 				timing: B(r, 'is_instead_of') ? 'instead_of' : 'after',
 				events: oid == null ? [] : evMap.get(String(oid)) ?? [],
 				enabled: !B(r, 'is_disabled'),

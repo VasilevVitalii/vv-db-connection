@@ -157,6 +157,13 @@ export interface TriggerInfo {
 	table: string
 	/** Схема таблицы, на которой висит триггер; в Oracle может отличаться от schema (владельца триггера). */
 	tableSchema: string | null
+	/**
+	 * Колонка, на элементах которой срабатывает триггер. Не null только для Oracle
+	 * `INSTEAD OF`-триггеров вложенных коллекций представлений (`ON NESTED TABLE … OF …`):
+	 * их цель — DML над элементами коллекции, а не над строками таблицы/представления.
+	 * Для обычных триггеров (и во всех прочих СУБД) — null.
+	 */
+	column: string | null
 	timing: 'before' | 'after' | 'instead_of' | 'compound'
 	events: Array<'insert' | 'update' | 'delete' | 'truncate'>
 	enabled: boolean

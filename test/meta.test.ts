@@ -769,21 +769,25 @@ test('meta ora: listSequences исключает identity-последовате
 	assert.ok(!sql.includes('ISEQ$$_'))
 })
 
-// #36 (scan-20261206-0045): INSTEAD OF-триггер на вложенной коллекции представления имеет
-// column_name != NULL и срабатывает при DML над элементами коллекции, а не над строками
-// представления. TriggerInfo описывает только триггеры таблиц/представлений, поэтому такие
-// коллекционные триггеры исключаем фильтром column_name IS NULL; обычный INSTEAD OF-триггер
-// на самом представлении (column_name IS NULL) остаётся и маппится в 'instead_of'.
-test('meta ora: listTriggers исключает триггеры вложенных коллекций (column_name IS NULL)', async () => {
+// #36 (scan-20261206-0045) + #42 (scan-20261206-0051): INSTEAD OF-триггер на вложенной
+// коллекции представления (column_name != NULL) срабатывает при DML над элементами коллекции,
+// а не над строками представления. Он входит в выдачу, но помечается именем колонки (column),
+// чтобы его можно было отличить от триггера на самом представлении (column = null).
+// Фильтра column_name IS NULL больше нет.
+test('meta ora: listTriggers различает триггеры вложенных коллекций по column', async () => {
 	const sqlLog: string[] = []
 	const db = metaDb('ora', [[
-		{ schema_name: 'OWNER', name: 'TRG', table_name: 'V', table_schema: 'OWNER', trigger_type: 'INSTEAD OF', status: 'ENABLED', triggering_event: 'INSERT' },
+		{ schema_name: 'OWNER', name: 'TRG_VIEW', table_name: 'V', table_schema: 'OWNER', trigger_type: 'INSTEAD OF', status: 'ENABLED', triggering_event: 'INSERT', column_name: null },
+		{ schema_name: 'OWNER', name: 'TRG_NESTED', table_name: 'V', table_schema: 'OWNER', trigger_type: 'INSTEAD OF', status: 'ENABLED', triggering_event: 'INSERT', column_name: 'COLS' },
 	]], sqlLog)
 	const r = await oraCatalog.listTriggers(db, {})
 	assert.ok(r.ok)
-	assert.equal(r.result.length, 1)
+	assert.equal(r.result.length, 2)
 	assert.equal(r.result[0]!.timing, 'instead_of')
-	assert.ok(sqlLog[0]!.includes('t.column_name IS NULL'))
+	assert.equal(r.result[0]!.column, null)
+	assert.equal(r.result[1]!.column, 'COLS')
+	assert.ok(!sqlLog[0]!.includes('column_name IS NULL'))
+	assert.ok(sqlLog[0]!.includes('column_name AS column_name'))
 })
 
 // #37 (scan-20261206-0046) + #40 (scan-20261206-0049 #1): встроенный XMLTYPE принадлежит

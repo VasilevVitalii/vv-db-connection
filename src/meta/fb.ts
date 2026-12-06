@@ -864,6 +864,7 @@ export const fbCatalog: CatalogAdapter = {
 				name,
 				table,
 				tableSchema: null,
+				column: null,
 				timing: spec.timing,
 				events: spec.events,
 				enabled: N(r, 'inactive') === null || N(r, 'inactive') === 0,

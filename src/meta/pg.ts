@@ -609,6 +609,7 @@ export const pgCatalog: CatalogAdapter = {
 				name: String(r.name),
 				table: String(r.table_name),
 				tableSchema: S(r, 'schema_name'),
+				column: null,
 				timing,
 				events,
 				enabled: String(r.tgenabled) !== 'D',
