@@ -132,10 +132,14 @@ async function readImplicitResults(res: oracledb.Result<Record<string, unknown>>
 		}
 		try {
 			const fetched = await item.getRows()
-			// An abort landing during getRows() must stop before materializeRows (fresh Lob
-			// round-trips) starts. The catch below closes this and every remaining set and
-			// surfaces the abort (finding #18).
-			if (signal?.aborted) throw abortError(signal.reason)
+			// An abort that landed during getRows() must still release the fetched rows'
+			// Lob descriptors (destroy-without-read: a read is its own round-trip and must
+			// not run on a torn-down call) before the abort surfaces. The catch below closes
+			// this and every remaining set without reading them (finding #4).
+			if (signal?.aborted) {
+				if (await destroyLobs(fetched)) throw markLobCleanupFailed(abortError(signal.reason))
+				throw abortError(signal.reason)
+			}
 			results.push({ schema: toSchema(item.metaData as unknown as OraMetadata[]), rows: await materializeRows(fetched, signal) })
 			await item.close()
 		} catch (err) {
@@ -261,6 +265,28 @@ async function closeLob(lob: { destroy?: unknown; on?: unknown } | null): Promis
 		try { (on as (event: string, listener: () => void) => unknown).call(lob, 'close', ok) } catch (err) { fail(err); return }
 		try { (destroy as () => unknown).call(lob) } catch (err) { fail(err) }
 	})
+}
+
+// Destroys every Lob reachable through a value WITHOUT reading it: getData() is its own
+// network round-trip and must not run on a failing/dead call, but the descriptor must
+// still be released before the session is pooled or dropped. Walks rows, row arrays and
+// out-bind records (nested arrays included) - the same shapes materializeRows/materializeLobs
+// consume. Returns true if ANY destroy failed: the session is then unpoolable, so the caller
+// marks the original error and drops it (finding #4).
+export async function destroyLobs(value: unknown): Promise<boolean> {
+	let failed = false
+	if (Array.isArray(value)) {
+		for (const el of value) if (await destroyLobs(el)) failed = true
+	} else if (value !== null && typeof value === 'object') {
+		if (typeof (value as { getData?: unknown }).getData === 'function') {
+			try { await closeLob(value as { destroy?: unknown; on?: unknown } | null) } catch { failed = true }
+		} else {
+			for (const key of Object.keys(value)) {
+				if (await destroyLobs((value as Record<string, unknown>)[key])) failed = true
+			}
+		}
+	}
+	return failed
 }
 
 // Materializes every Lob column in a result row into a string/Buffer. With OUT_FORMAT_OBJECT
@@ -411,10 +437,12 @@ async function streamResultSet(
 			try {
 				materialized = await materializeRow(row, signal)
 			} catch (err) {
-				// An abort that landed during this row's Lob read leaves the remaining fetched
-				// rows' descriptors live: destroy them without reading (materializeRows rethrows
-				// the abort, marked if a teardown failed) before unwinding (finding #14).
-				if (signal?.aborted && i + 1 < rows.length) await materializeRows(rows.slice(i + 1), signal)
+				// A failed read (abort or a genuine Lob error) leaves the remaining fetched rows'
+				// descriptors live: destroy them WITHOUT reading, then rethrow the original error
+				// marked if any teardown failed so the session is dropped instead of pooled (finding #4).
+				if (i + 1 < rows.length) {
+					if (await destroyLobs(rows.slice(i + 1))) err = markLobCleanupFailed(err)
+				}
 				throw err
 			} finally {
 				setInFlight(false)
@@ -1456,12 +1484,15 @@ export class OraAdapter implements IDbAdapterInternal {
 			// session is cheaper than a permanently leaked pool slot), and there is no logging channel
 			// in this library to report it through. Both branches are bounded so a stuck close()
 			// cannot hang execStream()'s release.
+			const closeP = conn.close()
 			try {
-				if (await boundedWait(conn.close())) return
+				if (await boundedWait(closeP)) return
 				// boundedWait returned false: close() timed out and is STILL in flight. One close
 				// operation per connection - issuing close({drop:true}) here would race that pending
-				// close on the same connection. The pending close settles on its own; nothing more is
-				// safe to do.
+				// close on the same connection. If the pending close LATER rejects (the driver
+				// refused a busy close), the slot must still be dropped: key the drop off that
+				// actual rejection, never a second close in parallel (finding #3).
+				void closeP.catch(() => { conn.close({ drop: true }).catch(() => {}) })
 				return
 			} catch { /* close() rejected (confirmed refusal) - drop below */ }
 			try { await boundedWait(conn.close({ drop: true })) } catch {}
@@ -1597,11 +1628,15 @@ export class OraAdapter implements IDbAdapterInternal {
 							await dropConnection()
 							return
 						}
+						const closeP = conn.close()
 						try {
-							if (await boundedWait(conn.close())) return
+							if (await boundedWait(closeP)) return
 							// boundedWait returned false: close() timed out and is STILL in flight. One
 							// close operation per connection - close({drop:true}) would race that pending
-							// close on the same connection. The pending close settles on its own.
+							// close on the same connection. If the pending close LATER rejects (the
+							// driver refused a busy close), the slot must still be dropped: key the drop
+							// off that actual rejection, never a second close in parallel (finding #3).
+							void closeP.catch(() => { void dropConnection() })
 							return
 						} catch { /* close() rejected (confirmed refusal) - drop below */ }
 						dropped = true
@@ -1716,11 +1751,14 @@ export class OraAdapter implements IDbAdapterInternal {
 								let readOk = false
 								try {
 									const fetched = await res.resultSet.getRows()
-									// An abort during getRows() must stop before the row materialization
-									// (a fresh set of Lob round-trips) starts; the finally below closes
-									// the cursor (finding #18). The outer transaction path reports the
-									// abort itself.
-									if (signal.aborted) throw abortError(signal.reason)
+									// An abort that landed during getRows() must still release the
+									// fetched rows' Lob descriptors (destroy-without-read: a read is
+									// its own round-trip and must not run on a torn-down call) before
+									// the abort surfaces. The finally below closes the cursor (finding #4).
+									if (signal.aborted) {
+										if (await destroyLobs(fetched)) throw markLobCleanupFailed(abortError(signal.reason))
+										throw abortError(signal.reason)
+									}
 									rows = await materializeRows(fetched, signal)
 									readOk = true
 								} finally {
@@ -1755,6 +1793,11 @@ export class OraAdapter implements IDbAdapterInternal {
 								// A failed Lob teardown inside a read set leaks its descriptor and
 								// must not be pooled (finding #12).
 								if (isLobCleanupFailed(implicitRead.error)) dropped = true
+								// An implicit-set read failure must not leak the OUT/INOUT Lobs the
+								// block already returned: destroy them without reading and mark the
+								// error so the catch below drops the session if a teardown failed
+								// (finding #4).
+								if (await destroyLobs(res.outBinds)) implicitRead.error = markLobCleanupFailed(implicitRead.error)
 								throw implicitRead.error
 							}
 							const implicit = implicitRead.results
