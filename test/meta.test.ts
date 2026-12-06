@@ -806,6 +806,33 @@ test('meta ora: встроенный XMLTYPE схемы SYS не квалифи�
 	assert.equal(r.result.columns[1]!.dataType, '"APP"."XMLTYPE"')
 })
 
+// #38 (scan-20261206-0047): precision/scale сохраняются для NUMBER независимо от категории —
+// NUMBER(5,0) классифицируется как integer, но его точность 5 и масштаб 0 значимы для DDL.
+// Прочие типы (FLOAT — бинарная точность) precision/scale не выдают.
+test('meta ora: NUMBER(5,0) сохраняет precision/scale в категории integer', async () => {
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+		[
+			{ position: 1, name: 'INTV', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: 5, num_scale: 0, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 2, name: 'DECV', data_type: 'NUMBER', data_type_owner: null, char_len: null, data_length: 22, num_precision: 5, num_scale: 2, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+			{ position: 3, name: 'FLT', data_type: 'FLOAT', data_type_owner: null, char_len: null, data_length: 22, num_precision: 126, num_scale: null, nullable: 'Y', default_value: null, virtual_column: 'NO', identity_column: 'NO', obj_comment: null },
+		],
+		[{ name: 'ID' }],
+	])
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.typeCategory, 'integer')
+	assert.equal(r.result.columns[0]!.precision, 5)
+	assert.equal(r.result.columns[0]!.scale, 0)
+	assert.equal(r.result.columns[1]!.typeCategory, 'decimal')
+	assert.equal(r.result.columns[1]!.precision, 5)
+	assert.equal(r.result.columns[1]!.scale, 2)
+	assert.equal(r.result.columns[2]!.typeCategory, 'float')
+	assert.equal(r.result.columns[2]!.precision, null)
+	assert.equal(r.result.columns[2]!.scale, null)
+})
+
 // #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО
 // собственным флагом a.attnotnull. NOT NULL домена не гарантирует отсутствия NULL в колонке:
 // значение уже доменного типа (напр. NULL из скалярного подзапроса без строк) записывается

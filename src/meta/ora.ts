@@ -342,8 +342,10 @@ export const oraCatalog: CatalogAdapter = {
 				typeCategory: cat,
 				length: oraLength(dataType, cat, N(r, 'char_len'), N(r, 'data_length'), charUsed),
 				charUsed: charUsed === 'B' || charUsed === 'C' ? charUsed : undefined,
-				precision: cat === 'decimal' ? N(r, 'num_precision') : null,
-				scale: cat === 'decimal' ? scale : null,
+				// precision/scale — для NUMBER независимо от категории (NUMBER(5,0) → integer, но
+				// точность 5 и масштаб 0 значимы для DDL); прочие типы (в т.ч. FLOAT) — null.
+				precision: rawType.toUpperCase() === 'NUMBER' ? N(r, 'num_precision') : null,
+				scale: rawType.toUpperCase() === 'NUMBER' ? scale : null,
 				nullable: S(r, 'nullable')!.toUpperCase() === 'Y',
 				// DATA_DEFAULT хранит и выражение виртуальной колонки, и вызов NEXTVAL внутренней
 				// последовательности identity-колонки (ISEQ$$_… для GENERATED AS IDENTITY) — ни то,
