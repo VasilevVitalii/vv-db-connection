@@ -1094,3 +1094,89 @@ test('fb: a callback that throws before any exec does not reject unhandled', asy
 
 	assert.deepEqual(unhandled, [], 'no unhandledRejection may fire for the callback error')
 })
+
+// scan-20261206-0003 #7: a param whose getter throws synchronously (read by buildQuery
+// inside exec) must surface as a 'query' rejection of the tracked promise — never escape
+// the callback's exec() call. exec() is deferred into the tracked promise, which is
+// registered in inFlightExecs before it runs, so a synchronous throw becomes a rejection
+// that the firstExecError COMMIT gate (fire-and-forget) or the callback-throw path (await)
+// classifies as 'query'. An escape would abort the callback and misreport the throw as
+// 'user', bypassing firstExecError.
+test('fb: a synchronously-throwing param getter in a fire-and-forget exec fails as query', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	let driverCalls = 0
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => { driverCalls += 1; return { output: [], releaseAsync: async (): Promise<void> => {} } },
+		queryAsync: async (): Promise<unknown> => { driverCalls += 1; return { rows: [], recordCounts: undefined } },
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	let abandonedOutcome: unknown = 'PENDING'
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		// Fire-and-forget on purpose: the value getter throws synchronously while buildQuery
+		// resolves :v. The tracked promise must reject (not escape), so the firstExecError
+		// gate fails the transaction as 'query' even though the callback already returned.
+		void exec('SELECT :v FROM rdb$database', [{ name: 'v', get value(): unknown { throw new Error('param value getter boom') } }]).then(
+			(): unknown => (abandonedOutcome = 'RESOLVED'),
+			(e: unknown): unknown => (abandonedOutcome = e),
+		)
+		return undefined
+	}), 'the transaction to fail with the firstExecError')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query', 'a throwing param getter is a query error, not a user error')
+		assert.match(r.error.message, /param value getter boom/)
+	}
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.notEqual(abandonedOutcome, 'PENDING', 'the abandoned exec() must reject, not hang')
+	assert.equal((abandonedOutcome as { kind?: string }).kind, 'query')
+	assert.equal(driverCalls, 0, 'the throwing getter must fail the exec before it reaches the driver')
+})
+
+test('fb: an awaited exec with a synchronously-throwing param getter fails as query, not user', async (t) => {
+	guardFbConnection(t)
+	const fakeDb = new EventEmitter() as EventEmitter & Record<string, unknown>
+	const fakeSocket = Object.assign(new EventEmitter(), { destroy: (): void => {} })
+	const fakeDbConn = { _isDetach: false, _retry_connection_id: undefined, _socket: fakeSocket }
+	fakeDb.connection = fakeDbConn
+	const fakeTx = {
+		newStatementAsync: async (): Promise<unknown> => ({ output: [], releaseAsync: async (): Promise<void> => {} }),
+		queryAsync: async (): Promise<unknown> => ({ rows: [], recordCounts: undefined }),
+		commit: (cb: (e: unknown) => void): void => cb(null),
+		rollback: (cb: () => void): void => cb(),
+	}
+	fakeDb.transaction = (_iso: unknown, cb: (e: unknown, t: unknown) => void): void => cb(null, fakeTx)
+
+	t.mock.method(fbLive, 'attach', (_options: unknown, cb: (err: unknown, db: unknown) => void) => {
+		fbLive.connection = fakeDbConn
+		cb(null, fakeDb)
+	})
+
+	const adapter = new FbAdapter({ kind: 'fb', host: '127.0.0.1', database: '/tmp/x.fdb', user: 'u', password: 'p' } as TConnFb)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		// The value getter throws synchronously while buildQuery resolves :v; the tracked
+		// promise must reject with the 'query' error so the callback throw is not relabelled
+		// 'user'.
+		await exec('SELECT :v FROM rdb$database', [{ name: 'v', get value(): unknown { throw new Error('param value getter boom') } }])
+		return undefined
+	}), 'the transaction to report the throwing getter as query')
+
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'query', 'a throwing param getter is a query error, not a user error')
+		assert.match(r.error.message, /param value getter boom/)
+	}
+})

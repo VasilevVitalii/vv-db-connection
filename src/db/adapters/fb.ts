@@ -1028,7 +1028,12 @@ export class FbAdapter implements IDbAdapterInternal {
 				// caught at COMMIT time: the promise is added to inFlightExecs and removed
 				// when it settles.
 				const trackedExec = (query: string, params: TDbParam[]): Promise<TDbTxResult> => {
-					const p = exec(query, params)
+					// Create and register the tracked promise BEFORE exec() runs. exec() is
+					// deferred into the promise so a synchronous throw (a hostile param getter
+					// that buildQuery reads, a throwing proxy, ...) becomes a rejection of the
+					// tracked promise instead of escaping the callback's exec() call — an escape
+					// would abort the callback and bypass the firstExecError COMMIT gate.
+					const p = Promise.resolve().then(() => exec(query, params))
 					inFlightExecs.add(p)
 					// Observe the driver operation's own rejection so a late failure after the
 					// transaction is torn down is not unhandled, and remember the first error for

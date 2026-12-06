@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mapPlaceholders, maskPgBlockComments, SQL_ATOM_PG, SQL_ATOM_ORA, SQL_ATOM_MSSQL } from '../src/db/placeholders'
+import { mapPlaceholders, maskPgBlockComments, maskBlockComments, SQL_ATOM_PG, SQL_ATOM_ORA, SQL_ATOM_MSSQL, SQL_ATOM_FB } from '../src/db/placeholders'
 
 const toAt = (name: string): string => `@${name}`
 
@@ -455,5 +455,30 @@ test('pg: a bind after the multi-word SIMILAR TO operator binds', () => {
 	// is whitespace there, and the operator still completes.
 	const { masked, restore, skip } = maskPgBlockComments("SELECT ARRAY['abc' SIMILAR /* c */ TO :pattern]")
 	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), "SELECT ARRAY['abc' SIMILAR /* c */ TO @pattern]")
+})
+
+// scan-20261206-0003 #5: the generic q-quote delimiter branch was `(?<q>.)`, so a dot
+// without the s flag could not match a line terminator and a newline/CR delimiter was not
+// recognised. Such a literal then fell through to the plain-string atom, which stops at the
+// first apostrophe - exposing the rest of the body (a :name or a /* ) as code. The
+// delimiter is now `(?<q>[\s\S])`, so any single character - \n and \r included - is a
+// valid Oracle/Firebird delimiter, consistent with the fb adapter's own qQuoteEnd.
+test('Oracle/Firebird q-quote: a line-terminator delimiter is one string literal', () => {
+	// A newline delimiter: the body carries an apostrophe, which the plain-string fallback
+	// would have read as the end of the literal, wrongly substituting :x.
+	assert.equal(mapPlaceholders("SELECT q'\nit's :x\n' , :v FROM dual", toAt, undefined, SQL_ATOM_ORA), "SELECT q'\nit's :x\n' , @v FROM dual")
+	assert.equal(mapPlaceholders("SELECT q'\nit's :x\n' , :v FROM rdb$database", toAt, undefined, SQL_ATOM_FB), "SELECT q'\nit's :x\n' , @v FROM rdb$database")
+	// A carriage-return delimiter behaves the same.
+	assert.equal(mapPlaceholders("SELECT q'\rit's :x\r' , :v FROM rdb$database", toAt, undefined, SQL_ATOM_FB), "SELECT q'\rit's :x\r' , @v FROM rdb$database")
+	// The Oracle national prefix combines with a newline delimiter too.
+	assert.equal(mapPlaceholders("SELECT nq'\nit's :x\n' , :v FROM dual", toAt, undefined, SQL_ATOM_ORA), "SELECT nq'\nit's :x\n' , @v FROM dual")
+})
+
+// scan-20261206-0003 #5: the Firebird masking pass must also read a newline-delimited
+// q-quote as one literal, or a /* inside its body is masked as a comment and its :name is
+// lost. With the delimiter recognised, masked equals the input (nothing is masked out).
+test('Firebird q-quote: a /* inside a newline-delimited literal is not a comment', () => {
+	const sql = "q'\nit's /* :x */\n'"
+	assert.equal(maskBlockComments(sql, { qQuotes: true }).masked, sql)
 })
 

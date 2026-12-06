@@ -2032,6 +2032,71 @@ test('an explicit ping bounded by its own budget does not wait out a shared auto
 	assert.equal(pingQueries, 1, 'the ping must not run its own query once its budget is exhausted')
 })
 
+// scan-20261206-0003 #3 (regression of scan-0016 #3): _ensureLiveness() used to return
+// `true` both when the shared probe finished and when the wait-budget timer fired. Node
+// truncates a fractional timer delay, so the timer can win the race while the measured
+// elapsed time is still below the budget; the explicit ping then debited a still-positive
+// remainder and sent its query without waiting for the shared probe's possible condemnation.
+// A budget win must be a distinct outcome that fails the ping as TIMEOUT without sending the
+// query. The mocked clock is NOT advanced before tick(100), which models exactly that
+// truncation: the timer fires while performance.now() still reads the pre-wait value, so the
+// debited remainder stays positive and only the distinct outcome can catch it.
+test('an explicit ping whose budget timer wins the race fails as TIMEOUT without sending its query', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	enableTimers(t, ['setTimeout'])
+	let pingQueries = 0
+	const db = new DbConnection(pgConn())
+	const dbAny = db as unknown as {
+		_adapter: () => Promise<IDbAdapter>
+		_livenessTimeoutMs: number
+		_orphanGraceMs: number
+		_probesInFlight: number
+	}
+	// The shared auto-probe hangs forever: its own liveness deadline (1s) and condemnation
+	// confirmation (1s) are far beyond the ping's 100ms budget, so ONLY the budget can
+	// release the ping - never the probe's own completion.
+	dbAny._livenessTimeoutMs = 1_000
+	dbAny._orphanGraceMs = 1_000
+	dbAny._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
+			if (query === 'SELECT 1 AS p') {
+				pingQueries++
+				if (pingQueries === 1) { await new Promise<never>(() => {}) } // the shared probe hangs
+				cb({ kind: 'finish' }) // the explicit ping's own query (must never be reached)
+				return
+			}
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+
+	// Forge an idle connection so the first real query starts a shared auto-probe.
+	now = 31_000
+	const execP = db.exec('SELECT 2', [])
+	execP.catch(() => {})
+	await waitFor(() => pingQueries === 1, 'the shared auto-probe to be in flight')
+	assert.equal(dbAny._probesInFlight, 1, 'the shared probe occupies its flight slot')
+
+	// An explicit ping with a 100ms first-phase budget joins the in-flight probe. The budget
+	// timer is ticked WITHOUT advancing the mocked clock: performance.now() still reads the
+	// pre-wait value, so the old code's recomputed remainder stays positive and it sends the
+	// ping's own query instead of failing.
+	const armed100 = observeTimerRegistrations(100)
+	const pingP = db.ping({ firstDataTimeoutMs: 100 })
+	await waitFor(() => armed100() > 0, 'the ping budget timer to be armed')
+	t.mock.timers.tick(100) // the budget expires before the probe finishes
+	const r = await settleWithin(pingP, 'the ping to settle once its budget expires')
+	assert.equal(r.ok, false, 'a ping whose budget timer won the race must fail')
+	assert.equal(r.error?.kind, 'timeout', 'the failure is the ping\'s own first-data timeout')
+	assert.equal(r.error?.code, 'TIMEOUT')
+	assert.equal(dbAny._probesInFlight, 1, 'the shared probe must still be running for the other waiter')
+	assert.equal(pingQueries, 1, 'the ping must not run its own query once its budget expired')
+})
+
 // scan-20261206-0001 #2 (companion): when the shared auto-probe the ping is joining settles
 // healthy before the ping's budget expires, the ping proceeds to run its own query with the
 // time left over - it must not stay stuck on a probe that already finished, and must not be

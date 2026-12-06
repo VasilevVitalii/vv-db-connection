@@ -124,6 +124,18 @@ function isConnectionFailure(error: { kind?: TDbErrorKind; code?: string }): boo
 // confirmed before the caller's query may proceed.
 type LivenessOutcome = 'alive' | 'suspect' | 'condemned'
 
+// The outcome of a caller's wait on the shared liveness ping, from that caller's point of
+// view. 'joined' - the caller actually awaited a shared probe to completion (either one in
+// flight, or, for startProbe, one it started): part of its first-phase budget was spent
+// waiting. 'timed-out' - the caller's own wait budget expired before the shared probe
+// finished (only an explicit ping carries a budget), so the ping must fail as TIMEOUT
+// without sending its query. 'none' - there was no shared probe to await (already aborted,
+// no probe in flight, or a startProbe caller not admitted to start one), so no budget was
+// spent waiting. The two cannot be conflated: Node truncates a fractional timer delay, so
+// the budget timer can win the race while the computed elapsed time is still below the
+// budget - only a distinct 'timed-out' outcome can tell that apart from the probe finishing.
+type LivenessJoin = 'joined' | 'timed-out' | 'none'
+
 // The liveness ping condemned the socket (a connection failure) but the adapter's
 // teardown was not confirmed within the orphan grace. This is the ONLY ping outcome that
 // fails the waiting query: every other ping failure is swallowed so the query runs on a
@@ -256,12 +268,12 @@ export class DbConnection {
 	// bounds THIS waiter's join on the shared ping: the ping must not sit out the shared
 	// ping's full deadline plus its condemnation confirmation, so the budget expires the
 	// join early while the ping itself keeps running for the other waiters.
-	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal, startProbe = true, waitBudgetMs?: number): Promise<boolean> {
+	private async _ensureLiveness(adapter: IDbAdapterInternal, signal?: AbortSignal, startProbe = true, waitBudgetMs?: number): Promise<LivenessJoin> {
 		// An already-aborted caller must not start the ping (it has already given up on the
 		// query) nor wait out a shared one - execStream re-checks the signal right after and
 		// ends the call as aborted. Checked first so a cancelled request does not even warm
 		// the pool.
-		if (signal?.aborted) return false
+		if (signal?.aborted) return 'none'
 		// Join an in-flight ping first: a ping already started (for idle or suspicion) must
 		// be awaited by every new caller, otherwise a caller could slip past it on a freshly
 		// updated idle clock and hit the very socket the ping was about to condemn. The
@@ -275,9 +287,9 @@ export class DbConnection {
 			// one a concurrent query holds, so it would test the wrong thing and add a
 			// needless roundtrip. _probesInFlight additionally blocks a second probe while any
 			// previous probe's adapter call is still running (or within its orphan grace).
-			if (this._active > 1 || this._probesInFlight > 0) return false
+			if (this._active > 1 || this._probesInFlight > 0) return 'none'
 			const idle = performance.now() - this._lastUseAt > LIVENESS_IDLE_THRESHOLD_MS
-			if (!idle && !this._suspect) return false
+			if (!idle && !this._suspect) return 'none'
 			// The ping may clear _suspect only if no newer suspicion was raised while it ran;
 			// a suspicion raised during the flight survives a later successful ping.
 			const epoch = this._suspectEpoch
@@ -303,7 +315,7 @@ export class DbConnection {
 		}
 		// An explicit ping (startProbe=false) must not start a fresh probe; without a
 		// shared one in flight there is nothing to await.
-		if (!p) return false
+		if (!p) return 'none'
 		// Join the in-flight ping. The join settles when the shared ping does, or when the
 		// caller's signal aborts. For an explicit ping carrying its own first-phase budget
 		// (waitBudgetMs) the join is additionally raced against that budget so the ping is
@@ -338,22 +350,29 @@ export class DbConnection {
 			// ping keeps running for the other waiters. The timer is cleared on either outcome
 			// so a large budget (a long ping deadline) does not leave a dangling timer behind
 			// after the shared ping already settled.
+			// WHICH side won is material: a timer win means the budget was fully consumed by
+			// the wait, so the explicit ping must fail as TIMEOUT without sending its query
+			// (the shared probe has not finished, so the socket is not yet known healthy and a
+			// condemned teardown may still be pending). The race must not be decided by
+			// recomputing the elapsed time afterwards - Node truncates a fractional timer
+			// delay, so the timer can fire while the measured elapsed time is still below the
+			// budget, which would misclassify the budget win as a probe completion.
 			let budgetTimer: ReturnType<typeof setTimeout> | undefined
-			await Promise.race([
-				join,
-				new Promise<void>((resolve) => {
-					budgetTimer = setTimeout(resolve, waitBudgetMs)
+			const winner = await Promise.race([
+				join.then(() => 'joined' as const),
+				new Promise<'budget'>((resolve) => {
+					budgetTimer = setTimeout(() => resolve('budget'), waitBudgetMs)
 					budgetTimer.unref?.()
 				}),
 			])
 			if (budgetTimer) clearTimeout(budgetTimer)
-		} else {
-			await join
+			return winner === 'budget' ? 'timed-out' : 'joined'
 		}
-		// Reaching the join means this caller actually awaited a shared probe (either the one
-		// in flight or, for startProbe, one it started): only then has part of the first-phase
-		// budget been spent waiting, so only then may execStream debit it.
-		return true
+		await join
+		// Reaching the join means this caller actually awaited a shared probe to completion
+		// (either the one in flight or, for startProbe, one it started): only then has part of
+		// the first-phase budget been spent waiting, so only then may execStream debit it.
+		return 'joined'
 	}
 
 	// The ping runs straight through the adapter (not through execStream) so it cannot
@@ -720,17 +739,18 @@ export class DbConnection {
 			// its silence deadline. The ping tears such a socket down so the query runs on a
 			// fresh one. Skipped when the caller already aborted.
 			const livenessStart = performance.now()
-			const joinedShared = await this._ensureLiveness(adapter, signal, startProbe, startProbe ? undefined : firstTimeout)
+			const liveness = await this._ensureLiveness(adapter, signal, startProbe, startProbe ? undefined : firstTimeout)
 			// An explicit ping (startProbe=false) that joined a shared auto-probe waited with its
 			// own first-phase budget as the bound; deduct the time actually spent waiting so the
 			// ping query itself only gets the unspent remainder. The shared probe keeps running
-			// for the other waiters (see _ensureLiveness). Deduct ONLY when the ping really joined
-			// a foreign probe: with no probe in flight _ensureLiveness returns at once, and the
-			// sub-millisecond call overhead must not round up into a consumed budget (a 1ms
+			// for the other waiters (see _ensureLiveness). Deduct ONLY when the ping actually
+			// joined a foreign probe to completion ('joined'): 'timed-out' is an immediate TIMEOUT
+			// below (no query sent, nothing to debit), and 'none' means no probe was in flight -
+			// the sub-millisecond call overhead must not round up into a consumed budget (a 1ms
 			// firstDataTimeoutMs would otherwise become an instant TIMEOUT with no query sent).
 			// The remainder stays unrounded; setTimeout truncates it when the deadline is armed,
 			// so the query never gains more than one timer tick of unearned budget.
-			if (!startProbe && joinedShared) {
+			if (!startProbe && liveness === 'joined') {
 				const waited = performance.now() - livenessStart
 				firstTimeout = Math.max(0, firstTimeout - waited)
 			}
@@ -746,11 +766,16 @@ export class DbConnection {
 				return
 			}
 			// The explicit ping's first-phase budget was fully consumed waiting on the shared
-			// probe: fail now with a first-data timeout instead of running the ping query with a
-			// zero (disarmed) deadline, which would hang on a half-open socket. Guarded by
-			// requestedFirstTimeout > 0 because firstDataTimeoutMs: 0 means "no deadline" and
-			// must not be turned into an instant timeout.
-			if (!startProbe && requestedFirstTimeout > 0 && firstTimeout === 0) {
+			// probe: fail now with a first-data timeout instead of sending the ping query. Two
+			// paths converge here: 'timed-out' (the wait budget expired before the shared probe
+			// finished - the socket is not yet known healthy, and sending the query would skip
+			// the probe's possible condemnation) and 'joined' with the deduction eating the whole
+			// budget (running the ping query with a zero/disarmed deadline would hang on a
+			// half-open socket). Guarded by requestedFirstTimeout > 0 because firstDataTimeoutMs:
+			// 0 means "no deadline" and must not be turned into an instant timeout ('timed-out'
+			// can only arise with a positive budget, since waitBudgetMs > 0 is what arms the
+			// budget timer in the first place, but the guard also covers the 'joined' path).
+			if (!startProbe && requestedFirstTimeout > 0 && (liveness === 'timed-out' || firstTimeout === 0)) {
 				settled = true
 				const budgetError: TDbError = {
 					message: `timeout: no data from the database within ${humanMs(requestedFirstTimeout)} after the query was sent`,

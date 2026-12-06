@@ -805,9 +805,18 @@ export const oraCatalog: CatalogAdapter = {
 		const rows = await queryRows(
 			db,
 			`SELECT s.sequence_owner AS schema_name, s.sequence_name AS name
-			 FROM all_sequences s
-			 JOIN all_users u ON ${bin('u.username', 's.sequence_owner')} AND u.oracle_maintained = 'N'
-			 WHERE 1=1 ${schemaClause}`,
+		 FROM all_sequences s
+		 JOIN all_users u ON ${bin('u.username', 's.sequence_owner')} AND u.oracle_maintained = 'N'
+		 WHERE 1=1 ${schemaClause}
+		   AND NOT EXISTS (
+		     -- Identity-колонка (GENERATED AS IDENTITY) обслуживается внутренней
+		     -- последовательностью, которая видна в all_sequences, но не является
+		     -- самостоятельным объектом: её воссоздание отдельным CREATE SEQUENCE падает.
+		     -- Исключаем по СВЯЗИ с каталогом identity-колонок (sequence_name), а не по
+		     -- префиксу имени — тот скрыл бы пользовательскую последовательность.
+		     SELECT 1 FROM all_tab_identity_cols tic
+		     WHERE ${bin('tic.owner', 's.sequence_owner')} AND ${bin('tic.sequence_name', 's.sequence_name')}
+		   )`,
 			params,
 			o,
 		)

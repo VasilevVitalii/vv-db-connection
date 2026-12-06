@@ -96,16 +96,20 @@ export const SQL_ATOM_PG = new RegExp(`${PG_ESCAPE_STRING.source}|${PG_DOLLAR_QU
 // flat [^}]* would cut short (and a bare bracket + apostrophe pair inside the text would
 // otherwise fall through to the generic branch and be misparsed). The bracket forms are
 // listed first so a delimiter like [ never falls through to the generic branch, and the
-// generic delimiter is a named group (?<q>.) so its backreference \k<q> cannot be knocked
-// loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA / SQL_ATOM_FB).
-const Q_QUOTE_ORA = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/u
+// generic delimiter is a named group (?<q>[\s\S]) so its backreference \k<q> cannot be
+// knocked loose by groups added to the atom this one is spliced into (SQL_ATOM_ORA /
+// SQL_ATOM_FB). [\s\S] (not `.`) also lets the delimiter be a line terminator: a dot
+// without the s flag does not match \n/\r, but any single character - a newline included -
+// is a valid Oracle/Firebird delimiter, and mis-reading one would fall through to the
+// plain-string atom and expose a :name or /* inside the literal as code.
+const Q_QUOTE_ORA = /(?<![\w$])[nN]?[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>[\s\S])[\s\S]*?\k<q>')/u
 export const SQL_ATOM_ORA = new RegExp(`${Q_QUOTE_ORA.source}|${SQL_ATOM.source}`, 'u')
 // Firebird shares the alternative-quoting syntax with Oracle but has NO n/N prefix, and
 // its unquoted identifiers may carry Unicode letters — so the atom must match the
 // maskBlockComments qQuotes pass (q/Q only, Unicode-aware boundary via isIdentifierChar)
 // instead of reusing the Oracle atom, or the two passes would disagree about where a
 // literal starts (and whether a /* inside it is text) for inputs like nq'…' or éq'…'.
-const Q_QUOTE_FB = /(?<![\p{L}\p{M}\p{N}_$])[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>.)[\s\S]*?\k<q>')/u
+const Q_QUOTE_FB = /(?<![\p{L}\p{M}\p{N}_$])[qQ]'(?:\[(?:(?!\]')[\s\S])*\]'|\{(?:(?!\}')[\s\S])*\}'|\((?:(?!\)')[\s\S])*\)'|<(?:(?!>')[\s\S])*>'|(?<q>[\s\S])[\s\S]*?\k<q>')/u
 export const SQL_ATOM_FB = new RegExp(`${Q_QUOTE_FB.source}|${SQL_ATOM.source}`, 'u')
 // Sticky copy of Q_QUOTE_FB for the masking pass: `u` is preserved and the match is
 // anchored at lastIndex, so both passes share the same atom AND the same lookbehind

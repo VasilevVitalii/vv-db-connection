@@ -743,6 +743,48 @@ test('meta DbMeta: listTriggers сортирует по tableSchema после s
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #12–#13 (scan-20261206-0003).
+// ---------------------------------------------------------------------------
+
+// #12: listSequences включал внутренние последовательности identity-колонок (ISEQ$$_…):
+// они видны в all_sequences, но воссоздание их отдельным CREATE SEQUENCE падает в Oracle.
+// Исключаем по СВЯЗИ с каталогом identity-колонок (all_tab_identity_cols.sequence_name),
+// а не по префиксу имени — тот скрыл бы пользовательскую последовательность.
+test('meta ora: listSequences исключает identity-последовательности по каталогу, не по префиксу', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [[{ schema_name: 'APP', name: 'SEQ1' }]], sqlLog)
+	const r = await oraCatalog.listSequences(db, {})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [{ schema: 'APP', name: 'SEQ1' }])
+	const sql = sqlLog[0]!
+	assert.ok(sql.includes('all_tab_identity_cols'))
+	assert.ok(sql.includes('sequence_name'))
+	assert.ok(sql.includes('NOT EXISTS'))
+	assert.ok(!sql.includes('ISEQ$$_'))
+})
+
+// #13: домен с NOT NULL делал колонку ПРЕДСТАВЛЕНИЯ не-нулевой (nullable:false), хотя в
+// LEFT JOIN такая колонка справа вернёт NULL для строки без совпадения. Для view/matview
+// одного typnotnull недостаточно — доменную ветку исключаем (c.relkind NOT IN ('v','m')),
+// и nullable остаётся true, пока каталог не подтвердил отсутствие NULL на выходе.
+test('meta pg: view не наследует NOT NULL домена — nullable остаётся true', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ relkind: 'v', comment: null }],
+		[{ position: 1, name: 'email', data_type: '"app"."email"', base_oid: 1043, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 'v' })
+	assert.ok(r.ok)
+	assert.equal(r.result.objectType, 'view')
+	assert.equal(r.result.columns[0]!.nullable, true)
+	const colsSql = sqlLog[1]!
+	assert.ok(colsSql.includes("c.relkind NOT IN ('v','m')"))
+	// Доменная ветка остаётся — таблицы по-прежнему наследуют NOT NULL домена.
+	assert.ok(colsSql.includes('WITH RECURSIVE dom'))
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

@@ -278,14 +278,19 @@ function changesStandardConformingStrings(sql: string): boolean {
 		// SET/SESSION/LOCAL and the quoted name are all matched ASCII case-insensitively:
 		// PostgreSQL accepts any casing of the keyword and resolves the quoted GUC name without
 		// regard to case, so `SET "STANDARD_CONFORMING_STRINGS" = off` is the same parameter.
-		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		// The boundary after the closing quote rejects a continuation in either spelling: a
+		// following identifier character (a second, unquoted token glued to the quote) and a
+		// following double quote - `""` is an escaped quote, so the identifier is longer than
+		// the pinned name (`"standard_conforming_strings""` is a DIFFERENT parameter). (#11)
+		if (/^SET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}"])/iu.test(stmt)) return true
 		// RESET [ SESSION | LOCAL ] (<name> | ALL): ALL reverts the parameter to the
 		// role/database default, which may be off even though the session started with on. ALL
 		// is matched as a whole keyword - a RESET of a different parameter whose name merely
 		// STARTS with "all" (e.g. RESET allocation) is not this and must not be blocked.
 		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s+(?:ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])|standard_conforming_strings(?![A-Za-z0-9_$\x80-\u{10FFFF}]))/iu.test(stmt)) return true
-		// RESET/SESSION/LOCAL and the quoted name: same ASCII case-insensitivity as SET.
-		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true
+		// RESET/SESSION/LOCAL and the quoted name: same ASCII case-insensitivity as SET, and
+		// the same closing-quote boundary check (a following `"` is an escaped quote). (#11)
+		if (/^RESET(?:\s+(?:SESSION|LOCAL))?\s*"standard_conforming_strings"(?![A-Za-z0-9_$\x80-\u{10FFFF}"])/iu.test(stmt)) return true
 		// DISCARD ALL reverts every session GUC (standard_conforming_strings included) to the
 		// database default, which may be off - the same hazard as RESET ALL, so it is rejected too.
 		if (/^DISCARD\s+ALL(?![A-Za-z0-9_$\x80-\u{10FFFF}])/iu.test(stmt)) return true

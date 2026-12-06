@@ -160,7 +160,12 @@ export const pgCatalog: CatalogAdapter = {
 				        information_schema._pg_char_max_length(bt.oid, bt.eff_typmod) AS char_len,
 				        information_schema._pg_numeric_precision(bt.oid, bt.eff_typmod) AS num_precision,
 				        information_schema._pg_numeric_scale(bt.oid, bt.eff_typmod) AS num_scale,
-				        CASE WHEN a.attnotnull OR EXISTS (
+				        -- Домен с NOT NULL делает колонку не-нулевой только у ТАБЛИЦЫ. Колонка
+				        -- представления/materialized view с тем же типом домена может выдать NULL
+				        -- (в LEFT JOIN правая сторона без совпадения возвращает NULL), поэтому для
+				        -- 'v'/'m' одного typnotnull недостаточно: доменную ветку исключаем, и
+				        -- nullable остаётся true, пока каталог не подтвердил отсутствие NULL.
+				        CASE WHEN a.attnotnull OR (c.relkind NOT IN ('v','m') AND EXISTS (
 				          WITH RECURSIVE dom AS (
 				            SELECT d.typnotnull, d.typbasetype, d.typtype
 				            FROM pg_type d
@@ -172,7 +177,7 @@ export const pgCatalog: CatalogAdapter = {
 				            WHERE dom.typtype = 'd'
 				          )
 				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
-				        ) THEN 'NO' ELSE 'YES' END AS is_nullable,
+				        )) THEN 'NO' ELSE 'YES' END AS is_nullable,
 				        CASE WHEN a.attgenerated = '' THEN COALESCE(pg_get_expr(d.adbin, d.adrelid), bt.dom_default) ELSE NULL END AS default_value,
 				        col_description(a.attrelid, a.attnum) AS comment
 				 FROM pg_attribute a

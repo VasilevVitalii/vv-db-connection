@@ -1768,3 +1768,97 @@ test('pg: a zero-column result that received a RowDescription is still the first
 	})
 	assert.equal(r.ok, true, r.ok ? '' : r.error.message)
 })
+
+// scan-20261206-0003 #10: the transaction-control guard reads the leading keyword of each
+// top-level statement, so a COMMIT hidden behind a leading comment or whitespace would slip
+// through if that prefix were not discarded first. toBoundaryText already flattens block and
+// line comments to a single space (nested block comments balanced exactly as in buildQuery)
+// and the leading whitespace is stripped, so a COMMIT is recognized whatever non-token prefix
+// precedes it. A real keyword prefix is impossible: EXPLAIN accepts only a DML/EXECUTE target
+// and WITH only SELECT/INSERT/UPDATE/DELETE/MERGE, so `EXPLAIN COMMIT` and `WITH ... COMMIT`
+// are syntax errors, not a commit. This locks in the comment/whitespace vector.
+test('pg: a transaction-control statement behind a leading comment or whitespace is still rejected (#10)', async (t) => {
+	let commitSent = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitSent += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') return { rows: [], rowCount: null, command: 'ROLLBACK' }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	const sqls = [
+		'/* c */ COMMIT',
+		'/* c */COMMIT',
+		'-- c\nCOMMIT',
+		'\n	 COMMIT',
+		'/* nested /* x */ y */ COMMIT',
+		'SELECT 1; /* c */ COMMIT',
+	]
+	const results: Array<{ sql: string; caught?: { kind?: string; message?: string } }> = []
+	const r = await adapter.execTxDynamic(async (exec) => {
+		for (const sql of sqls) {
+			let caught: { kind?: string; message?: string } | undefined
+			try {
+				await exec(sql, [])
+			} catch (err) {
+				caught = err as { kind?: string; message?: string }
+			}
+			results.push({ sql, caught })
+		}
+		return undefined
+	})
+	for (const { sql, caught } of results) {
+		assert.ok(caught, `${sql}: exec() must reject the comment/whitespace-prefixed COMMIT`)
+		assert.equal(caught!.kind, 'tx', `${sql}: rejected as tx control`)
+		assert.match(caught!.message ?? '', /transaction-control statement \(COMMIT\)/, `${sql}: names COMMIT`)
+	}
+	assert.equal(r.ok, false, 'the transaction reports the tx-control rejection')
+	if (!r.ok) assert.equal(r.error.kind, 'tx', 'the transaction reports the tx-control rejection')
+	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
+})
+
+// scan-20261206-0003 #11: the quoted-name guard stopped at the closing quote and only
+// rejected a following identifier character, so a name whose quoted spelling CONTINUES past
+// the quote the regex matched - `""` is an escaped quote, so `"standard_conforming_strings""`
+// is a different, longer identifier - was still flagged as the pinned parameter. The closing
+// quote boundary now also rejects a following double quote, so only the exact quoted spelling
+// (any ASCII casing) is the pinned parameter; a continued or glued name is not.
+test('pg: a quoted parameter name continued past its closing quote is not the pinned name (#11)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	// The exact quoted spelling is the pinned parameter and stays rejected.
+	for (const sql of ['SET "standard_conforming_strings" = off', 'RESET "standard_conforming_strings"']) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	// A quoted identifier that continues past the matched closing quote (`""` is an escaped
+	// quote, so the identifier is longer) or is glued to a further token is a DIFFERENT
+	// parameter - it must reach connect(), not be rejected as the pinned name.
+	for (const sql of [
+		'SET "standard_conforming_strings"" = off',
+		'SET "standard_conforming_strings"foo = off',
+		'RESET "standard_conforming_strings""',
+		'RESET "standard_conforming_strings"foo',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: a different parameter must not be rejected`)
+	}
+	assert.equal(connected, 4, 'only the different parameters reached connect()')
+})
