@@ -132,6 +132,26 @@ test('meta fb: defaultValue сохраняет хвостовой перевод
 	assert.equal(r.result.columns[0]!.defaultValue, '42 -- active default\n')
 })
 
+// #45 (scan-20261206-0057): совет при неоднозначном имени не должен предлагать SQL-кавычки —
+// API принимает имя без кавычек, и передача `"Foo"` (с кавычками) не совпала бы с каталоговым
+// Foo, дав NO_SUCH_TABLE вместо выбора объекта. Просим точное имя как оно хранится (регистр).
+test('meta fb: совет при неоднозначности без SQL-кавычек', async () => {
+	const db = metaDb('fb', [
+		[],
+		[
+			{ relation_name: 'Foo', is_view: 0, comment: null },
+			{ relation_name: 'FOO', is_view: 0, comment: null },
+		],
+	])
+	const r = await fbCatalog.describeTable(db, { schema: null, table: 'foo' })
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.code, 'AMBIGUOUS_OBJECT')
+		assert.match(r.error.message, /pass the exact name as stored \(case-sensitive\), without SQL quotes/)
+		assert.doesNotMatch(r.error.message, /quoted/)
+	}
+})
+
 // #32: LEFT JOIN сохраняет видимый FK без прав на родителя и возвращает явную ошибку
 // неполных метаданных вместо молчаливой потери ключа (INNER JOIN) или null-имени.
 test('meta mssql: FK без прав на родительскую таблицу — явная ошибка, а не потеря', async () => {

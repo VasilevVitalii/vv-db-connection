@@ -167,7 +167,7 @@ async function resolveRelationRow(
 		return {
 			ok: false,
 			error: {
-				message: `ambiguous object: ${table} matches ${head.length} relations; pass the exact (possibly quoted) name`,
+				message: `ambiguous object: ${table} matches ${head.length} relations; pass the exact name as stored (case-sensitive), without SQL quotes`,
 				kind: 'query',
 				code: 'AMBIGUOUS_OBJECT',
 			},
