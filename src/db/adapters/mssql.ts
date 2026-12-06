@@ -3,7 +3,7 @@ import type { ISqlType } from 'mssql'
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnMssql } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL } from '../placeholders'
+import { mapPlaceholders, maskBlockComments, SQL_ATOM_MSSQL, lineCommentEnd } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, assertTimeoutMs, awaitWithSignal, onAbort as addAbortListener } from '../helpers'
 
 // The done-watchdog window for a transaction exec with NO deadline (a bare
@@ -168,14 +168,18 @@ function readWordAt(masked: string, i: number): string {
 	return masked.slice(i, end).toUpperCase()
 }
 
-// Advances `i` past whitespace and masked block comments (but not `;`, which is a statement
-// boundary and never appears inside a CTE list).
+// Advances `i` past whitespace, masked block comments and `--` line comments (but not `;`,
+// which is a statement boundary and never appears inside a CTE list).
 function skipNoise(masked: string, skip: (s: string, i: number) => number, i: number): number {
 	while (i < masked.length) {
 		const tokenEnd = skip(masked, i)
 		if (tokenEnd !== -1) { i = tokenEnd; continue }
 		const c = masked[i]
 		if (c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+		// maskBlockComments leaves a `--` line comment verbatim (only block comments are
+		// masked), so it must be skipped here, or a `WITH c AS -- note` CTE would read the
+		// comment as the next token and fail single-DML detection (scan-20261206-0019 #1).
+		if (c === '-' && masked[i + 1] === '-') { i = lineCommentEnd(masked, i); continue }
 		break
 	}
 	return i
@@ -441,6 +445,15 @@ class MssqlStatementTracker {
 	private inSelect = false
 	private selectRows = 0
 
+	// When true, the query is a recognised single top-level DML statement
+	// (INSERT/UPDATE/DELETE/MERGE, see isSingleDmlStatement): any recordset it emits is either
+	// an OUTPUT clause or a nested statement's result set (a trigger's SELECT) — never the
+	// statement's own SELECT. The DML count must then be published even when it numerically
+	// matches the recordset's row count: comparing numbers alone would swallow an
+	// UPDATE/DELETE/INSERT…OUTPUT count, or the count of a single-row DML whose trigger
+	// returned one row (scan-20261206-0019 #2).
+	constructor(private readonly singleDml: boolean) {}
+
 	recordset(): void {
 		this.inSelect = true
 		this.selectRows = 0
@@ -452,8 +465,11 @@ class MssqlStatementTracker {
 
 	// Returns the DML count, or null when the event is the just-emitted SELECT's own row
 	// count (dropped), or when there is no count at all (a NOCOUNT statement). Closing the
-	// pending recordset is the tracker's job either way, with or without a count.
+	// pending recordset is the tracker's job either way, with or without a count. For a known
+	// single DML the recordset cannot be the statement's own SELECT, so the count is returned
+	// as-is.
 	rowsAffected(count: number | undefined): number | null {
+		if (this.singleDml) return count ?? null
 		if (this.inSelect) {
 			this.inSelect = false
 			if (count === undefined || count === this.selectRows) return null
@@ -776,7 +792,8 @@ export class MssqlAdapter implements IDbAdapterInternal {
 			// transaction path): see the class comment for why the
 			// recordset/row/rowsaffected triple is the reliable discriminator and what the
 			// NOCOUNT edge case is.
-			const tracker = new MssqlStatementTracker()
+			const singleDml = isSingleDmlStatement(q)
+			const tracker = new MssqlStatementTracker(singleDml)
 
 			let colNames: string[] = []
 			request.on('recordset', (columns: Record<string, unknown> | unknown[]) => {
@@ -818,7 +835,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					if (done) return
 					callback({ kind: 'rowsAffected', count: dml })
 				}
-			}, isSingleDmlStatement(q))
+			}, singleDml)
 			request.on('error', (err: Error) => {
 				// conn.close() inside hardStop() synchronously re-emits 'error'; the guard
 				// must sit above settle() (which now also stops the request) so the
@@ -1238,7 +1255,7 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// MssqlStatementTracker). In streaming mode res.recordset stays empty, so
 					// rows are collected from the row events and only the first recordset is
 					// returned — the res.recordset equivalent.
-					const tracker = new MssqlStatementTracker()
+					const tracker = new MssqlStatementTracker(isSingleDmlStatement(q))
 					let recordsetIndex = -1
 					let colNames: string[] = []
 					let dupError: Error | undefined

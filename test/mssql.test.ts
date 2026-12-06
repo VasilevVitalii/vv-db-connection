@@ -368,6 +368,40 @@ test('mssql: execStream query() does not publish a DML count for a CTE-wrapped S
 	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 0, 'a CTE-wrapped SELECT must not publish a DML rowsAffected')
 })
 
+// scan-20261206-0019 #1: a `--` line comment inside the CTE list (between `AS` and the
+// subquery, or right after `WITH`) is copied through maskBlockComments verbatim — only block
+// comments are masked — so skipNoise must skip it, or the CTE list is misread and the
+// parameterised DML is not recognised as a single DML, losing its rowsAffected.
+test('mssql: a -- comment inside the CTE list does not break single-DML detection', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 4)
+				this.tedious.emit('doneProc', undefined, false)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [4] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('WITH c AS -- keep this CTE\n(SELECT :id AS id) UPDATE c SET value = :v', [{ name: 'id', value: 1 }, { name: 'v', value: 2 }], (e) => events.push(e)), 5_000, 'execStream to settle after the commented CTE DML doneProc')
+
+	const ra = events.filter((e) => e.kind === 'rowsAffected')
+	assert.equal(ra.length, 1, 'the commented CTE-wrapped UPDATE must publish its own rowsAffected')
+	assert.equal(ra[0]!.count, 4)
+})
+
 // scan-0014 #4: the recordset/row handlers must check `done` before touching the tracker, so
 // a late event after the request has settled cannot flip the SELECT/DML boundary for the next
 // reuse or append a spurious schema/row to the journal (the schema/row emit was already
@@ -1028,6 +1062,44 @@ test('mssql: a parameterised UPDATE with a trigger reports only the statement co
 		['schema', 'rowsAffected(1)', 'finish'],
 		'the trigger counter is dropped and only the top-level UPDATE is reported',
 	)
+})
+
+// scan-20261206-0019 #2: a trigger (or an OUTPUT clause) emits a `recordset` + rows before
+// the single DML's own count, and the DML count numerically equals the recordset's row count.
+// The tracker must publish the DML count regardless — the query is a recognised single DML,
+// so the recordset is not the statement's own SELECT and matching numbers must not swallow it.
+test('mssql: a trigger result set does not swallow the single DML count', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				// The trigger's SELECT emits a recordset + one row, then completes (doneInProc).
+				this.emit('recordset', [{ name: 'logged', type: sql.Int, length: 4, scale: undefined, precision: 10 }])
+				this.emit('row', [1])
+				this.tedious.emit('doneInProc', 1) // trigger's SELECT (1 row) — precedes the statement
+				this.tedious.emit('doneInProc', 1) // UPDATE: affected 1 row (the last DONEINPROC)
+				this.tedious.emit('doneProc')      // end of sp_executesql — flush the last count
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [1, 1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('UPDATE t SET x = :v', [{ name: 'v', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the trigger-result-set UPDATE')
+
+	const ra = events.filter((e) => e.kind === 'rowsAffected')
+	assert.equal(ra.length, 1, 'the UPDATE count must be published even though the trigger returned a matching row count')
+	assert.equal(ra[0]!.count, 1)
 })
 
 // scan-20261206-0002 #8 (regression): a PARAMETERISED multi-statement batch still runs
