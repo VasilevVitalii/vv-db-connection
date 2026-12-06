@@ -3640,6 +3640,18 @@ test('ora: destroyLobs reports a cleanup failure when a destroy throws (scan-002
 	assert.equal(failed, true, 'a throwing destroy() must be reported as a cleanup failure')
 })
 
+// scan-0030 #1: a Buffer/typed-array value (a RAW column) cannot contain a Lob, so destroyLobs
+// must skip it instead of walking every byte index with an await each, and must still release a
+// Lob found alongside it.
+test('ora: destroyLobs skips Buffers/typed arrays but still destroys a Lob alongside (scan-0030 #1)', async () => {
+	const destroys: string[] = []
+	const lob = fakeLob()
+	lob.destroy = () => { destroys.push('lob'); lob.emitClose() }
+	const failed = await destroyLobs({ raw: Buffer.alloc(1024), lob })
+	assert.equal(failed, false, 'a Buffer value is not a Lob and must not fail the teardown')
+	assert.deepEqual(destroys, ['lob'], 'a Lob alongside a Buffer must still be destroyed')
+})
+
 // scan-0028 #1: a genuine Lob read failure in one streamed row must destroy the remaining
 // fetched rows' descriptors instead of leaking them into the pooled session (the read error
 // path is not an abort, so the destroy must not go through materializeRows' abort signal).
@@ -3695,6 +3707,43 @@ test('ora: an implicit read failure destroys the returned OUT/INOUT Lobs (scan-0
 	assert.equal(r.ok, false)
 	assert.equal(outDestroyed, 1, 'the returned OUT Lob must be destroyed exactly once')
 	if (!r.ok) assert.match(r.error.message, /implicit read boom/, 'the original implicit read error must surface')
+})
+
+// scan-0030 #2: an abort that lands while the LAST implicit cursor is being closed must still
+// release the OUT/INOUT Lobs (destroyed without reading) before the abort surfaces, otherwise
+// they leak into the pooled session.
+test('ora: an abort during the last implicit close releases the OUT Lobs (scan-0030 #2)', async (t) => {
+	let cursorReadStarted = false
+	let outReads = 0
+	let outDestroyed = 0
+	let resolveClose!: () => void
+	const outLob = fakeLob({ getData: async () => { outReads += 1; return 'out-data' } })
+	outLob.destroy = () => { outDestroyed += 1; outLob.emitClose() }
+	const cursor = {
+		metaData: [{ name: 'A', dbTypeName: 'NUMBER' }],
+		getRows: async (): Promise<unknown[]> => { cursorReadStarted = true; return [{ A: 1 }] },
+		close: () => new Promise<void>((resolve) => { resolveClose = resolve }),
+	}
+	const fakeConn = {
+		break: () => Promise.resolve(),
+		close: () => Promise.resolve(),
+		rollback: () => Promise.resolve(),
+		commit: () => Promise.resolve(),
+		execute: () => Promise.resolve({ resultSet: undefined, rows: undefined, rowsAffected: 0, implicitResults: [cursor], outBinds: { o: outLob } }),
+	}
+	t.mock.method(oracledb, 'createPool', () => Promise.resolve({ getConnection: async () => fakeConn, close: async () => {} }))
+	const adapter = new OraAdapter({ kind: 'ora', host: '127.0.0.1', port: 1521, service: 'x', user: 'u', password: 'p' } as TConnOra)
+	const controller = new AbortController()
+	const p = adapter.execTxDynamic(async (exec) => {
+		await exec('BEGIN RETURN_RESULT; END;', [])
+	}, undefined, controller.signal)
+	await waitUntil(() => cursorReadStarted, 5000, 'the implicit cursor read to start')
+	controller.abort(new Error('cancel')) // the abort lands while the last cursor close is pending
+	resolveClose() // the close then completes successfully
+	const r = await withTimeout(p, 10000, 'execTxDynamic to settle')
+	assert.equal(r.ok, false)
+	assert.equal(outReads, 0, 'the OUT Lob must not be read (getData) on the abort path')
+	await waitUntil(() => outDestroyed === 1, 5000, 'the OUT Lob to be destroyed before the abort surfaces')
 })
 
 // scan-0028 #3: a graceful close() that times out the bounded wait and is refused LATER must

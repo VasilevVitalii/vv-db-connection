@@ -277,6 +277,11 @@ export async function destroyLobs(value: unknown): Promise<boolean> {
 	let failed = false
 	if (Array.isArray(value)) {
 		for (const el of value) if (await destroyLobs(el)) failed = true
+	} else if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+		// A Buffer/typed-array value (e.g. a RAW column) cannot contain a Lob: skip it instead
+		// of walking every byte index with an await each, which on a large RAW delays the cleanup
+		// past the release deadline and drops a healthy session (finding scan-0030 #1).
+		return false
 	} else if (value !== null && typeof value === 'object') {
 		if (typeof (value as { getData?: unknown }).getData === 'function') {
 			try { await closeLob(value as { destroy?: unknown; on?: unknown } | null) } catch { failed = true }
@@ -1746,6 +1751,15 @@ export class OraAdapter implements IDbAdapterInternal {
 								await materializeLobs(res.outBinds, signal)
 								throw abortError(signal.reason)
 							}
+							// Common early-abort cleanup for OUT/INOUT Lobs not yet materialized: every
+							// abort throw between execute() settling and materializeLobs() below must
+							// destroy res.outBinds without reading, otherwise the Lobs leak into the pool.
+							// A failed teardown marks the abort so the catch below drops the session
+							// (finding scan-0030 #2).
+							const abortUnmaterialized = async (): Promise<never> => {
+								if (await destroyLobs(res.outBinds)) throw markLobCleanupFailed(abortError(signal.reason))
+								throw abortError(signal.reason)
+							}
 							let rows: Record<string, unknown>[] = []
 							if (res.resultSet) {
 								let readOk = false
@@ -1757,7 +1771,7 @@ export class OraAdapter implements IDbAdapterInternal {
 									// the abort surfaces. The finally below closes the cursor (finding #4).
 									if (signal.aborted) {
 										if (await destroyLobs(fetched)) throw markLobCleanupFailed(abortError(signal.reason))
-										throw abortError(signal.reason)
+										await abortUnmaterialized()
 									}
 									rows = await materializeRows(fetched, signal)
 									readOk = true
@@ -1776,11 +1790,12 @@ export class OraAdapter implements IDbAdapterInternal {
 									}
 								}
 								// An abort during the materialization above is caught here before the
-								// implicit-set reads start (finding #18).
-								if (signal.aborted) throw abortError(signal.reason)
+								// implicit-set reads start (finding #18). The OUT/INOUT Lobs are
+								// released here too (finding scan-0030 #2).
+								if (signal.aborted) await abortUnmaterialized()
 							} else {
 								rows = await materializeRows((res.rows ?? []) as Record<string, unknown>[], signal)
-								if (signal.aborted) throw abortError(signal.reason)
+								if (signal.aborted) await abortUnmaterialized()
 							}
 							// A PL/SQL block with DBMS_SQL.RETURN_RESULT returns its result
 							// sets in res.implicitResults; surface each as its own schema+rows.
@@ -1802,8 +1817,9 @@ export class OraAdapter implements IDbAdapterInternal {
 							}
 							const implicit = implicitRead.results
 							// An abort during the implicit-set reads is caught here before the
-							// OUT/INOUT LOB materialization starts (finding #18).
-							if (signal.aborted) throw abortError(signal.reason)
+							// OUT/INOUT LOB materialization starts (finding #18). The OUT/INOUT
+							// Lobs are released here too (finding scan-0030 #2).
+							if (signal.aborted) await abortUnmaterialized()
 							// Materialize OUT/INOUT LOBs here, before this exec resolves: the
 							// transaction commits and releases the connection after the callback
 							// returns, so a Lob handed to the caller in outParams would be unreadable
