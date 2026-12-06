@@ -103,7 +103,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 		 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 'o.owner')} AND ${bin('c.table_name', 'o.object_name')}
 		 WHERE ${ownerPred} AND ${bin('o.object_name', ':table_name')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE ${bin('u.username', 'o.owner')} AND u.oracle_maintained = 'Y')
-		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.container_name', 'o.object_name')})
 		   AND NOT EXISTS (SELECT 1 FROM all_mview_logs ml WHERE ${bin('ml.log_owner', 'o.owner')} AND ${bin('ml.log_table', 'o.object_name')})
 		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND ${ORA_DROPPED} AND ${ORA_TABLE_FILTER}))`,
 		[ownerParam, p('table_name', o.table)],
@@ -119,7 +119,7 @@ async function resolveOraObject(db: DbConnection, o: MetaOpts & { schema: string
 			 LEFT JOIN all_tab_comments c ON ${bin('c.owner', 'o.owner')} AND ${bin('c.table_name', 'o.object_name')}
 			 WHERE ${ownerPred} AND ${bin('UPPER(o.object_name)', 'UPPER(:table_name)')} AND o.object_type IN ('TABLE','VIEW')
 		   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE ${bin('u.username', 'o.owner')} AND u.oracle_maintained = 'Y')
-		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.mview_name', 'o.object_name')})
+		   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 'o.owner')} AND ${bin('m.container_name', 'o.object_name')})
 		   AND NOT EXISTS (SELECT 1 FROM all_mview_logs ml WHERE ${bin('ml.log_owner', 'o.owner')} AND ${bin('ml.log_table', 'o.object_name')})
 		   AND (o.object_type = 'VIEW' OR EXISTS (SELECT 1 FROM all_tables t WHERE ${bin('t.owner', 'o.owner')} AND ${bin('t.table_name', 'o.object_name')} AND ${ORA_DROPPED} AND ${ORA_TABLE_FILTER}))`,
 			[ownerParam, p('table_name', o.table)],
@@ -231,7 +231,7 @@ export const oraCatalog: CatalogAdapter = {
 			 WHERE 1=1 ${schemaClause}
 			   AND ${ORA_DROPPED}
 			   AND ${ORA_TABLE_FILTER}
-			   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 't.owner')} AND ${bin('m.mview_name', 't.table_name')})
+			   AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE ${bin('m.owner', 't.owner')} AND ${bin('m.container_name', 't.table_name')})
 			   AND NOT EXISTS (SELECT 1 FROM all_mview_logs ml WHERE ${bin('ml.log_owner', 't.owner')} AND ${bin('ml.log_table', 't.table_name')})`,
 			params,
 			o,

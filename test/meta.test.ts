@@ -1145,6 +1145,40 @@ test('meta ora: describeTable исключает журналы materialized vie
 	}
 })
 
+// #44 (scan-20261206-0054): таблица-хранилище materialized view исключается по CONTAINER_NAME,
+// а не по MVIEW_NAME — у старых снимков контейнер назван SNAP$_… и по MVIEW_NAME не отсеивался,
+// попадая в listTables как самостоятельная таблица.
+test('meta ora: listTables исключает хранилище materialized view по container_name', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', name: 'T', obj_comment: null }],
+	], sqlLog)
+	const r = await oraCatalog.listTables(db, { schema: 'APP' })
+	assert.ok(r.ok)
+	const sql = sqlLog[1]!
+	assert.ok(sql.includes('all_mviews'))
+	assert.ok(sql.includes('m.container_name'))
+	assert.ok(!sql.includes('m.mview_name'))
+})
+
+// #44 (scan-20261206-0054): resolveOraObject тоже исключает хранилище по container_name в
+// обеих ветках (точная и CI), чтобы контейнер нельзя было описать как обычный объект.
+test('meta ora: describeTable исключает хранилище materialized view по container_name', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	for (const sql of [sqlLog[1]!, sqlLog[2]!]) {
+		assert.ok(sql.includes('m.container_name'), sql)
+		assert.ok(!sql.includes('m.mview_name'), sql)
+	}
+})
+
 // #14: PostgreSQL 18 хранит временные FK (PERIOD) в pg_constraint.conperiod, а
 // ForeignKeyInfo не может нести признак PERIOD (паритет vv-db-mcp/types.ts) — на 18+
 // такие ключи исключаем явно вместо выдачи за обычный FK.
