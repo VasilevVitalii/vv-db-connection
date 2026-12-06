@@ -62,7 +62,10 @@ const PG_DOLLAR_TAG = new RegExp(String.raw`^\$(?<tag>${PG_IDENT_START}${PG_TAG_
 // consumes those parts under the same escape mode (a \' inside a continuation is still an
 // escaped quote, not the end). PG_STRING_GAP is shared with the comment-masking pass below so
 // the two passes agree on what separates a continuation.
-const PG_GAP_COMMENT = String.raw`--[^\r\n]*(?:\r\n|\n|\r)`
+// The terminator is `\r(?!\n)`, not a bare `\r`: a bare `\r` would let each `\r\n` be
+// re-split into `\r` + a separate `\n` and give this gap exponential backtracking (ReDoS)
+// on a run of line comments.
+const PG_GAP_COMMENT = String.raw`--[^\r\n]*(?:\r\n|\n|\r(?!\n))`
 // Whitespace in a pg string-continuation gap: the explicit ASCII set the comment-masking pass
 // below skips, plus a -- line comment, which pg treats as a single whitespace character there
 // (its terminating newline satisfies the concatenation rule). The set is written out - NOT JS

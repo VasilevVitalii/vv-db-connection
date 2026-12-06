@@ -632,3 +632,13 @@ test('pg: a bare zone (or a lone AT) is not the AT TIME ZONE operator', () => {
 	assert.equal(mapPlaceholders('SELECT arr[at:hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT arr[at:hi]')
 })
 
+// scan-20261206-0009: a run of line comments after an E-string that is NOT followed by a
+// continuation string must not make the gap regex backtrack exponentially (ReDoS). The
+// terminator uses `\r(?!\n)` so each CRLF is atomic; a bare `\r` let every CRLF be
+// re-split and 40 comments blew up to effectively-forever on the old regex.
+test('pg: line comments after an E-string, then code, do not backtrack exponentially', { timeout: 2000 }, () => {
+	const gap = '-- c\r\n'.repeat(40)
+	const q = "SELECT E'a'" + gap + ':v'
+	assert.equal(mapPlaceholders(q, toAt, undefined, SQL_ATOM_PG), "SELECT E'a'" + gap + '@v')
+})
+
