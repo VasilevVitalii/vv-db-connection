@@ -759,7 +759,7 @@ export const oraCatalog: CatalogAdapter = {
 			        t.trigger_type AS trigger_type, t.status AS status, t.triggering_event AS triggering_event
 			 FROM all_triggers t
 			 JOIN all_users u ON ${bin('u.username', 't.owner')} AND u.oracle_maintained = 'N'
-			 WHERE 1=1 AND t.table_name IS NOT NULL ${where}`,
+			 WHERE 1=1 AND t.table_name IS NOT NULL AND t.column_name IS NULL ${where}`,
 			params,
 			o,
 		)

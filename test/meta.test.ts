@@ -769,6 +769,23 @@ test('meta ora: listSequences исключает identity-последовате
 	assert.ok(!sql.includes('ISEQ$$_'))
 })
 
+// #36 (scan-20261206-0045): INSTEAD OF-триггер на вложенной коллекции представления имеет
+// column_name != NULL и срабатывает при DML над элементами коллекции, а не над строками
+// представления. TriggerInfo описывает только триггеры таблиц/представлений, поэтому такие
+// коллекционные триггеры исключаем фильтром column_name IS NULL; обычный INSTEAD OF-триггер
+// на самом представлении (column_name IS NULL) остаётся и маппится в 'instead_of'.
+test('meta ora: listTriggers исключает триггеры вложенных коллекций (column_name IS NULL)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [[
+		{ schema_name: 'OWNER', name: 'TRG', table_name: 'V', table_schema: 'OWNER', trigger_type: 'INSTEAD OF', status: 'ENABLED', triggering_event: 'INSERT' },
+	]], sqlLog)
+	const r = await oraCatalog.listTriggers(db, {})
+	assert.ok(r.ok)
+	assert.equal(r.result.length, 1)
+	assert.equal(r.result[0]!.timing, 'instead_of')
+	assert.ok(sqlLog[0]!.includes('t.column_name IS NULL'))
+})
+
 // #8 (scan-20261206-0005), поверх #13 (scan-20261206-0003): nullable определяется ТОЛЬКО
 // собственным флагом a.attnotnull. NOT NULL домена не гарантирует отсутствия NULL в колонке:
 // значение уже доменного типа (напр. NULL из скалярного подзапроса без строк) записывается
