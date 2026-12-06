@@ -778,7 +778,7 @@ export class DbConnection {
 			if (!startProbe && requestedFirstTimeout > 0 && (liveness === 'timed-out' || firstTimeout === 0)) {
 				settled = true
 				const budgetError: TDbError = {
-					message: `timeout: no data from the database within ${humanMs(requestedFirstTimeout)} after the query was sent`,
+					message: `timeout: budget ${humanMs(requestedFirstTimeout)} was exhausted before the ping query could be sent (awaiting a shared connection check)`,
 					kind: 'timeout',
 					code: 'TIMEOUT',
 				}

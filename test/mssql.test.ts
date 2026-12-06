@@ -196,6 +196,74 @@ test('mssql: execStream restores _setCurrentRequest and drops tedious listeners 
 	assert.equal(ra[0]!.count, 5)
 })
 
+// scan-20261206-0004 #8: in the query() path the adapter saves the last doneInProc count and
+// publishes it on the doneProc that closes the OUTER call (more === false). A nested
+// procedure's own doneProc (more === true) must NOT flush: flushing on every doneProc would
+// push the same inner count to the journal more than once (and, in a transaction, add it to
+// rowsAffected more than once).
+test('mssql: execStream query() flushes the saved count once, only on the outer doneProc (more=false)', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 5)
+				this.tedious.emit('doneProc', undefined, true)
+				this.tedious.emit('doneProc', undefined, false)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [5] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('UPDATE t SET x = :v', [{ name: 'v', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the outer doneProc')
+
+	const ra = events.filter((e) => e.kind === 'rowsAffected')
+	assert.equal(ra.length, 1, 'the saved count is flushed exactly once, on the outer doneProc only')
+	assert.equal(ra[0]!.count, 5)
+})
+
+// scan-20261206-0004 #8: a NOCOUNT-suppressed statement emits doneInProc with no count; the
+// saved counter from a nested statement must be CLEARED, not leaked as the suppressed
+// statement's own. Otherwise the outer doneProc would flush the nested statement's count.
+test('mssql: execStream query() clears the saved count on a NOCOUNT doneInProc (no spurious rowsAffected)', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 7)
+				this.tedious.emit('doneInProc')
+				this.tedious.emit('doneProc', undefined, false)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('UPDATE t SET x = :v', [{ name: 'v', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the NOCOUNT outer doneProc')
+
+	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 0, 'a NOCOUNT statement must not publish a nested statement count')
+})
+
 // scan-0014 #4: the recordset/row handlers must check `done` before touching the tracker, so
 // a late event after the request has settled cannot flip the SELECT/DML boundary for the next
 // reuse or append a spurious schema/row to the journal (the schema/row emit was already

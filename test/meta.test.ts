@@ -785,6 +785,77 @@ test('meta pg: view не наследует NOT NULL домена — nullable �
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #15–#18 (scan-20261206-0004).
+// ---------------------------------------------------------------------------
+
+// #15: домен с DEFAULT задаёт дефолт только у ТАБЛИЦЫ. Колонка представления/materialized
+// view без собственного DEFAULT не должна получать доменный DEFAULT — для 'v'/'m' возвращаем
+// только явный DEFAULT колонки из pg_attrdef, доменный DEFAULT оставляем таблицам.
+test('meta pg: view не наследует DEFAULT домена — defaultValue остаётся null', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ relkind: 'v', comment: null }],
+		[{ position: 1, name: 'email', data_type: '"app"."email"', base_oid: 1043, char_len: null, num_precision: null, num_scale: null, is_nullable: 'YES', default_value: null, comment: null }],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.describeTable(db, { schema: 'public', table: 'v' })
+	assert.ok(r.ok)
+	assert.equal(r.result.objectType, 'view')
+	assert.equal(r.result.columns[0]!.defaultValue, null)
+	const colsSql = sqlLog[1]!
+	assert.ok(colsSql.includes("CASE WHEN c.relkind NOT IN ('v','m') THEN bt.dom_default"))
+	assert.ok(!colsSql.includes('COALESCE(pg_get_expr(d.adbin, d.adrelid), bt.dom_default)'))
+})
+
+// #16: array_agg(a.attname) даёт name[], который node-postgres со стандартными парсерами
+// отдаёт строкой — проверка Array.isArray() подменяла список колонок на null. Агрегируем
+// a.attname::text (text[]) — декодируется в массив, и список не теряется.
+test('meta pg: listForeignKeys агрегирует confdelsetcols как text[] (декодируется в массив)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 150000 }],
+		[{ name: 'fk_set', schema_name: 'public', table_name: 'child', referenced_schema: 'public', referenced_table: 'parent', on_delete: 'n', on_update: 'a', on_delete_cols: ['x', 'y'] }],
+		[{ name: 'fk_set', schema_name: 'public', table_name: 'child', column_name: 'pid', referenced_column: 'id' }],
+	], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, {})
+	assert.ok(r.ok)
+	assert.ok(sqlLog[1]!.includes('array_agg(a.attname::text ORDER BY u.ord)'))
+	assert.ok(!sqlLog[1]!.includes('array_agg(a.attname ORDER BY u.ord)'))
+	assert.deepEqual(r.result.find((f) => f.name === 'fk_set')!.onDeleteColumns, ['x', 'y'])
+})
+
+// #17: stripTrailingSemicolon оставлял терминатор у standalone DEFAULT при комментарии после
+// ';'. Пробелы/комментарии после ';' незначащи — удаляется только терминатор, комментарии и
+// переводы строк сохраняются (`42; /* пояснение */` → `42 /* пояснение */`).
+test('meta mssql: standalone DEFAULT срезает «;» даже при комментарии после терминатора', async () => {
+	const db = metaDb('mssql', [
+		[{ object_id: 1, object_type: 'U', schema_name: 'dbo', object_name: 'T', comment: null }],
+		[
+			{ position: 1, name: 'A', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 42; /* пояснение */', comment: null },
+			{ position: 2, name: 'B', data_type: 'int', is_user_defined: false, base_type_name: 'int', max_length: 4, precision: 10, scale: 0, is_nullable: true, inline_default: null, standalone_default: 'CREATE DEFAULT dbo.d AS 7; -- trailing\n', comment: null },
+		],
+		[],
+	])
+	const r = await mssqlCatalog.describeTable(db, { schema: 'dbo', table: 'T' })
+	assert.ok(r.ok)
+	assert.equal(r.result.columns[0]!.defaultValue, '42 /* пояснение */')
+	assert.equal(r.result.columns[1]!.defaultValue, '7 -- trailing\n')
+})
+
+// #18: контракт описывает schema:null для списочных методов, но сигнатуры допускали только
+// string/отсутствие — listTables({schema:null}) не компилировался под strictNullChecks. Фасад
+// принимает string | null и нормализует null → undefined (читаем все объекты без фильтра схемы).
+test('meta DbMeta: listTables({schema:null}) трактуется как «без фильтра схемы»', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [[]], sqlLog)
+	const m = new DbMeta(db)
+	const r = await m.listTables({ schema: null })
+	assert.ok(r.ok)
+	assert.ok(!sqlLog[0]!.includes('n.nspname::text = :schema'), sqlLog[0]!)
+	assert.ok(sqlLog[0]!.includes("starts_with(n.nspname, 'pg_')"))
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

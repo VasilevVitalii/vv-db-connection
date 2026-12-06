@@ -30,6 +30,13 @@ const MSSQL_TX_BEGIN_WATCHDOG_FALLBACK_MS = 15_000
 // fallback reports COMMIT_TIMEOUT - never 'timeout' - and force-releases the connection.
 const MSSQL_TX_COMMIT_WATCHDOG_FALLBACK_MS = 15_000
 
+// Upper bound for the @@TRANCOUNT read that guards COMMIT (scan-20261206-0004 #9): a probe
+// SELECT on a server that has gone silent would otherwise pin a bare execTxDynamic (no
+// deadline, no abort) forever BEFORE the COMMIT watchdog could bound the commit itself. A
+// timed-out read is treated as "no evidence of nesting" and the call falls through to the
+// bounded COMMIT.
+const MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS = 15_000
+
 // Marker for the COMMIT fallback watchdog (no deadline, no answer). It must be
 // distinguishable from a driver/transport error so the catch reports COMMIT_TIMEOUT
 // (ambiguous) instead of COMMIT_ABORTED, and from a server error number.
@@ -306,9 +313,13 @@ class MssqlStatementTracker {
 // apart. SQL Server sends a trigger's DONEINPROC token *before* the triggering statement's
 // own, so for a SINGLE statement the LAST numeric `doneInProc` count before `doneProc` is
 // the statement's own count. The adapter therefore remembers the last `doneInProc` and
-// flushes it on `doneProc` only when no top-level `done` was seen AND the query is a single
-// statement (`singleStatement`): the trigger's counts are dropped (not summed) and the
-// single statement's own count survives. A multi-statement sp_executesql batch cannot be
+// flushes it exactly ONCE, on the `doneProc` that closes the OUTER call (`more === false`),
+// and only when no top-level `done` was seen AND the query is a single statement
+// (`singleStatement`): the trigger's counts are dropped (not summed), a nested procedure's
+// `doneProc` (`more === true`) never flushes the saved count, and a `doneInProc` with no
+// count (NOCOUNT) clears the saved number so a suppressed finishing statement cannot leak a
+// nested statement's count out as its own. The single statement's own count survives. A
+// multi-statement sp_executesql batch cannot be
 // decomposed reliably (its `doneInProc` stream is indistinguishable from
 // trigger+statement), so it is deliberately NOT reported as a batch total — an undercounted
 // or wrong total is worse than reporting nothing; the last doneInProc would be only the
@@ -345,6 +356,7 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 		if (typeof tr?.on !== 'function') return
 		let topLevelDone = false
 		let lastInProc: number | undefined
+		let flushed = false
 		const onDone = (count: number | undefined): void => {
 			// A tedious `done` is the authoritative top-level count (batch mode): forward
 			// it — even when `count` is undefined, the NOCOUNT case — and keep the
@@ -356,11 +368,23 @@ function onTopLevelDone(request: sql.Request, cb: (count: number | undefined) =>
 		}
 		const onDoneInProc = (count: number | undefined): void => {
 			// query() path: only the last DONEINPROC is the top-level statement's own
-			// count (trigger DML precedes it); remember it for the `doneProc` flush.
-			if (typeof count === 'number') lastInProc = count
+			// count (trigger DML precedes it); remember it for the `doneProc` flush. A
+			// doneInProc with NO count (a NOCOUNT-suppressed statement) must CLEAR the
+			// remembered number: keeping it would let the outer `doneProc` flush a nested
+			// statement's count as the suppressed one's own (scan-20261206-0004 #8).
+			lastInProc = typeof count === 'number' ? count : undefined
 		}
-		const onDoneProc = (): void => {
-			if (!topLevelDone && singleStatement && typeof lastInProc === 'number') cb(lastInProc)
+		const onDoneProc = (_count: number | undefined, more?: boolean): void => {
+			// Only the OUTER completion (more === false) confirms the whole sp_executesql
+			// call ended. A nested procedure's own `doneProc` (more === true) must not
+			// flush the saved counter — it may still be a nested statement's count, and
+			// flushing on every `doneProc` would publish it more than once (and, in a
+			// transaction, add it to rowsAffected more than once). `flushed` guarantees
+			// the counter goes out at most once per request (scan-20261206-0004 #8).
+			if (!flushed && !topLevelDone && singleStatement && !more && typeof lastInProc === 'number') {
+				flushed = true
+				cb(lastInProc)
+			}
 		}
 		const removeListeners = (): void => {
 			const rem = tr as { removeListener?: (event: string, fn: (count: number | undefined) => void) => unknown }
@@ -939,6 +963,42 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// pool.close() and the caller still gets the original transaction error
 				// instead of hanging on the close.
 				const rollbackSafe = async (): Promise<void> => boundedRollback(() => transaction.rollback())
+				// Reads the server-side nesting level (@@TRANCOUNT) on the transaction's own
+				// connection. The adapter's begin() raised it to 1; any other value means the
+				// callback opened (or closed) a level of its own through a raw batch, which the
+				// driver's COMMIT/ROLLBACK cannot see — committing then would decrement the
+				// counter without committing the callback's inner work, and the closing session
+				// would roll the inner work back while the adapter reports success
+				// (scan-20261206-0004 #9). A failed read (no live connection in a unit test, or
+				// a transient driver error) is NOT evidence of nesting: fall through to 1 and let
+				// COMMIT itself be authoritative — a genuinely broken connection makes COMMIT
+				// fail and tear the session down through the existing COMMIT error handling.
+				const readTranCount = async (): Promise<number> => {
+					let timer: ReturnType<typeof setTimeout> | undefined
+					try {
+						const req = new sql.Request(transaction)
+						const res = await awaitWithSignal(Promise.race([
+							req.query('SELECT @@TRANCOUNT AS __vv_trancount'),
+							new Promise<never>((_, reject) => {
+								timer = setTimeout(() => reject(new Error('mssql: @@TRANCOUNT read did not finish in time')), MSSQL_TX_TRANCOUNT_READ_TIMEOUT_MS)
+								timer.unref?.()
+							}),
+						]), signal)
+						const row = res?.recordset?.[0] as Record<string, unknown> | undefined
+						const value = row === undefined ? undefined : row['__vv_trancount']
+						if (typeof value === 'number') return value
+						const parsed = typeof value === 'string' ? Number(value) : NaN
+						return Number.isNaN(parsed) ? 1 : parsed
+					} catch {
+						// A failed, aborted or timed-out read is not evidence of callback-created
+						// nesting: fall through to COMMIT, which is authoritative and carries its own
+						// error handling (a genuinely broken connection makes COMMIT fail and tear
+						// the session down).
+						return 1
+					} finally {
+						if (timer !== undefined) clearTimeout(timer)
+					}
+				}
 				let closed = false
 				// Every exec() promise is tracked so a fire-and-forget call (exec() without
 				// awaiting) is detected at COMMIT time and fails the transaction instead of
@@ -1219,6 +1279,27 @@ export class MssqlAdapter implements IDbAdapterInternal {
 					// 'timeout'/'aborted' and a commit now would double-apply on retry.
 					// This is the deterministic backstop (teardown is best-effort).
 					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					// The callback may have changed the nesting level through a raw batch
+					// (its own BEGIN TRANSACTION / COMMIT), which the driver's COMMIT/ROLLBACK
+					// cannot see: committing now would decrement @@TRANCOUNT from 2 to 1 WITHOUT
+					// committing the callback's inner work, and the closing session would then
+					// roll it back while the adapter reports success. Read @@TRANCOUNT on the
+					// same connection right before COMMIT and refuse success on any level the
+					// adapter's own begin() did not produce (scan-20261206-0004 #9).
+					const tranCount = await readTranCount()
+					// The read can outlive the deadline (the probe SELECT raced against the
+					// signal): re-check so an abort landing mid-read still wins.
+					if (signal.aborted) return { ok: false, error: abortError(signal.reason) }
+					if (tranCount !== 1) {
+						// Tear the whole session down, not rollback(): the driver's rollback() issues
+						// a single ROLLBACK that only decrements the counter one level, leaving the
+						// callback's inner transaction uncommitted. Destroying the socket rolls back
+						// every level and closes the connection.
+						tornDown = toDbError(new Error(`mssql: refused COMMIT - the callback left the transaction at nesting level ${tranCount} (expected 1); the session was torn down so the uncommitted work rolls back`), 'tx')
+						disposeTeardown()
+						teardown()
+						return { ok: false, error: tornDown }
+					}
 					// The COMMIT phase is bounded by a hard timer (armCommitDeadline) that
 					// reports an ambiguous outcome (COMMIT_TIMEOUT) rather than 'timeout': the
 					// server may already have committed, so a plain timeout would make a

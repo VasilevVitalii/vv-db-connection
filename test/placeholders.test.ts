@@ -457,6 +457,27 @@ test('pg: a bind after the multi-word SIMILAR TO operator binds', () => {
 	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), "SELECT ARRAY['abc' SIMILAR /* c */ TO @pattern]")
 })
 
+// scan-20261206-0004 #5: SIMILAR without a following TO is an ordinary identifier (a
+// column named `similar`), not the start of the SIMILAR TO operator. The old branch peeked
+// for TO and then `continue`d without advancing k, so the same SIMILAR word was re-read
+// forever and the substitution hung (blocking the event loop). k must advance to the end
+// of SIMILAR when no TO follows.
+test('pg: SIMILAR without TO is an ordinary identifier, not an operator', () => {
+	assert.equal(mapPlaceholders('SELECT similar FROM t WHERE id = :id', toAt), 'SELECT similar FROM t WHERE id = @id')
+	// Inside brackets the word is a value, so a colon right after it is a slice separator
+	// (hi names a column), not a bind — and the scan must still terminate.
+	assert.equal(mapPlaceholders('SELECT ARRAY[similar :hi]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[similar :hi]')
+})
+
+// scan-20261206-0004 #6: ILIKE is the case-insensitive LIKE operator, so inside [ ... ] it
+// precedes an operand and a :name right after it binds — exactly like LIKE. It was missing
+// from OPERAND_KEYWORDS, so the lexer read it as an ordinary value and the :pattern after
+// it as a slice separator, leaving the bind in the SQL (the server then rejects it).
+test('pg: a bind after ILIKE inside brackets binds', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[name ILIKE :pattern] FROM users', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[name ILIKE @pattern] FROM users')
+	assert.equal(mapPlaceholders("SELECT ARRAY[name NOT ILIKE :pattern]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[name NOT ILIKE @pattern]")
+})
+
 // scan-20261206-0003 #5: the generic q-quote delimiter branch was `(?<q>.)`, so a dot
 // without the s flag could not match a line terminator and a newline/CR delimiter was not
 // recognised. Such a literal then fell through to the plain-string atom, which stops at the

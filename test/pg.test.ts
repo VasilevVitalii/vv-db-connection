@@ -1862,3 +1862,168 @@ test('pg: a quoted parameter name continued past its closing quote is not the pi
 	}
 	assert.equal(connected, 4, 'only the different parameters reached connect()')
 })
+
+// scan-20261206-0004 #12: `SELECT 1 AS case` inside a BEGIN ATOMIC body pushed a phantom CASE
+// whose END popped the CASE instead of the body, leaving the body open - the ';' after the
+// body's real END was then swallowed and the trailing COMMIT slipped through to the driver. A
+// CASE that is an AS alias must not open a phantom CASE: the body's END closes the body, and
+// the COMMIT after it surfaces as tx control.
+test('pg: a CASE alias inside a BEGIN ATOMIC body does not hide a trailing COMMIT (#12)', async (t) => {
+	let commitSent = 0
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(): void {},
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') { commitSent += 1; return { rows: [], rowCount: null, command: 'COMMIT' } }
+			if (text === 'ROLLBACK') return { rows: [], rowCount: null, command: 'ROLLBACK' }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+
+	let caught: { kind?: string; message?: string } | undefined
+	const r = await adapter.execTxDynamic(async (exec) => {
+		try {
+			await exec('CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS case; SELECT 2; END; COMMIT', [])
+		} catch (err) {
+			caught = err as { kind?: string; message?: string }
+		}
+		return undefined
+	})
+
+	assert.ok(caught, 'exec() must reject the batch whose COMMIT follows a CASE-alias body')
+	assert.equal(caught!.kind, 'tx')
+	assert.match(caught!.message ?? '', /transaction-control statement \(COMMIT\)/)
+	assert.equal(r.ok, false)
+	if (!r.ok) assert.equal(r.error.kind, 'tx', 'the transaction reports the tx-control rejection')
+	assert.equal(commitSent, 0, 'COMMIT must never reach the driver')
+})
+
+// scan-20261206-0004 #13: the quoted-name guard recognised only the standard `"..."` spelling,
+// so a SET/RESET written with PostgreSQL's Unicode-escape quoted identifier `U&"..."` (with the
+// default backslash escapes or a UESCAPE-named escape character) slipped through and could flip
+// the pinned mode. Both spellings name the SAME identifier after decoding, so both must be
+// rejected before connect().
+test('pg: SET/RESET with the pinned name in U& Unicode-escape quotes is rejected (#13)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'SET U&"standard_conforming_strings" = off',
+		'SET U&"STANDARD_CONFORMING_STRINGS" = off',
+		'SET u&"standard_conforming_strings" TO off',
+		'SET U&"standard_conforming_\\0073trings" = off',
+		'SET U&"standard_conforming_!0073trings" UESCAPE \'!\' = off',
+		'SET U&"standard_conforming_$0073trings" UESCAPE \'$\' TO off',
+		'SET U&"standard_conforming_\\+000073trings" = off',
+		'RESET U&"standard_conforming_strings"',
+		'RESET U&"standard_conforming_\\0073trings"',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	// A U& identifier that decodes to a DIFFERENT name must not be rejected as the pinned name.
+	for (const sql of [
+		'SET U&"standard_conforming_string" = off',
+		'SET U&"some_other_param" = off',
+		'RESET U&"standard_conforming_string"',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: a different parameter must not be rejected`)
+	}
+	assert.equal(connected, 3, 'only the different parameters reached connect()')
+})
+
+// scan-20261206-0004 #14: the confirmed-refusal branch compared err.severity to the English
+// 'ERROR', but PostgreSQL localizes that field (lc_messages), so on a non-English server a
+// deferred-constraint refusal at COMMIT was misread as an ambiguous COMMIT_ABORTED and the
+// client was dropped instead of rolling back and surfacing the server's own error. Classify by
+// SQLSTATE instead (the driver does not expose the protocol's non-localized 'V' severity): a
+// digit-led SQLSTATE outside the connection/resource/shutdown/system classes is a normal ERROR
+// (roll back + surface), while those classes - or a missing SQLSTATE - stay ambiguous.
+test('pg: a localized COMMIT ERROR still rolls back and surfaces the server error (#14)', async (t) => {
+	let rollbackCount = 0
+	let released = 0
+	let releasedArg: unknown
+	const fakeClient = {
+		on(): void {},
+		removeListener(): void {},
+		release(arg?: unknown): void { released += 1; releasedArg = arg },
+		connection: { stream: { destroy(): void {} } },
+		query: async (arg: unknown): Promise<unknown> => {
+			const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+			if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+			if (text === 'COMMIT') throw Object.assign(new Error('update or delete on table "t" violates check constraint "ck"'), { severity: 'ERREUR', code: '23514' })
+			if (text === 'ROLLBACK') { rollbackCount += 1; return { rows: [], rowCount: null, command: 'ROLLBACK' } }
+			return { rows: [], rowCount: 0, command: 'SELECT' }
+		},
+	}
+	t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	const r = await adapter.execTxDynamic(async (exec) => {
+		await exec('SELECT 1', [])
+		return undefined
+	})
+	assert.equal(r.ok, false)
+	if (!r.ok) {
+		assert.equal(r.error.kind, 'tx', 'the server error is a tx error')
+		assert.equal(r.error.code, '23514', 'the server SQLSTATE survives')
+		assert.match(r.error.message ?? '', /violates check constraint/, 'the server message survives')
+	}
+	assert.equal(rollbackCount, 1, 'a confirmed refusal rolls back')
+	assert.equal(released, 1, 'the client is released exactly once')
+	assert.equal(releasedArg, false, 'the client returns to the pool healthy (not dropped)')
+})
+
+test('pg: a FATAL or connection-lost COMMIT stays ambiguous (COMMIT_ABORTED) (#14)', async (t) => {
+	const cases: Array<{ name: string; error: unknown }> = [
+		{ name: 'FATAL', error: Object.assign(new Error('terminating connection due to administrator command'), { severity: 'FATAL', code: '57P01' }) },
+		{ name: 'PANIC', error: Object.assign(new Error('the database system is in recovery mode'), { severity: 'PANIC', code: 'XX000' }) },
+		{ name: 'lost connection', error: Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }) },
+		{ name: 'no SQLSTATE', error: new Error('socket hang up') },
+	]
+	for (const c of cases) {
+		let rollbackCount = 0
+		let released = 0
+		let releasedArg: unknown
+		const fakeClient = {
+			on(): void {},
+			removeListener(): void {},
+			release(arg?: unknown): void { released += 1; releasedArg = arg },
+			connection: { stream: { destroy(): void {} } },
+			query: async (arg: unknown): Promise<unknown> => {
+				const text = typeof arg === 'string' ? arg : (arg as { text?: string }).text
+				if (text === 'BEGIN') return { rows: [], rowCount: null, command: 'BEGIN' }
+				if (text === 'COMMIT') throw c.error
+				if (text === 'ROLLBACK') { rollbackCount += 1; return { rows: [], rowCount: null, command: 'ROLLBACK' } }
+				return { rows: [], rowCount: 0, command: 'SELECT' }
+			},
+		}
+		t.mock.method(Pool.prototype, 'connect', async () => fakeClient as unknown as PoolClient)
+		const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+		const r = await adapter.execTxDynamic(async (exec) => {
+			await exec('SELECT 1', [])
+			return undefined
+		})
+		assert.equal(r.ok, false, `${c.name}: the transaction fails`)
+		if (!r.ok) {
+			assert.equal(r.error.kind, 'tx', `${c.name}: a tx error`)
+			assert.equal(r.error.code, 'COMMIT_ABORTED', `${c.name}: the outcome is ambiguous`)
+		}
+		assert.equal(rollbackCount, 0, `${c.name}: no ROLLBACK on an ambiguous outcome`)
+		assert.equal(released, 1, `${c.name}: the client is released exactly once`)
+		assert.equal(releasedArg, true, `${c.name}: the client is dropped, not returned to the pool`)
+	}
+})

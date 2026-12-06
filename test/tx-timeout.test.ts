@@ -1984,3 +1984,58 @@ test('an external abort during the COMMIT fallback does not close the pool twice
 	}
 	if (failed) throw caught
 })
+
+// scan-20261206-0004 #9: the callback can change the managed transaction's nesting level
+// through a raw batch (its own BEGIN TRANSACTION). The adapter's begin() set @@TRANCOUNT to
+// 1, so a driver COMMIT now would decrement it from 2 to 1 — NOT committing the callback's
+// INSERT — and the closing session would roll the INSERT back while the adapter reports
+// success. The adapter must read @@TRANCOUNT on the same connection right before COMMIT and
+// refuse success on any unexpected level, tearing the session down so every level rolls back.
+test('execTxDynamic refuses COMMIT when the callback left a nested transaction (trancount 2)', async (t) => {
+	let destroyed = 0
+	let closed = 0
+	let commits = 0
+
+	t.mock.method(sql.ConnectionPool.prototype, 'connect', function (this: sql.ConnectionPool) { return Promise.resolve(this) })
+	t.mock.method(sql.ConnectionPool.prototype, 'close', () => { closed += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'begin', function (this: sql.Transaction) {
+		;(this as unknown as { _acquiredConnection: unknown })._acquiredConnection = { socket: { destroy() { destroyed += 1 } } }
+		return Promise.resolve(this)
+	})
+	t.mock.method(sql.Transaction.prototype, 'commit', () => { commits += 1; return Promise.resolve() })
+	t.mock.method(sql.Transaction.prototype, 'rollback', () => Promise.resolve())
+	// The callback's raw batch (BEGIN TRANSACTION + INSERT) runs through batch() and settles.
+	t.mock.method(sql.Request.prototype, 'batch', function (this: sql.Request) {
+		return new Promise((resolve) => {
+			setImmediate(() => {
+				const tedious = new EventEmitter()
+				;(this as unknown as { _setCurrentRequest: (r: unknown) => void })._setCurrentRequest(tedious)
+				tedious.emit('done', 1)
+				this.emit('done', { rowsAffected: [1] })
+				resolve({ recordset: undefined, rowsAffected: [1] } as never)
+			})
+		})
+	})
+	// The pre-COMMIT @@TRANCOUNT probe answers 2: the callback's BEGIN raised the level
+	// above the adapter's own begin() (1), so a COMMIT would leave the inner work uncommitted.
+	t.mock.method(sql.Request.prototype, 'query', function (this: sql.Request, cmd: string) {
+		if (cmd.includes('@@TRANCOUNT')) {
+			return Promise.resolve({ recordset: [{ __vv_trancount: 2 }], rowsAffected: [1] } as never)
+		}
+		return Promise.resolve({ recordset: undefined, rowsAffected: [0] } as never)
+	})
+
+	const adapter = new MssqlAdapter(conn)
+	const r = await bounded(adapter.execTxDynamic(async (exec) => {
+		await exec('BEGIN TRANSACTION; INSERT INTO t VALUES (1)', [])
+		return 'success'
+	}), 'the nested-transaction refusal to settle')
+
+	assert.equal(r.ok, false, 'success must not be reported over an unexpected nesting level')
+	if (r.ok) return
+	assert.equal(r.error.kind, 'tx', 'the refusal is a transaction error')
+	assert.match(r.error.message, /nesting level 2/, 'the error names the unexpected nesting level')
+	assert.equal(commits, 0, 'COMMIT must not be sent when the nesting level is unexpected')
+	assert.equal(destroyed, 1, 'the session socket must be destroyed so every level rolls back')
+	assert.equal(closed, 1, 'the dedicated pool must be closed')
+})

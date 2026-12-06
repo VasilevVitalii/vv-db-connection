@@ -106,15 +106,20 @@ function defaultExpression(def: string): string {
 // хранит определение `CREATE DEFAULT … AS <expr>;` вместе с терминатором, и при подстановке
 // выражения в DEFAULT хвостовой ';' давал бы невалидный DDL. Сканируем весь хвост с учётом
 // строковых литералов и комментариев, запоминаем последний ';' вне строк/комментариев и
-// срезаем его, только если после него идут одни пробелы. Пробелы и переводы строк перед ';'
-// (в т.ч. перевод строки после однострочного комментария «-- …») сохраняются.
+// срезаем его, только если после него нет значимых токенов — пробелы, переводы строк и
+// комментарии после ';' незначащи. Комментарии и переводы строк сохраняются: удаляется
+// только сам терминатор (`42; /* пояснение */` → `42 /* пояснение */`).
 function stripTrailingSemicolon(expr: string): string {
 	let i = 0
 	const n = expr.length
 	let lastSemi = -1
+	// Значимый токен (строка/идентификатор/число/оператор) после последнего ';': тогда
+	// этот ';' не терминатор, а часть выражения, и срезать его нельзя.
+	let significantAfterSemi = false
 	while (i < n) {
 		const ch = expr[i]!
 		if (ch === "'") {
+			significantAfterSemi = true
 			i++
 			while (i < n) {
 				if (expr[i] === "'") {
@@ -125,6 +130,7 @@ function stripTrailingSemicolon(expr: string): string {
 				i++
 			}
 		} else if (ch === '[' || ch === '"') {
+			significantAfterSemi = true
 			const close = ch === '[' ? ']' : '"'
 			i++
 			while (i < n) {
@@ -147,15 +153,18 @@ function stripTrailingSemicolon(expr: string): string {
 			}
 		} else if (ch === ';') {
 			lastSemi = i
+			significantAfterSemi = false
+			i++
+		} else if (!/\s/.test(ch)) {
+			significantAfterSemi = true
 			i++
 		} else {
 			i++
 		}
 	}
 	if (lastSemi === -1) return expr
-	// После последнего ';' должны идти только пробелы: иначе это не терминатор, а ';'
-	// внутри выражения (например, после него комментарий), и срезать его нельзя.
-	if (/^\s*$/.test(expr.slice(lastSemi + 1))) return expr.slice(0, lastSemi)
+	// Терминатор — только если после последнего ';' идут одни пробелы и комментарии.
+	if (!significantAfterSemi) return expr.slice(0, lastSemi) + expr.slice(lastSemi + 1)
 	return expr
 }
 

@@ -223,7 +223,7 @@ function isOperatorChar(code: number): boolean {
 // because pg folds unquoted identifiers, and every word here is reserved, so a bare
 // identifier can never collide with one. `CASE` precedes the case operand (simple CASE) or
 // the first WHEN.
-const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'IS'])
+const OPERAND_KEYWORDS = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'AND', 'OR', 'NOT', 'IN', 'BETWEEN', 'LIKE', 'ILIKE', 'IS'])
 // An identifier-continuation code unit for the token scan in mapPlaceholders: ASCII letters,
 // digits, `_` and `$`, plus any non-ASCII code unit (pg continues an identifier on every byte
 // >= 0x80). Used only to read one word at a time so a keyword (THEN/ELSE/...) is told apart
@@ -321,6 +321,11 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 						}
 						break
 					}
+					// Without a following TO the word is an ordinary identifier (e.g. a
+					// column named `similar`), not the SIMILAR TO operator: consume it so the
+					// outer loop advances. Leaving k at the S would re-read the same SIMILAR
+					// word forever and hang the event loop.
+					if (!sawTo) k = end
 					operandExpected = sawTo
 					continue
 				}

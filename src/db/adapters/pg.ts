@@ -98,21 +98,63 @@ export function toSchema(fields: FieldDef[]): TDbCol[] {
 // multi-statement batch has no dependable set boundary in the simple-protocol row stream, so
 // it keeps the buffered path, while a single statement may stream like a parameterized one.
 const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
+// PostgreSQL's Unicode-escape quoted identifier `U&"..." [ UESCAPE 'c' ]` names the SAME
+// identifier as `"..."` with code-point escapes, but SQL_ATOM_PG does not know the U& form:
+// a boundary scan would read `U&` as code and only the `"..."` as the identifier, so a
+// SET/RESET written with it would slip past the pinned-name guard. The keep scan adds it as
+// one atom (matched BEFORE the generic `"..."` alternative) so the whole identifier - escape
+// clause included - is decoded and compared against the pinned name. The escape character is
+// a backslash by default or the single character named by UESCAPE; both spellings are
+// case-insensitive in PostgreSQL.
+const PG_U_QUOTED = /[Uu]&"(?:[^"]|"")*"(?:[ 	\n\r\f]+[Uu][Ee][Ss][Cc][Aa][Pp][Ee][ 	\n\r\f]+'(?:[^']|'')*')?/
+const PG_KEEP_SCAN = new RegExp(`${PG_U_QUOTED.source}|${PG_ATOM_SCAN.source}`, 'gu')
 // Rebuilds `sql` so a boundary scan sees only what matters: block and line comments become a
 // single space (a comment is not statement content and never contributes a ';'), while the
-// other atoms - string literals, quoted identifiers, dollar-quotes and E-strings - become a
-// single 'x' (they ARE content, so a ';' right before one still separates two statements, but
-// their own ';' is hidden). Code stays verbatim. Built on maskBlockComments so nested block
-// comments are balanced exactly as in buildQuery, and the mask token is flattened to a space
-// instead of a control-character token that would read as a non-whitespace boundary. An
-// optional keepQuotedName preserves any quoted identifier whose DECODED name equals it ASCII
+// other atoms - string literals, quoted identifiers (plain or U&), dollar-quotes and E-strings
+// - become a single 'x' (they ARE content, so a ';' right before one still separates two
+// statements, but their own ';' is hidden). Code stays verbatim. Built on maskBlockComments so
+// nested block comments are balanced exactly as in buildQuery, and the mask token is flattened
+// to a space instead of a control-character token that would read as a non-whitespace boundary.
+// An optional keepQuotedName preserves any quoted identifier whose DECODED name equals it ASCII
 // case-insensitively (instead of flattening it to 'x'), so a direct command written with that
-// name quoted - in any casing - stays recognizable (see changesStandardConformingStrings).
-// PostgreSQL resolves a GUC parameter name without regard to ASCII case even when it is written
-// as a quoted identifier, so the casing cannot be used to smuggle a different parameter past
-// the guard.
+// name quoted - in any casing or spelling (plain or U&) - stays recognizable (see
+// changesStandardConformingStrings). PostgreSQL resolves a GUC parameter name without regard to
+// ASCII case even when it is written as a quoted identifier, so the casing cannot be used to
+// smuggle a different parameter past the guard.
 function decodeQuotedIdentifier(tok: string): string {
-	return tok.slice(1, -1).replace(/""/g, '"')
+	// PostgreSQL has two quoted-identifier spellings: the standard `"..."` (a doubled quote
+	// `""` escapes a quote) and the Unicode-escape form `U&"..." [ UESCAPE 'c' ]`, where a code
+	// point is written `\XXXX` (4 hex) or `\+XXXXXX` (6 hex) with the escape character - a
+	// backslash by default, or the single character named by UESCAPE. A backslash is an ordinary
+	// character in the standard form, so escapes are decoded only for the U& form.
+	const isU = /^U&/i.test(tok)
+	let body = isU ? tok.slice(2) : tok
+	let esc = '\\'
+	if (isU) {
+		// UESCAPE 'c' names the escape character; its string literal follows ''-doubling.
+		const uesc = /(?:^|[ 	\n\r\f])UESCAPE[ 	\n\r\f]+'((?:[^']|'')*)'/i.exec(body)
+		if (uesc) { body = body.slice(0, uesc.index); esc = uesc[1]!.replace(/''/g, "'") }
+	}
+	const inner = body.slice(1, -1)
+	let out = ''
+	for (let i = 0; i < inner.length; ) {
+		const c = inner[i]
+		if (c === '"' && inner[i + 1] === '"') { out += '"'; i += 2; continue }
+		if (isU && c === esc && i + 1 < inner.length) {
+			const plus = inner[i + 1] === '+'
+			const width = plus ? 6 : 4
+			const hex = inner.slice(i + (plus ? 2 : 1), i + (plus ? 2 : 1) + width)
+			const cp = /^[0-9A-Fa-f]+$/.test(hex) && hex.length === width ? parseInt(hex, 16) : -1
+			if (cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+				out += String.fromCodePoint(cp)
+				i += (plus ? 2 : 1) + width
+				continue
+			}
+		}
+		out += c
+		i += 1
+	}
+	return out
 }
 function toBoundaryText(sql: string, keepQuotedName?: string): string {
 	const { masked, skip } = maskBlockComments(sql, { escapeStrings: true, dollarQuotes: true })
@@ -125,16 +167,21 @@ function toBoundaryText(sql: string, keepQuotedName?: string): string {
 		if (j === -1) { noBlockComments += masked[i]; i += 1 }
 		else { noBlockComments += ' '; i = j }
 	}
-	// The remaining atoms are line comments, strings, quoted identifiers, dollar-quotes and
-	// E-strings: a line comment is not content (space), the rest are content (a single 'x'),
-	// except a quoted identifier kept by keepQuotedName.
-	PG_ATOM_SCAN.lastIndex = 0
+	// The remaining atoms are line comments, strings, quoted identifiers (plain or U&),
+	// dollar-quotes and E-strings: a line comment is not content (space), the rest are content
+	// (a single 'x'), except a quoted identifier kept by keepQuotedName, which is emitted as the
+	// canonical `"<name>"` spelling so the guard's SET/RESET regexes recognise it no matter how
+	// it was written (plain or U&, any casing).
+	const scan = keepQuotedName === undefined ? PG_ATOM_SCAN : PG_KEEP_SCAN
+	scan.lastIndex = 0
 	let out = ''
 	let pos = 0
 	let m: RegExpExecArray | null
-	while ((m = PG_ATOM_SCAN.exec(noBlockComments)) !== null) {
+	while ((m = scan.exec(noBlockComments)) !== null) {
 		out += noBlockComments.slice(pos, m.index)
-		out += m[0].startsWith('--') ? ' ' : keepQuotedName !== undefined && m[0].startsWith('"') && decodeQuotedIdentifier(m[0]).toLowerCase() === keepQuotedName.toLowerCase() ? m[0] : 'x'
+		const tok = m[0]
+		const keep = keepQuotedName !== undefined && (tok.startsWith('"') || tok.startsWith('u&') || tok.startsWith('U&')) && decodeQuotedIdentifier(tok).toLowerCase() === keepQuotedName.toLowerCase()
+		out += tok.startsWith('--') ? ' ' : keep ? `"${keepQuotedName}"` : 'x'
 		pos = m.index + m[0].length
 	}
 	out += noBlockComments.slice(pos)
@@ -179,12 +226,15 @@ function splitStatements(boundary: string): string[] {
 	// same ident class as the scanner below: CREATE/FUNCTION/PROCEDURE must be whole tokens,
 	// never the prefix/suffix of a longer identifier.
 	const CREATE_ROUTINE = new RegExp(`^${ws}*CREATE(?!${ident})[\\s\\S]*?(?<!${ident})(?:FUNCTION|PROCEDURE)(?!${ident})`, 'iu')
-	// END is a body/CASE terminator only by syntactic role, never by the bare token:
+	// END and CASE act as a terminator/opener only by syntactic role, never by the bare token:
 	// PostgreSQL lets a reserved keyword be an output/table alias after AS, so inside a
-	// BEGIN ATOMIC body `SELECT 1 AS end` is a column alias, not the body's closing END.
-	// A whole-token AS immediately before (whitespace only) marks the END as an alias; a
-	// closing END is never preceded by AS. (#12)
-	const AS_ALIAS_END = new RegExp(`(?<!${ident})AS${ws}+$`, 'iu')
+	// BEGIN ATOMIC body `SELECT 1 AS end` is a column alias (not the body's closing END) and
+	// `SELECT 1 AS case` is a column alias (not a CASE expression). A whole-token AS
+	// immediately before (whitespace only) marks the keyword as an alias: a closing END is
+	// never preceded by AS, and a CASE alias must not open a phantom CASE whose END would pop
+	// the body off the stack, leaving the body's own END to be read as a transaction END.
+	// (#12)
+	const AS_ALIAS = new RegExp(`(?<!${ident})AS${ws}+$`, 'iu')
 	const re = new RegExp(
 		`(?<!${ident})BEGIN${ws}+ATOMIC(?!${ident})` +
 		`|(?<!${ident})BEGIN(?!${ident})` +
@@ -210,11 +260,14 @@ function splitStatements(boundary: string): string[] {
 			// fails the CREATE-routine test and stays tx control.
 			if (CREATE_ROUTINE.test(boundary.slice(start, m.index))) stack.push('atomic')
 		} else if (tok === 'CASE') {
-			stack.push('case')
+			// Skip a CASE that is an alias (`AS case`): it must not open a phantom CASE whose
+			// END would pop the atomic body off the stack, leaving the body's own END to be
+			// read as a transaction END. (#12)
+			if (!AS_ALIAS.test(boundary.slice(0, m.index))) stack.push('case')
 		} else if (tok === 'END') {
 			// Skip an END that is an alias (`AS end`): it must not close the atomic body or
 			// pop a CASE. A closing END is never preceded by AS. (#12)
-			if (!AS_ALIAS_END.test(boundary.slice(0, m.index))) stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
+			if (!AS_ALIAS.test(boundary.slice(0, m.index))) stack.pop() // closes the innermost CASE or BEGIN ATOMIC; a top-level END leaves the stack empty
 		}
 	}
 	parts.push(boundary.slice(start))
@@ -1311,22 +1364,27 @@ export class PgAdapter implements IDbAdapterInternal {
 						const msg = err instanceof Error ? err.message : String(err)
 						return { ok: false, error: { message: `pg: COMMIT outcome unknown (${sqlstate}); the server could not confirm whether the transaction was committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }
 					}
-					// 'severity' alone does not prove the server refused COMMIT: a FATAL/PANIC
-					// (the session was terminated before the ack arrived) also carries a severity, and
-					// its COMMIT outcome is just as ambiguous as a lost socket. Only an ERROR severity
-					// means the server evaluated the COMMIT and answered "no" (e.g. a deferred
-					// constraint) - nothing was applied, so roll back and surface the server's own
-					// error.
-					if ((err as { severity?: unknown }).severity === 'ERROR') {
+					// 'severity' does not prove the server refused COMMIT: it is LOCALIZED (the server
+					// sends it in the client's lc_messages language - 'ERREUR', 'FEHLER', ...), so
+					// comparing it to the English 'ERROR' misreads a confirmed refusal on a non-English
+					// server, and a FATAL/PANIC (the session was terminated before the ack arrived)
+					// also carries a severity. node-postgres does not expose the protocol's
+					// non-localized 'V' severity either. Classify by SQLSTATE instead: a digit-led
+					// SQLSTATE outside the connection (08), insufficient-resource (53), operator-
+					// intervention (57) and system-error (58) classes is a normal ERROR - the server
+					// evaluated the COMMIT and answered "no" (e.g. a deferred constraint), so nothing
+					// was applied: roll back and surface the server's own error.
+					if (typeof sqlstate === 'string' && /^[0-9][0-9A-Z]{4}$/.test(sqlstate) && !/^(08|53|57|58)/.test(sqlstate)) {
 						await rollback()
 						return { ok: false, error: toDbError(err, 'tx') }
 					}
-					// FATAL/PANIC (the session died) or no severity (the connection was lost before
-					// COMMIT was acknowledged): the server may already have committed, so this is an
-					// ambiguous outcome, NOT a confirmed failure (distinguish it from
-					// COMMIT_ROLLED_BACK, where the server said nothing was applied). Drop the client
-					// without ROLLBACK - a ROLLBACK on a dead socket cannot clarify the outcome and
-					// only delays the error.
+					// FATAL/PANIC (the session died), a lost connection (no SQLSTATE, or a Node
+					// system code such as ECONNRESET, which is never digit-led) or an excluded
+					// resource/shutdown/system class (the server could not complete the COMMIT): the
+					// server may already have committed, so this is an ambiguous outcome, NOT a
+					// confirmed failure (distinguish it from COMMIT_ROLLED_BACK, where the server said
+					// nothing was applied). Drop the client without ROLLBACK - a ROLLBACK on a dead
+					// socket cannot clarify the outcome and only delays the error.
 					broken = true
 					const msg = err instanceof Error ? err.message : String(err)
 					return { ok: false, error: { message: `pg: COMMIT sent but the connection was lost before the server answered; the transaction may or may not have been committed (${msg})`, kind: 'tx', code: 'COMMIT_ABORTED' } }

@@ -178,7 +178,11 @@ export const pgCatalog: CatalogAdapter = {
 				          )
 				          SELECT 1 FROM dom WHERE typtype = 'd' AND typnotnull
 				        )) THEN 'NO' ELSE 'YES' END AS is_nullable,
-				        CASE WHEN a.attgenerated = '' THEN COALESCE(pg_get_expr(d.adbin, d.adrelid), bt.dom_default) ELSE NULL END AS default_value,
+				        -- Домен с DEFAULT задаёт дефолт только у ТАБЛИЦЫ. Колонка представления/
+			        -- materialized view без собственного DEFAULT должна остаться без дефолта:
+			        -- подставлять доменный DEFAULT для 'v'/'m' нельзя (как и NOT NULL из домена).
+			        CASE WHEN a.attgenerated = '' THEN COALESCE(pg_get_expr(d.adbin, d.adrelid),
+			          CASE WHEN c.relkind NOT IN ('v','m') THEN bt.dom_default END) ELSE NULL END AS default_value,
 				        col_description(a.attrelid, a.attnum) AS comment
 				 FROM pg_attribute a
 				 JOIN pg_class c ON c.oid = a.attrelid
@@ -301,10 +305,12 @@ export const pgCatalog: CatalogAdapter = {
 
 		// confdelsetcols (список колонок ON DELETE SET NULL/SET DEFAULT (col)) появился в
 		// PostgreSQL 15: на 14 и раньше колонки нет, и безусловная ссылка роняла бы любой
-		// listForeignKeys. На старых версиях on_delete_cols подменяем NULL.
+		// listForeignKeys. На старых версиях on_delete_cols подменяем NULL. Агрегируем
+		// a.attname::text (text[]) — name[] node-postgres со стандартными парсерами отдаёт
+		// строкой, и список колонок потерялся бы при проверке Array.isArray().
 		const delColsLateral = hasDelSetCols
 			? `LEFT JOIN LATERAL (
-			        SELECT array_agg(a.attname ORDER BY u.ord) AS del_cols
+			        SELECT array_agg(a.attname::text ORDER BY u.ord) AS del_cols
 			        FROM unnest(con.confdelsetcols) WITH ORDINALITY AS u(attnum, ord)
 			        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
 			        ) dcols ON true`

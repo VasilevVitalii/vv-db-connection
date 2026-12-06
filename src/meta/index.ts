@@ -186,13 +186,13 @@ export class DbMeta {
 		return r.ok ? { ok: true, result: [...r.result].sort() } : r
 	}
 
-	async listTables(o: MetaOpts & { schema?: string } = {}): Promise<TResult<TableRef[], TDbError>> {
-		const r = await this.#catalog.listTables(this._db, o)
+	async listTables(o: MetaOpts & { schema?: string | null } = {}): Promise<TResult<TableRef[], TDbError>> {
+		const r = await this.#catalog.listTables(this._db, { signal: o.signal, schema: o.schema ?? undefined })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
 	}
 
-	async listViews(o: MetaOpts & { schema?: string } = {}): Promise<TResult<TableRef[], TDbError>> {
-		const r = await this.#catalog.listViews(this._db, o)
+	async listViews(o: MetaOpts & { schema?: string | null } = {}): Promise<TResult<TableRef[], TDbError>> {
+		const r = await this.#catalog.listViews(this._db, { signal: o.signal, schema: o.schema ?? undefined })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
 	}
 
@@ -201,8 +201,8 @@ export class DbMeta {
 		return this.#catalog.describeTable(this._db, { signal: o.signal, schema: o.schema ?? null, table })
 	}
 
-	async listForeignKeys(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<ForeignKey[], TDbError>> {
-		const r = await this.#catalog.listForeignKeys(this._db, o)
+	async listForeignKeys(o: MetaOpts & { schema?: string | null; table?: string } = {}): Promise<TResult<ForeignKey[], TDbError>> {
+		const r = await this.#catalog.listForeignKeys(this._db, { signal: o.signal, schema: o.schema ?? undefined, table: o.table })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTable) } : r
 	}
 
@@ -226,19 +226,19 @@ export class DbMeta {
 	}
 
 	async listRoutines(
-		o: MetaOpts & { schema?: string; kind?: 'procedure' | 'function' } = {},
+		o: MetaOpts & { schema?: string | null; kind?: 'procedure' | 'function' } = {},
 	): Promise<TResult<RoutineRef[], TDbError>> {
-		const r = await this.#catalog.listRoutines(this._db, o)
+		const r = await this.#catalog.listRoutines(this._db, { signal: o.signal, schema: o.schema ?? undefined, kind: o.kind })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameKind) } : r
 	}
 
-	async listTriggers(o: MetaOpts & { schema?: string; table?: string } = {}): Promise<TResult<TriggerInfo[], TDbError>> {
-		const r = await this.#catalog.listTriggers(this._db, o)
+	async listTriggers(o: MetaOpts & { schema?: string | null; table?: string } = {}): Promise<TResult<TriggerInfo[], TDbError>> {
+		const r = await this.#catalog.listTriggers(this._db, { signal: o.signal, schema: o.schema ?? undefined, table: o.table })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaNameTableSchema) } : r
 	}
 
-	async listSequences(o: MetaOpts & { schema?: string } = {}): Promise<TResult<SequenceRef[], TDbError>> {
-		const r = await this.#catalog.listSequences(this._db, o)
+	async listSequences(o: MetaOpts & { schema?: string | null } = {}): Promise<TResult<SequenceRef[], TDbError>> {
+		const r = await this.#catalog.listSequences(this._db, { signal: o.signal, schema: o.schema ?? undefined })
 		return r.ok ? { ok: true, result: [...r.result].sort(bySchemaName) } : r
 	}
 }
