@@ -1081,6 +1081,41 @@ test('pg: the same param object twice is a duplicate, rejected only when used', 
 	assert.equal(connected, 1, 'only the unused-duplicate call reached connect(); the referenced duplicate was rejected first')
 })
 
+// #26: buildQuery numbered named params from $1 without accounting for a native positional
+// reference already in the SQL, so `SELECT $1 AS a, :x AS b` became `SELECT $1 AS a, $1 AS b`
+// (both columns got x) and the user's own $1 was silently dropped. A positional reference in
+// code must be rejected before connect(); one inside a string, a comment, a dollar-quote, a
+// quoted identifier, or continuing a longer identifier (my$1) is not a reference.
+test('pg: a positional $N in code is rejected; in text/identifier it is not', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	const rejected = ['SELECT $1 AS a, :x AS b', 'SELECT $10 AS a, :x AS b', 'SELECT $1, $2, :x']
+	for (const sql of rejected) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [{ name: 'x', value: 1 }], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: reported as a query error`)
+		assert.match(events[0]!.error?.message ?? '', /positional parameter/, `${sql}: the positional reference is named`)
+	}
+	assert.equal(connected, 0, 'a positional reference is rejected before connect()')
+	const allowed = [
+		"SELECT '$1', :x",
+		'SELECT 1, :x -- $1',
+		'SELECT $$ $1 $$, :x',
+		'SELECT "a$1", :x',
+		'SELECT my$1, :x',
+	]
+	for (const sql of allowed) {
+		const events: { kind: string; error?: { message?: string } }[] = []
+		await adapter.execStream(sql, [{ name: 'x', value: 1 }], (e) => events.push(e))
+		assert.equal(events[0]!.kind, 'finish', `${sql}: finishes`)
+		assert.doesNotMatch(events[0]!.error?.message ?? '', /positional parameter/, `${sql}: not a positional reference`)
+	}
+	assert.equal(connected, allowed.length, 'every non-reference query reached connect()')
+})
+
 // #24: a cancelled connect used to stay in pg-pool's uncancellable wait queue, so aborted
 // calls piled up and each stole a slot ahead of live ones. The adapter now gates admission in
 // front of pool.connect(); a cancelled queued request must be removed before it ever reaches

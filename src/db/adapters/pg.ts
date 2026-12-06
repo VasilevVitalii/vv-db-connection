@@ -404,6 +404,21 @@ function changesStandardConformingStrings(sql: string): boolean {
 	return false
 }
 
+// A native positional reference ($1, $2, ...) in code. The adapter binds parameters by
+// name (:name) and numbers the resolved placeholders from $1, so a query that already
+// contains a positional reference would collide silently: `SELECT $1 AS a, :x AS b`
+// rewrites to `SELECT $1 AS a, $1 AS b` and both columns receive x's value while the
+// user's own $1 is never bound. Reject it up front instead of returning a wrong result.
+// Detected in code only - toBoundaryText flattens strings, quoted identifiers, dollar-quotes
+// and comments to 'x'/' ', so a $N inside one is text, not a reference - and the lookbehind
+// skips a $ that continues a longer identifier (`my$1` is the identifier my$1, never the
+// parameter $1), matching the server's own lexer, where $ is an identifier-continuation
+// character. (#scan-0022)
+function positionalReference(sql: string): string | undefined {
+	const m = new RegExp(String.raw`(?<![A-Za-z0-9_$\x80-\u{10FFFF}])\$\d+`, 'u').exec(toBoundaryText(sql))
+	return m === null ? undefined : m[0]
+}
+
 // Converts :name placeholders to $1, $2, ... and collects values.
 // Same :name used multiple times maps to the same $N. A colon inside a string literal, a
 // quoted identifier or a comment is left as it is.
@@ -412,6 +427,8 @@ function buildQuery(query: string, params: TDbParam[]): { text: string; values: 
 	// that would change the mode is rejected before any pool slot is borrowed or any
 	// placeholder is resolved, so a session can never drift to off and corrupt later scans.
 	if (changesStandardConformingStrings(query)) throw new Error('pg: standard_conforming_strings is pinned to on for the adapter; SET/RESET/DISCARD ALL of it is not supported')
+	const positional = positionalReference(query)
+	if (positional !== undefined) throw new Error(`pg: positional parameter ${positional} is not supported - bind parameters by name (:name)`)
 	const nameToIndex = new Map<string, number>()
 	const values: unknown[] = []
 	// Count each name once up front: a name that appears more than once is ambiguous wherever
