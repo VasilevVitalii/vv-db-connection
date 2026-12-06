@@ -303,6 +303,71 @@ test('mssql: execStream query() does not publish a stored procedure internal cou
 	assert.equal(finishes[0]!.error, undefined, 'the finish must not report an error')
 })
 
+// scan-20261206-0007 #7: a parameterised DML whose statement begins with a WITH clause
+// (`WITH c AS (…) UPDATE c SET …`) read the CTE list's first word as the statement's keyword,
+// so the old isSingleDmlStatement returned false and the query() fallback never published the
+// UPDATE's own rowsAffected. The main DML keyword must be read AFTER the CTE list.
+test('mssql: execStream query() publishes rowsAffected for a CTE-wrapped DML', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 5)
+				this.tedious.emit('doneProc', undefined, false)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [5] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('WITH c AS (SELECT :id AS id) UPDATE c SET value = :v', [{ name: 'id', value: 1 }, { name: 'v', value: 2 }], (e) => events.push(e)), 5_000, 'execStream to settle after the CTE DML doneProc')
+
+	const ra = events.filter((e) => e.kind === 'rowsAffected')
+	assert.equal(ra.length, 1, 'the CTE-wrapped UPDATE must publish its own rowsAffected')
+	assert.equal(ra[0]!.count, 5)
+})
+
+// The same WITH handling must NOT make a CTE-wrapped SELECT a single DML: a SELECT's
+// rowsAffected equals its returned-row count (handled by the recordset), not a DML change
+// count, so no fallback count may be flushed for it (WITH is not a DML keyword).
+test('mssql: execStream query() does not publish a DML count for a CTE-wrapped SELECT', async () => {
+	class FakeRequest extends EventEmitter {
+		stream = false
+		arrayRowMode = false
+		tedious!: EventEmitter
+		_setCurrentRequest(_req: unknown): void {}
+		input(): void {}
+		query(): void {
+			this.tedious = new EventEmitter()
+			this._setCurrentRequest(this.tedious)
+			setImmediate(() => {
+				this.tedious.emit('doneInProc', 1)
+				this.tedious.emit('doneProc', undefined, false)
+				this.tedious.emit('requestCompleted')
+				this.emit('done', { rowsAffected: [1] })
+			})
+		}
+	}
+	const req = new FakeRequest()
+	const pool = { request: () => req }
+	const adapter = new MssqlAdapter({ kind: 'mssql', server: 'x', auth: { kind: 'mssql', user: 'u', password: 'p' } })
+	;(adapter as unknown as { _pool: unknown })._pool = { connect: async () => pool }
+	const events: { kind: string; count?: number }[] = []
+	await within(adapter.execStream('WITH c AS (SELECT :id AS id) SELECT * FROM c', [{ name: 'id', value: 1 }], (e) => events.push(e)), 5_000, 'execStream to settle after the CTE SELECT doneProc')
+
+	assert.equal(events.filter((e) => e.kind === 'rowsAffected').length, 0, 'a CTE-wrapped SELECT must not publish a DML rowsAffected')
+})
+
 // scan-0014 #4: the recordset/row handlers must check `done` before touching the tracker, so
 // a late event after the request has settled cannot flip the SELECT/DML boundary for the next
 // reuse or append a spurious schema/row to the journal (the schema/row emit was already

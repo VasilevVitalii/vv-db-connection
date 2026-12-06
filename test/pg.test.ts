@@ -1981,6 +1981,34 @@ test('pg: SET/RESET with the pinned name in U& Unicode-escape quotes is rejected
 	assert.equal(connected, 3, 'only the different parameters reached connect()')
 })
 
+// scan-20261206-0007 #11: the U& Unicode-escape scanner matched UESCAPE only across pure
+// whitespace, so a UESCAPE clause written across a -- line comment (which PostgreSQL accepts
+// as a single whitespace character there - its terminating newline satisfies the separator
+// rule) was not recognised: the identifier was decoded under the default backslash escape, the
+// decoded name no longer equalled the pinned parameter, and the SET/RESET slipped past the
+// standard_conforming_strings guard. UESCAPE must be recognised by token, skipping comments
+// as whitespace, so both spellings still name the same identifier. A vertical tab (pg
+// whitespace the old [ 	\n\r\f] classes missed) separates the tokens too.
+test('pg: a U& UESCAPE clause written across a -- comment is still the pinned name (#11)', async (t) => {
+	const adapter = new PgAdapter({ kind: 'pg', host: '127.0.0.1', database: 'x', user: 'u', password: 'p' } as TConnPg)
+	let connected = 0
+	t.mock.method(Pool.prototype, 'connect', async () => { connected += 1; throw new Error('unreachable') })
+	for (const sql of [
+		'SET U&"standard_conforming_!0073trings" -- the escape character\n UESCAPE \'!\' = off',
+		'SET U&"standard_conforming_$0073trings" UESCAPE -- the escape character\n \'$\' TO off',
+		'SET U&"standard_conforming_!0073trings"\u000BUESCAPE \'!\' = off',
+		'RESET U&"standard_conforming_!0073trings" -- c\n UESCAPE \'!\'',
+	]) {
+		const events: { kind: string; error?: { kind?: string; message?: string } }[] = []
+		await adapter.execStream(sql, [], (e) => events.push(e))
+		assert.equal(events.length, 1, `${sql}: exactly one finish`)
+		assert.equal(events[0]!.kind, 'finish')
+		assert.equal(events[0]!.error?.kind, 'query', `${sql}: the guard reports a query error`)
+		assert.match(events[0]!.error?.message ?? '', /standard_conforming_strings is pinned/, `${sql}: the pinned-mode message`)
+	}
+	assert.equal(connected, 0, 'the guard rejects every spelling before connect()')
+})
+
 // scan-20261206-0004 #14: the confirmed-refusal branch compared err.severity to the English
 // 'ERROR', but PostgreSQL localizes that field (lc_messages), so on a non-English server a
 // deferred-constraint refusal at COMMIT was misread as an ambiguous COMMIT_ABORTED and the

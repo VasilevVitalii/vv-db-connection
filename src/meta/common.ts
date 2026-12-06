@@ -95,7 +95,7 @@ function pgCategory(t: string): TypeCategory {
 	// без модификатора длины (bpchar) вместо character(n). Суффикс массива срезается выше,
 	// поэтому bpchar[] тоже попадает сюда; классификация по имени должна совпадать с
 	// классификацией по OID (1042 → string).
-	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text'].includes(lower)) return 'string'
+	if (['char', 'character', 'character varying', 'varchar', 'bpchar', 'text', 'name'].includes(lower)) return 'string'
 	if (lower === 'bytea') return 'binary'
 	if (lower === 'boolean') return 'boolean'
 	if (lower === 'date') return 'date'
@@ -141,6 +141,7 @@ const PG_TYPE_OID: Readonly<Partial<Record<number, TypeCategory>>> = {
 	16: 'boolean', // bool
 	17: 'binary', // bytea
 	18: 'string', // "char" (внутренний однобайтовый char, OID 18; массив — 1002)
+	19: 'string', // name (внутренний тип имён объектов, OID 19; массив — 1003)
 	20: 'integer', // int8
 	21: 'integer', // int2
 	23: 'integer', // int4
@@ -157,7 +158,7 @@ const PG_TYPE_OID: Readonly<Partial<Record<number, TypeCategory>>> = {
 	1266: 'time', // timetz
 	1700: 'decimal', // numeric
 	// Массивы встроенных типов.
-	1000: 'boolean', 1001: 'binary', 1002: 'string', 1005: 'integer', 1007: 'integer', 1009: 'string',
+	1000: 'boolean', 1001: 'binary', 1002: 'string', 1003: 'string', 1005: 'integer', 1007: 'integer', 1009: 'string',
 	1014: 'string', 1015: 'string', 1016: 'integer', 1021: 'float', 1022: 'float',
 	1115: 'timestamp', 1182: 'date', 1183: 'time', 1185: 'timestamp', 1231: 'decimal',
 	1270: 'time', 791: 'decimal',

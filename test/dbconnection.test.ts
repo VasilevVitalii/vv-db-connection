@@ -2097,6 +2097,97 @@ test('an explicit ping whose budget timer wins the race fails as TIMEOUT without
 	assert.equal(pingQueries, 1, 'the ping must not run its own query once its budget expired')
 })
 
+// scan-20261206-0007 #3: a ping() that lets go of the shared probe because its own wait budget
+// expired ('timed-out') used to run _markUsed, flagging the connection suspect and bumping the
+// suspicion epoch. The budget timeout only means the ping did NOT wait out the shared probe -
+// not that the connection failed - so the connection state must stay untouched: the shared
+// probe's own outcome (here a healthy answer) must still be able to clear a suspicion a real
+// failure raised earlier, and the next query must not run an extra ping.
+test('a ping that times out on its own budget does not mark the connection suspect', async (t) => {
+	let now = 0
+	t.mock.method(performance, 'now', () => now)
+	enableTimers(t, ['setTimeout'])
+	const calls: string[] = []
+	let pingQueries = 0
+	let releaseProbe!: () => void
+	const probeGate = new Promise<void>((r) => { releaseProbe = r })
+	const db = new DbConnection(pgConn())
+	const dbAny = db as unknown as {
+		_adapter: () => Promise<IDbAdapter>
+		_livenessTimeoutMs: number
+		_orphanGraceMs: number
+		_probesInFlight: number
+		_suspect: boolean
+		_suspectEpoch: number
+	}
+	dbAny._livenessTimeoutMs = 1_000
+	dbAny._orphanGraceMs = 1_000
+	dbAny._adapter = async () => ({
+		versionQuery: () => 'SELECT 1',
+		pingQuery: () => 'SELECT 1 AS p',
+		execStream: async (query: string, _p: TDbParam[], cb: (e: TDbStreamEvent) => void) => {
+			calls.push(query)
+			if (query === 'SELECT 0') { cb({ kind: 'finish', error: { message: 'dead socket', kind: 'timeout', code: 'TIMEOUT' } }); return }
+			if (query === 'SELECT 2') { cb({ kind: 'finish', error: { message: 'n/a', kind: 'query', code: 'QRY' } }); return }
+			if (query === 'SELECT 1 AS p') {
+				pingQueries++
+				if (pingQueries === 1) { await probeGate; cb({ kind: 'finish' }); return } // shared probe: healthy once released
+				cb({ kind: 'finish' }); return // an extra ping (the bug) answers at once so the assertion fails fast
+			}
+			cb({ kind: 'finish' })
+		},
+		execTxDynamic: async () => ({ ok: false, error: { message: 'n/a', kind: 'tx' } }),
+		close: async () => {},
+	})
+
+	// Forge a real suspicion: a query that fails as a connection failure flags the connection
+	// suspect and bumps the epoch once.
+	now = 5_000
+	const r0 = await settleWithin(db.exec('SELECT 0', []), 'the connection-failure query to settle')
+	assert.equal(r0.ok, false)
+	assert.equal(dbAny._suspect, true, 'a connection failure flags the connection suspect')
+	const epochBefore = dbAny._suspectEpoch
+
+	// The suspicion makes the next query start a shared probe, which is gated (in flight).
+	now = 31_000
+	const execP = db.exec('SELECT 2', [])
+	execP.catch(() => {})
+	await waitFor(() => pingQueries === 1, 'the shared probe to be in flight')
+	assert.equal(dbAny._probesInFlight, 1, 'the shared probe occupies its flight slot')
+
+	// An explicit ping with a 100ms budget joins the in-flight probe and lets go when its own
+	// budget expires, before the shared probe finishes.
+	const armed100 = observeTimerRegistrations(100)
+	const pingP = db.ping({ firstDataTimeoutMs: 100 })
+	pingP.catch(() => {})
+	await waitFor(() => armed100() > 0, 'the ping budget timer to be armed')
+	now += 100
+	t.mock.timers.tick(100) // the budget expires before the shared probe finishes
+	const r = await settleWithin(pingP, 'the ping to settle once its budget expires')
+	assert.equal(r.ok, false)
+	assert.equal(r.error?.kind, 'timeout')
+	const epochAfterPing = dbAny._suspectEpoch
+
+	// Release the shared probe: it answers healthy.
+	releaseProbe()
+	const rExec = await settleWithin(execP, 'the query that started the probe to settle')
+	assert.equal(rExec.ok, false) // a plain query error: it must not itself clear the suspicion
+
+	// The healthy probe cleared the suspicion the earlier failure raised; the query that
+	// started the probe failed as a plain query error (which leaves suspicion alone), so the
+	// next query must run straight away - no extra ping.
+	now = 32_000
+	const r3 = await settleWithin(db.exec('SELECT 3', []), 'SELECT 3 to run without an extra ping')
+	assert.equal(r3.ok, true)
+
+	// The budget timeout must NOT have bumped the epoch: had it done so, the healthy probe
+	// above could not have cleared the suspicion and the next query would have pinged again.
+	assert.equal(epochAfterPing, epochBefore, 'a budget timeout must not bump the suspicion epoch')
+	assert.equal(dbAny._suspect, false, 'the healthy probe clears the suspicion left by the failure')
+	assert.equal(calls.filter((q) => q === 'SELECT 1 AS p').length, 1, 'no extra ping once the healthy probe cleared the suspicion')
+	assert.deepEqual(calls, ['SELECT 0', 'SELECT 1 AS p', 'SELECT 2', 'SELECT 3'])
+})
+
 // scan-20261206-0001 #2 (companion): when the shared auto-probe the ping is joining settles
 // healthy before the ping's budget expires, the ping proceeds to run its own query with the
 // time left over - it must not stay stuck on a probe that already finished, and must not be

@@ -668,6 +668,9 @@ export const fbCatalog: CatalogAdapter = {
 		if (!name.ok) return name
 		// Неактивные индексы (RDB$INDEX_INACTIVE=1) не выдаём за обычные: как mssql/pg,
 		// контракт описывает только действующие индексы, поэтому фильтруем их в SQL.
+		// Вычисляемые индексы (RDB$EXPRESSION_SOURCE не NULL) тоже исключаем: IndexInfo не
+		// может нести выражение ключа (паритет vv-db-mcp/types.ts), а выдача их с пустым
+		// columns выдала бы индекс без ключа за обычный.
 		const [rows, pkIdx] = await Promise.all([
 			queryRows(
 				db,
@@ -678,6 +681,7 @@ export const fbCatalog: CatalogAdapter = {
 				 LEFT JOIN RDB$INDEX_SEGMENTS iseg ON iseg.RDB$INDEX_NAME = idx.RDB$INDEX_NAME
 				 WHERE idx.RDB$RELATION_NAME = :table
 				   AND (idx.RDB$INDEX_INACTIVE IS NULL OR idx.RDB$INDEX_INACTIVE = 0)
+				   AND idx.RDB$EXPRESSION_SOURCE IS NULL
 				 ORDER BY idx.RDB$INDEX_NAME, iseg.RDB$FIELD_POSITION`,
 				[p('table', name.result)],
 				o,

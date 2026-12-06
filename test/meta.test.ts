@@ -986,6 +986,102 @@ test('meta fb: CHAR CHARACTER SET OCTETS — тип «char octets» и двои�
 })
 
 // ---------------------------------------------------------------------------
+// unit: регрессионные тесты находок #13–#16 (scan-20261206-0007).
+// ---------------------------------------------------------------------------
+
+// #13: listTables() и resolveOraObject исключали materialized view, но не их журналы —
+// MLOG$_… виден в ALL_TABLES как обычная таблица. Исключаем по точной паре
+// (LOG_OWNER, LOG_TABLE) из ALL_MVIEW_LOGS, а не по префиксу имени.
+test('meta ora: listTables исключает журналы materialized view по (LOG_OWNER, LOG_TABLE)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[{ schema_name: 'APP', name: 'T', obj_comment: null }],
+	], sqlLog)
+	const r = await oraCatalog.listTables(db, { schema: 'APP' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [{ schema: 'APP', name: 'T', comment: null }])
+	const sql = sqlLog[1]!
+	assert.ok(sql.includes('all_mview_logs'))
+	assert.ok(sql.includes('ml.log_owner'))
+	assert.ok(sql.includes('ml.log_table'))
+	assert.ok(!sql.includes('MLOG$_'))
+})
+
+// #13 (describeTable): обе ветки resolveOraObject (точная и CI) тоже исключают журналы.
+test('meta ora: describeTable исключает журналы materialized view в обеих ветках resolveOraObject', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('ora', [
+		[{ name: 'APP' }],
+		[],
+		[{ schema_name: 'APP', object_name: 'T', object_type: 'TABLE', obj_comment: null }],
+	], sqlLog)
+	const r = await oraCatalog.describeTable(db, { schema: 'APP', table: 'T' })
+	assert.ok(r.ok)
+	for (const sql of [sqlLog[1]!, sqlLog[2]!]) {
+		assert.ok(sql.includes('all_mview_logs'), sql)
+		assert.ok(sql.includes('ml.log_owner'), sql)
+		assert.ok(sql.includes('ml.log_table'), sql)
+		assert.ok(!sql.includes('MLOG$_'), sql)
+	}
+})
+
+// #14: PostgreSQL 18 хранит временные FK (PERIOD) в pg_constraint.conperiod, а
+// ForeignKeyInfo не может нести признак PERIOD (паритет vv-db-mcp/types.ts) — на 18+
+// такие ключи исключаем явно вместо выдачи за обычный FK.
+test('meta pg: listForeignKeys на PG 18+ исключает временные FK (conperiod)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 180000 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, {})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[1]!.includes('NOT con.conperiod'))
+	assert.ok(sqlLog[1]!.includes('con.conperiod'))
+})
+
+// #14 (guard): на PG <18 столбца conperiod нет — ссылка на него роняла бы запрос.
+test('meta pg: listForeignKeys на PG <18 не обращается к conperiod', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('pg', [
+		[{ version_num: 170000 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await pgCatalog.listForeignKeys(db, {})
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(!sqlLog[1]!.includes('conperiod'))
+})
+
+// #15: вычисляемый индекс Firebird (RDB$EXPRESSION_SOURCE не NULL) выдавался с пустым
+// columns — IndexInfo не может нести выражение ключа, поэтому исключаем его в SQL.
+test('meta fb: listIndexes исключает вычисляемые индексы (RDB$EXPRESSION_SOURCE)', async () => {
+	const sqlLog: string[] = []
+	const db = metaDb('fb', [
+		[{ relation_name: 'T', is_view: 0 }],
+		[],
+		[],
+	], sqlLog)
+	const r = await fbCatalog.listIndexes(db, { schema: null, table: 'T' })
+	assert.ok(r.ok)
+	assert.deepEqual(r.result, [])
+	assert.ok(sqlLog[1]!.includes('RDB$EXPRESSION_SOURCE IS NULL'))
+})
+
+// #16: встроенный pg-тип `name` и его массив `name[]` получали категорию other — по имени
+// и по OID (19 / 1003) классифицируются как string.
+test('meta pg: тип name и name[] классифицируются как string', () => {
+	assert.equal(typeCategory('pg', 'name'), 'string')
+	assert.equal(typeCategory('pg', 'name[]'), 'string')
+	assert.equal(pgCategoryByOid(19), 'string')
+	assert.equal(pgCategoryByOid(1003), 'string')
+})
+
+// ---------------------------------------------------------------------------
 // live: db.meta.* на живых СУБД (.connect.json). Скип при отсутствии/недоступности.
 // ---------------------------------------------------------------------------
 

@@ -783,10 +783,18 @@ export class DbConnection {
 					code: 'TIMEOUT',
 				}
 				invokeConsumer(callback, { kind: 'finish', error: budgetError }, () => {})
-				// Mirror the normal timeout bookkeeping (a timeout leaves the connection suspect
-				// and advances the idle clock), wrapped like the inner finally's _markUsed so a
-				// throw cannot break the structural slot guarantee in the surrounding finally.
-				try { this._markUsed(budgetError, startEpoch) } catch { /* never break the structural slot guarantee */ }
+				// Only 'joined' (the shared probe actually finished, then the deduction ate the
+				// whole budget) carries a real query outcome to bookkeep: a timeout there leaves
+				// the connection suspect and advances the idle clock, exactly like the normal
+				// timeout path. 'timed-out' means the ping merely did not wait out the shared
+				// probe - the socket is not known unhealthy - so the connection state must stay
+				// untouched: the shared probe's own outcome updates it, and a suspicion raised
+				// here (an epoch bump) would survive a later successful probe, forcing an extra
+				// check on the next query. Wrapped like the inner finally's _markUsed so a throw
+				// cannot break the structural slot guarantee in the surrounding finally.
+				if (liveness === 'joined') {
+					try { this._markUsed(budgetError, startEpoch) } catch { /* never break the structural slot guarantee */ }
+				}
 				return
 			}
 			const abort = new AbortController()

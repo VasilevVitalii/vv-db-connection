@@ -538,3 +538,33 @@ test('pg: a non-ASCII identifier is never an ASCII keyword (lıke ≠ LIKE)', ()
 	assert.equal(mapPlaceholders('SELECT ARRAY[name LIKE :p]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[name LIKE @p]')
 })
 
+// scan-20261206-0007 #5: IS [NOT] DISTINCT FROM is one multi-word operator, so the operand
+// after FROM is in operand position and a :name there binds inside [ ... ]. The old lexer
+// read DISTINCT and FROM as ordinary identifiers (values), so FROM reset operandExpected and
+// the :value after it was misread as a slice separator and left unsubstituted. Both forms are
+// recognised as compound operators, with the pending state carried across comments exactly
+// like SIMILAR TO.
+test('pg: a bind after IS [NOT] DISTINCT FROM inside brackets binds', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x IS DISTINCT FROM :value]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x IS DISTINCT FROM @value]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x IS NOT DISTINCT FROM :value]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x IS NOT DISTINCT FROM @value]')
+})
+
+// The operator's words can be split by comments (whitespace): the pending state must survive
+// match boundaries and only a real FROM completes the operator.
+test('pg: IS [NOT] DISTINCT FROM split by a comment still binds the operand', () => {
+	assert.equal(mapPlaceholders("SELECT ARRAY[x IS -- c\n DISTINCT FROM :value]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x IS -- c\n DISTINCT FROM @value]")
+	assert.equal(mapPlaceholders("SELECT ARRAY[x IS NOT -- c\n DISTINCT FROM :value]", toAt, undefined, SQL_ATOM_PG), "SELECT ARRAY[x IS NOT -- c\n DISTINCT FROM @value]")
+	// The masked-comment path (the real pg adapter): a block comment between the operator's
+	// words is whitespace and the operator still completes.
+	const { masked, restore, skip } = maskPgBlockComments('SELECT ARRAY[x IS /* c */ DISTINCT /* d */ FROM :value]')
+	assert.equal(restore(mapPlaceholders(masked, toAt, undefined, SQL_ATOM_PG, false, true, skip)), 'SELECT ARRAY[x IS /* c */ DISTINCT /* d */ FROM @value]')
+})
+
+// IS alone is still an operand keyword (IS NULL / IS NOT NULL): the pending state must not
+// complete the operator without a real DISTINCT + FROM, so the operand of a plain IS is
+// dropped from the pending state and never leaves a false operand position behind.
+test('pg: IS alone (IS NULL / IS NOT NULL) is not the DISTINCT FROM operator', () => {
+	assert.equal(mapPlaceholders('SELECT ARRAY[x IS NULL]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x IS NULL]')
+	assert.equal(mapPlaceholders('SELECT ARRAY[x IS NOT NULL]', toAt, undefined, SQL_ATOM_PG), 'SELECT ARRAY[x IS NOT NULL]')
+})
+

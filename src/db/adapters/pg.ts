@@ -2,7 +2,7 @@ import { Client, Pool, Query, type FieldDef, type PoolClient, type QueryResult }
 import type { IDbAdapterInternal, TDbCol, TDbError, TDbParam, TDbStreamEvent, TDbTxCb, TDbTxResult } from '../types'
 import type { TConnPg } from '../connection'
 import type { TResult } from '../../tresult'
-import { mapPlaceholders, maskPgBlockComments, maskBlockComments, SQL_ATOM_PG } from '../placeholders'
+import { mapPlaceholders, maskPgBlockComments, maskBlockComments, SQL_ATOM_PG, lineCommentEnd } from '../placeholders'
 import { toDbError, isDbError, withTxTimeout, abortError, commitAbortedError, awaitWithSignal, assertTimeoutMs, onAbort as addAbortListener } from '../helpers'
 
 // PostgreSQL RowDescription carries only the type OID, not its name. Map the built-in
@@ -105,8 +105,17 @@ const PG_ATOM_SCAN = new RegExp(SQL_ATOM_PG.source, 'gu')
 // one atom (matched BEFORE the generic `"..."` alternative) so the whole identifier - escape
 // clause included - is decoded and compared against the pinned name. The escape character is
 // a backslash by default or the single character named by UESCAPE; both spellings are
-// case-insensitive in PostgreSQL.
-const PG_U_QUOTED = /[Uu]&"(?:[^"]|"")*"(?:[ 	\n\r\f]+[Uu][Ee][Ss][Cc][Aa][Pp][Ee][ 	\n\r\f]+'(?:[^']|'')*')?/
+// case-insensitive in PostgreSQL. The UESCAPE clause separates its tokens by any pg whitespace
+// (space, tab, newline, CR, form feed, vertical tab) or a -- line comment, which counts as a
+// single whitespace character there (its terminating newline satisfies the separator rule) -
+// the same rule as string concatenation. Block comments never reach this scan:
+// maskBlockComments flattened them to a single space beforehand, so only line comments must be
+// matched here. The old `[ 	\n\r\f]` classes read a comment (or a vertical tab) as a
+// non-whitespace boundary and stopped the UESCAPE match there, so an identifier whose UESCAPE
+// clause was written across a comment decoded under the default backslash and slipped past the
+// pinned-name guard (#11).
+const PG_U_GAP = String.raw`(?:[ 	\n\r\f\v]|--[^\r\n]*(?:\r\n|\n|\r))`
+const PG_U_QUOTED = new RegExp(String.raw`[Uu]&"(?:[^"]|"")*"(?:${PG_U_GAP}+[Uu][Ee][Ss][Cc][Aa][Pp][Ee]${PG_U_GAP}+'(?:[^']|'')*')?`, 'u')
 const PG_KEEP_SCAN = new RegExp(`${PG_U_QUOTED.source}|${PG_ATOM_SCAN.source}`, 'gu')
 // Rebuilds `sql` so a boundary scan sees only what matters: block and line comments become a
 // single space (a comment is not statement content and never contributes a ';'), while the
@@ -131,9 +140,51 @@ function decodeQuotedIdentifier(tok: string): string {
 	let body = isU ? tok.slice(2) : tok
 	let esc = '\\'
 	if (isU) {
-		// UESCAPE 'c' names the escape character; its string literal follows ''-doubling.
-		const uesc = /(?:^|[ 	\n\r\f])UESCAPE[ 	\n\r\f]+'((?:[^']|'')*)'/i.exec(body)
-		if (uesc) { body = body.slice(0, uesc.index); esc = uesc[1]!.replace(/''/g, "'") }
+		// body is `"..."` followed by an optional `UESCAPE 'c'` clause. Find the end of the
+		// quoted body first (a doubled "" escapes a quote), then token-scan the tail: skip pg
+		// whitespace and -- line comments, look for a whole-token UESCAPE, skip the gap again,
+		// and read the escape character from the string literal ('' doubling). Reading UESCAPE
+		// as a token - not by a fixed `[ 	\n\r\f]` class - is what lets a -- comment (or a
+		// vertical tab) sit between the identifier and its clause, or between UESCAPE and its
+		// argument, exactly as PostgreSQL accepts (#11). The old regex also left the gap (and a
+		// comment) inside the body, so the name it decoded no longer equalled the pinned
+		// parameter.
+		let close = 1
+		while (close < body.length) {
+			if (body[close] === '"') {
+				if (body[close + 1] === '"') { close += 2; continue }
+				close += 1
+				break
+			}
+			close += 1
+		}
+		const skip = (i: number): number => {
+			while (i < body.length) {
+				const c = body.charCodeAt(i)
+				if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x0b) { i += 1; continue }
+				if (body[i] === '-' && body[i + 1] === '-') { i = lineCommentEnd(body, i); continue }
+				break
+			}
+			return i
+		}
+		let i = skip(close)
+		if (/^UESCAPE/i.test(body.slice(i))) {
+			i += 7
+			i = skip(i)
+			if (body[i] === "'") {
+				i += 1
+				let e = ''
+				for (; i < body.length; i += 1) {
+					if (body[i] === "'") {
+						if (body[i + 1] === "'") { e += "'"; i += 1; continue }
+						break
+					}
+					e += body[i]
+				}
+				esc = e
+			}
+		}
+		body = body.slice(0, close)
 	}
 	const inner = body.slice(1, -1)
 	let out = ''

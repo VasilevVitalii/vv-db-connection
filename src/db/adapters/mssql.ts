@@ -145,17 +145,131 @@ function countMssqlStatements(sql: string): number {
 // (scan-20261206-0006 #7). The leading word is read after skipping whitespace, `;` and
 // comments; a string, quoted or bracket identifier in the leading position is not a DML
 // keyword, so the statement is left unrecognised and no count is published.
+//
+// A statement may also start with a WITH clause (`WITH c AS (…) UPDATE c SET …`): there the
+// first word is `WITH`, not the DML keyword. The statement's own command is the first keyword
+// AFTER the comma-separated CTE list, so isSingleDmlStatement skips the list (balanced
+// parentheses keep a `)`/`,` inside a CTE subquery from ending the scan) and reads the main
+// keyword. WITH is deliberately NOT a DML keyword: the main statement after a CTE may be a
+// SELECT, which has no DML change count to publish (scan-20261206-0007 #7).
 const MSSQL_DML_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
+
+// Reads the plain-code word starting at `i` (the caller has already ruled out a string/quoted/
+// bracket atom and skipped separators). The word is returned uppercased; a non-identifier first
+// character yields a single-character "word" (e.g. `(`), which matches no keyword.
+function readWordAt(masked: string, i: number): string {
+	let end = i + 1
+	while (end < masked.length) {
+		const cc = masked.charCodeAt(end)
+		const ident = (cc >= 0x41 && cc <= 0x5a) || (cc >= 0x61 && cc <= 0x7a) || (cc >= 0x30 && cc <= 0x39) || cc === 0x5f
+		if (!ident) break
+		end += 1
+	}
+	return masked.slice(i, end).toUpperCase()
+}
+
+// Advances `i` past whitespace and masked block comments (but not `;`, which is a statement
+// boundary and never appears inside a CTE list).
+function skipNoise(masked: string, skip: (s: string, i: number) => number, i: number): number {
+	while (i < masked.length) {
+		const tokenEnd = skip(masked, i)
+		if (tokenEnd !== -1) { i = tokenEnd; continue }
+		const c = masked[i]
+		if (c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+		break
+	}
+	return i
+}
+
+// Skips one balanced parenthesised region starting at the `(` under `i`, honouring nested
+// parentheses and treating strings, quoted/bracket identifiers and comments as opaque. Returns
+// the index just past the matching `)`, or -1 when unbalanced.
+function skipBalancedParens(masked: string, skip: (s: string, i: number) => number, i: number): number {
+	let depth = 0
+	while (i < masked.length) {
+		const tokenEnd = skip(masked, i)
+		if (tokenEnd !== -1) { i = tokenEnd; continue }
+		const c = masked[i]
+		if (c === '(') { depth += 1; i += 1; continue }
+		if (c === ')') { depth -= 1; i += 1; if (depth === 0) return i; continue }
+		SQL_ATOM_MSSQL_STICKY.lastIndex = i
+		const atom = SQL_ATOM_MSSQL_STICKY.exec(masked)
+		if (atom !== null) { i += atom[0].length; continue }
+		i += 1
+	}
+	return -1
+}
+
+// Reads a CTE name at `i` — a plain, [bracket]- or "double"-quoted identifier — and returns
+// the index just past it, or -1 when `i` does not start a name. A string literal is not a
+// valid name but is consumed whole so the scan stays aligned; a `--`/stray `/*` is not a name.
+function readCteName(masked: string, i: number): number {
+	SQL_ATOM_MSSQL_STICKY.lastIndex = i
+	const atom = SQL_ATOM_MSSQL_STICKY.exec(masked)
+	if (atom !== null) {
+		if (atom[0].startsWith('--') || atom[0].startsWith('/*')) return -1
+		return i + atom[0].length
+	}
+	let end = i
+	while (end < masked.length) {
+		const cc = masked.charCodeAt(end)
+		const ident = (cc >= 0x41 && cc <= 0x5a) || (cc >= 0x61 && cc <= 0x7a) || (cc >= 0x30 && cc <= 0x39) || cc === 0x5f
+		if (!ident) break
+		end += 1
+	}
+	return end === i ? -1 : end
+}
+
+// Skips the comma-separated CTE list of a WITH clause (`WITH <name> [(cols)] AS (<subquery>)
+// [, …]`) starting at `i` (just past the `WITH` keyword) and returns the index of the first
+// character of the main statement that follows it, or -1 when the list is malformed. The
+// subquery is matched with balanced parentheses so a `)` or `,` inside it cannot end the scan
+// early, and a column list — another parenthesised region right after the name — is told apart
+// from the subquery by the required `AS` between them.
+function skipCteList(masked: string, skip: (s: string, i: number) => number, i: number): number {
+	for (;;) {
+		i = skipNoise(masked, skip, i)
+		if (i >= masked.length) return -1
+		i = readCteName(masked, i)
+		if (i < 0) return -1
+		i = skipNoise(masked, skip, i)
+		// Optional parenthesised column list.
+		if (i < masked.length && masked[i] === '(') {
+			i = skipBalancedParens(masked, skip, i)
+			if (i < 0) return -1
+			i = skipNoise(masked, skip, i)
+		}
+		// `AS` is required before the subquery.
+		if (i >= masked.length) return -1
+		const keyword = readWordAt(masked, i)
+		if (keyword !== 'AS') return -1
+		i = skipNoise(masked, skip, i + keyword.length)
+		// The subquery body.
+		if (i >= masked.length || masked[i] !== '(') return -1
+		i = skipBalancedParens(masked, skip, i)
+		if (i < 0) return -1
+		i = skipNoise(masked, skip, i)
+		// A comma introduces another CTE; otherwise the main statement starts here.
+		if (i < masked.length && masked[i] === ',') { i += 1; continue }
+		return i
+	}
+}
 
 function isSingleDmlStatement(sql: string): boolean {
 	if (countMssqlStatements(sql) !== 1) return false
 	const { masked, skip } = maskBlockComments(sql, { brackets: true })
 	let i = 0
-	while (i < masked.length) {
-		const tokenEnd = skip(masked, i)
-		if (tokenEnd !== -1) { i = tokenEnd; continue }
-		const c = masked[i]
-		if (c === ';' || c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+	for (;;) {
+		// Skip whitespace, `;` and comments before the keyword (a leading `;` is the
+		// conventional `;WITH` separator and must not count as a keyword).
+		while (i < masked.length) {
+			const tokenEnd = skip(masked, i)
+			if (tokenEnd !== -1) { i = tokenEnd; continue }
+			const c = masked[i]
+			if (c === ';' || c === ' ' || c === '	' || c === '\n' || c === '\r' || c === '\f' || c === '\v') { i += 1; continue }
+			break
+		}
+		if (i >= masked.length) return false
 		SQL_ATOM_MSSQL_STICKY.lastIndex = i
 		const atom = SQL_ATOM_MSSQL_STICKY.exec(masked)
 		if (atom !== null) {
@@ -164,17 +278,18 @@ function isSingleDmlStatement(sql: string): boolean {
 			if (atom[0].startsWith('--') || atom[0].startsWith('/*')) { i += atom[0].length; continue }
 			return false
 		}
-		// First plain code character: read the leading word and match it against the DML set.
-		let end = i + 1
-		while (end < masked.length) {
-			const cc = masked.charCodeAt(end)
-			const ident = (cc >= 0x41 && cc <= 0x5a) || (cc >= 0x61 && cc <= 0x7a) || (cc >= 0x30 && cc <= 0x39) || cc === 0x5f
-			if (!ident) break
-			end += 1
+		const word = readWordAt(masked, i)
+		if (MSSQL_DML_KEYWORDS.has(word)) return true
+		if (word === 'WITH') {
+			// The statement's own command follows the CTE list; skip it and read the main
+			// keyword on the next iteration (WITH itself is not a DML keyword — the main
+			// statement may be a SELECT).
+			i = skipCteList(masked, skip, i + word.length)
+			if (i < 0) return false
+			continue
 		}
-		return MSSQL_DML_KEYWORDS.has(masked.slice(i, end).toUpperCase())
+		return false
 	}
-	return false
 }
 
 // A forced parameter type (TDbParam.type) maps a driver-native type name ('DateTime2',

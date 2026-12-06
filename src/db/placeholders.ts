@@ -289,6 +289,14 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 	// different `between` slices. The flag lets the TO (skipping comments as whitespace) still
 	// complete the operator; any other significant token resets it (SIMILAR was a value).
 	let pendingSimilar = false
+	// An unfinished IS [NOT] DISTINCT awaiting its remaining words, carried ACROSS match
+	// boundaries the same way as pendingSimilar: `IS -- c\n DISTINCT FROM :v` splits the
+	// operator across slices because a comment is itself an atom match and never lands in
+	// `between`. State 1 = after IS, 2 = after IS NOT, 3 = after IS [NOT] DISTINCT (awaiting
+	// FROM); a continuation word (NOT/DISTINCT/FROM) advances it, FROM completes it and leaves
+	// the next token in operand position, and any other significant token drops it (IS was a
+	// plain operand keyword: IS NULL / IS NOT NULL).
+	let pendingIs: 0 | 1 | 2 | 3 = 0
 	return query.replace(scan, (...args: unknown[]): string => {
 		const match = args[0] as string
 		// With a named group the callback args are (match, ...captures, offset, string,
@@ -332,6 +340,32 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 				operandExpected = false
 				// Fall through: process this significant token normally (it may re-set the flag).
 			}
+			if (pendingIs !== 0) {
+				// An unfinished IS [NOT] DISTINCT awaits its remaining words. The first
+				// significant token decides: after IS, NOT or DISTINCT continue the compound;
+				// after IS NOT only DISTINCT; after IS [NOT] DISTINCT only FROM completes it
+				// (and the operand after FROM is then in operand position). Anything else means
+				// IS was an ordinary operand keyword (IS NULL, IS NOT NULL) — drop the pending
+				// state and process the token normally below.
+				const pc = between.charCodeAt(k)
+				if (isIdentCont(pc)) {
+					let wEnd = k
+					while (wEnd < between.length && isIdentCont(between.charCodeAt(wEnd))) wEnd++
+					const w = keywordOf(between.slice(k, wEnd))
+					if (pendingIs === 1) {
+						if (w === 'NOT') { pendingIs = 2; k = wEnd; continue }
+						if (w === 'DISTINCT') { pendingIs = 3; k = wEnd; continue }
+					} else if (pendingIs === 2) {
+						if (w === 'DISTINCT') { pendingIs = 3; k = wEnd; continue }
+					} else {
+						if (w === 'FROM') { operandExpected = true; pendingIs = 0; k = wEnd; continue }
+					}
+					pendingIs = 0
+					// Fall through: the identifier branch below reads the same word (the operand).
+				} else {
+					pendingIs = 0
+				}
+			}
 			if (ch === '[') { depth++; bracketParen.push(paren); operandExpected = true; k++; continue }
 			if (ch === ']') { if (depth > 0) { depth--; bracketParen.pop() } operandExpected = false; k++; continue }
 			if (ch === '(') { paren++; operandExpected = true; k++; continue }
@@ -357,6 +391,10 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 					continue
 				}
 				operandExpected = word !== null && OPERAND_KEYWORDS.has(word)
+				// IS also opens the IS [NOT] DISTINCT FROM compound (tracked by pendingIs): IS
+				// alone still precedes an operand (it stays in OPERAND_KEYWORDS), and the pending
+				// state lets NOT/DISTINCT/FROM complete the operator across comments.
+				if (word === 'IS') pendingIs = 1
 				k = end
 				continue
 			}
@@ -379,6 +417,7 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 			if (!match.startsWith('--') && !match.startsWith('/*')) {
 				operandExpected = false
 				pendingSimilar = false
+				pendingIs = 0
 			}
 			return match
 		}
@@ -391,12 +430,14 @@ export function mapPlaceholders(query: string, fn: (name: string) => string, to?
 		// placeholder is itself a significant token, so it drops any pending SIMILAR.
 		if (depth > 0 && paren === bracketParen[depth - 1] && !operandExpected) {
 			pendingSimilar = false
+			pendingIs = 0
 			return match
 		}
 		// A bind parameter is a significant token (a value): after :lo the next colon in
 		// arr[:lo:hi] is a slice separator (hi names a column), not another bind.
 		operandExpected = false
 		pendingSimilar = false
+		pendingIs = 0
 		return fn(groups.ph)
 	})
 }

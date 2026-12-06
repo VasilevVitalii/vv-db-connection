@@ -267,6 +267,11 @@ export const pgCatalog: CatalogAdapter = {
 		const ver = await pgServerMajor(db, o)
 		if (!ver.ok) return ver
 		const hasDelSetCols = ver.result >= 15
+		// PostgreSQL 18 вводит временные внешние ключи (FK с PERIOD): у них pg_constraint.conperiod
+		// = true, а ForeignKeyInfo не может нести признак PERIOD (паритет vv-db-mcp/types.ts) —
+		// выдавать такие ключи как обычные нельзя, поэтому на 18+ исключаем их явно. На старых
+		// версиях столбца conperiod нет, и ссылка на него роняла бы любой listForeignKeys.
+		const hasConperiod = ver.result >= 18
 		const filters: string[] = []
 		const params: TDbParam[] = []
 		if (o.schema !== undefined && o.table !== undefined) {
@@ -288,7 +293,7 @@ export const pgCatalog: CatalogAdapter = {
 		// Distinguish by comparing confrelid with the parent constraint's confrelid;
 		// relispartition alone cannot, since a source-side copy may also point at a leaf
 		// partition and would then be wrongly dropped.
-		const fkWhere = `con.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.confrelid <> con.confrelid)${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
+		const fkWhere = `con.contype = 'f' AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.confrelid <> con.confrelid)${hasConperiod ? ' AND NOT con.conperiod' : ''}${filters.length > 0 ? ` AND ${filters.join(' AND ')}` : ''}`
 
 		// confdelsetcols (список колонок ON DELETE SET NULL/SET DEFAULT (col)) появился в
 		// PostgreSQL 15: на 14 и раньше колонки нет, и безусловная ссылка роняла бы любой
