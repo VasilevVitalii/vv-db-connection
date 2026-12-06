@@ -841,12 +841,17 @@ export class MssqlAdapter implements IDbAdapterInternal {
 				// must sit above settle() (which now also stops the request) so the
 				// re-entrant emit cannot loop through close() again.
 				if (done) return
-				// `done` does not always follow an error in every mssql release; waiting
-				// for it would leave the query open until the 12h watchdog fires. Fail now.
-				// The driver may also never release the borrowed connection after 'error'
-				// (no 'done' follows), stranding the pool slot forever; stop=true hard-stops
-				// it through the same path as abort, BEFORE the finish reaches the consumer.
-				settle(toDbError(err, 'query'), true)
+				// A statement-level error (a SQL Server error token) carries a numeric
+				// `number` (102, 2627, ...) and is ALWAYS followed by 'done': the request
+				// completes and the driver releases the borrowed connection normally.
+				// Hard-stopping it (conn.close()) would destroy a healthy socket
+				// mid-response and crash tedious — its token-stream parser emits 'end'
+				// after the socket error already cleared `this.request`, so
+				// Parser.onEndOfMessage dereferences undefined. Only a driver/transport
+				// error (socket, timeout — no numeric `number`) leaves the connection
+				// unrecoverable, so only those are hard-stopped through the abort path.
+				const serverErrorNumber = (err as { number?: unknown }).number
+				settle(toDbError(err, 'query'), typeof serverErrorNumber !== 'number')
 			})
 			request.on('done', () => {
 				if (done) return
